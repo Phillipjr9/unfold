@@ -139,7 +139,8 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
     faces.length === 0
       ? `This PDF has no ${suffix(weight, choice.italic).trim().toLowerCase() || "regular"} ${font.family}`
       : `${font.family} isn't stored inside this PDF`;
-  return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${stand.name}.`);
+  const substitute = stand.name === font.family ? "Unfold's copy" : stand.name;
+  return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${substitute}.`);
 }
 
 export function resolveFont(choice: FontChoice, text: string, fonts: DocumentFont[]): ResolvedFont {
