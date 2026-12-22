@@ -1,0 +1,207 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino,
+    "Book Antiqua", "URW Palladio L", Georgia, serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  --color-paper: #f4efe5;
+  --color-paper-2: #ebe4d6;
+  --color-paper-3: #faf7f1;
+  --color-ink: #16211c;
+  --color-ink-2: #2b3a32;
+  --color-soft: #5b6861;
+  --color-line: #d6cdbd;
+  --color-flame: #c8471f;
+  --color-flame-2: #e67a4b;
+  --color-moss: #25402f;
+  --color-sage: #dde5d4;
+  --color-butter: #f1d879;
+  --color-sky: #d3e2e6;
+
+  --animate-float: float 7s ease-in-out infinite;
+  --animate-float-slow: float 9.5s ease-in-out infinite;
+}
+
+@keyframes float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-synthesis-weight: none;
+  }
+
+  ::selection {
+    background: var(--color-butter);
+    color: var(--color-ink);
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid var(--color-flame);
+    outline-offset: 3px;
+  }
+
+  input[type="number"] {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* A very quiet paper grain across the marketing site and workspace. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  pointer-events: none;
+  opacity: 0.032;
+  mix-blend-mode: multiply;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.86' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.62'/%3E%3C/svg%3E");
+}
+
+.dot-grid {
+  background-image: radial-gradient(rgba(22, 33, 28, 0.11) 1px, transparent 1px);
+  background-size: 18px 18px;
+  background-position: center;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(22, 33, 28, 0.24) transparent;
+}
+.thin-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(22, 33, 28, 0.2);
+  border-radius: 999px;
+}
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.spinner {
+  display: inline-block;
+  height: 14px;
+  width: 14px;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: spin 0.75s linear infinite;
+  flex: none;
+}
+
+.spinner-lg {
+  height: 22px;
+  width: 22px;
+  border-width: 2.5px;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Editable hotspot layer that sits on top of the original page image. */
+.pdf-block {
+  position: absolute;
+  display: block;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background-color: transparent;
+  -webkit-appearance: none;
+  appearance: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  cursor: text;
+  outline: 1px dashed transparent;
+  outline-offset: 2px;
+  transition:
+    outline-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+
+.pdf-block:hover {
+  outline-color: rgba(200, 71, 31, 0.55);
+}
+
+.pdf-block[data-selected="true"] {
+  outline: 2px solid var(--color-flame);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px rgba(200, 71, 31, 0.12);
+  z-index: 6;
+}
+
+.pdf-block[data-edited="true"] {
+  box-shadow: 0 0 0 1px rgba(200, 71, 31, 0.16);
+  z-index: 3;
+}
+
+.pdf-block[data-edited="true"][data-selected="true"] {
+  box-shadow: 0 0 0 6px rgba(200, 71, 31, 0.12);
+  z-index: 6;
+}
+
+.pdf-block:focus-visible {
+  outline: 2px solid var(--color-flame);
+  outline-offset: 2px;
+}
+
+.document-shadow {
+  box-shadow:
+    0 1px 0 rgba(22, 33, 28, 0.08),
+    0 28px 60px -26px rgba(22, 33, 28, 0.45),
+    0 8px 20px -12px rgba(22, 33, 28, 0.18);
+}
+
+.card-shadow {
+  box-shadow:
+    0 1px 0 rgba(22, 33, 28, 0.05),
+    0 18px 40px -28px rgba(22, 33, 28, 0.35);
+}
+
+.dark-card-shadow {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06),
+    0 24px 50px -24px rgba(22, 33, 28, 0.55);
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+.hide-native-details-marker::-webkit-details-marker {
+  display: none;
+}

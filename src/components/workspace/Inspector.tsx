@@ -1,0 +1,591 @@
+"use client";
+
+import type { ReactNode } from "react";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  History,
+  Italic,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Type,
+} from "lucide-react";
+import {
+  clamp,
+  cn,
+  FONT_GROUPS,
+  FONT_LABELS,
+  getFontLabel,
+  timeAgo,
+} from "@/lib/format";
+import type {
+  AiScope,
+  AiStatus,
+  BlockAlign,
+  FontKey,
+  RevisionSummary,
+  TextBlock,
+} from "@/lib/types";
+import { AiAvatar } from "@/components/AiAvatar";
+import type { AiMessage, BlockStylePatch } from "./types";
+
+const QUICK_ACTIONS = [
+  { label: "Polish", instruction: "Polish this text and fix any grammar mistakes." },
+  { label: "Shorten", instruction: "Make this shorter and tighter without losing key facts." },
+  { label: "Simplify", instruction: "Simplify this in plain language." },
+  { label: "Formal", instruction: "Make this more formal and professional." },
+  { label: "Friendly", instruction: "Make this friendlier and more conversational." },
+  { label: "Bullets", instruction: "Turn this into bullet points." },
+];
+
+const DOCUMENT_PROMPTS = [
+  "Make this more concise.",
+  "Use a professional tone.",
+  "Fix grammar and polish.",
+  "Use a confident, direct tone.",
+];
+
+const SELECTION_PROMPTS = [
+  "Make this shorter.",
+  "Simplify this in plain language.",
+  "Turn this into bullet points.",
+  "Use a friendlier tone.",
+];
+
+export type InspectorProps = {
+  projectId: string | null;
+  selectedBlock: TextBlock | null;
+  overflowWarning: boolean;
+  aiStatus: AiStatus | null;
+  aiBusy: boolean;
+  aiMessage: AiMessage | null;
+  aiScope: AiScope;
+  aiInstruction: string;
+  onAiScopeChange: (scope: AiScope) => void;
+  onAiInstructionChange: (value: string) => void;
+  onAsk: () => void;
+  onQuickAi: (instruction: string) => void;
+  onUpdateText: (text: string) => void;
+  onUpdateStyle: (patch: BlockStylePatch) => void;
+  onBeginTextEdit: () => void;
+  onEndTextEdit: () => void;
+  onResetBlock: () => void;
+  onDeleteBlock: () => void;
+  revisions: RevisionSummary[];
+  snapshotBusy: boolean;
+  restoringRevisionId: string | null;
+  onSnapshot: () => void;
+  onRestoreRevision: (revisionId: string) => void;
+};
+
+function ToggleButton({
+  label,
+  pressed,
+  onClick,
+  children,
+  disabled = false,
+}: {
+  label: string;
+  pressed: boolean;
+  onClick: () => void;
+  children: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={pressed}
+      title={label}
+      onClick={onClick}
+      disabled={disabled}
+      className={cn(
+        "inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+        pressed
+          ? "border-ink bg-ink text-paper"
+          : "border-ink/10 bg-paper-3 text-ink hover:border-ink/30",
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function Inspector({
+  projectId,
+  selectedBlock,
+  overflowWarning,
+  aiStatus,
+  aiBusy,
+  aiMessage,
+  aiScope,
+  aiInstruction,
+  onAiScopeChange,
+  onAiInstructionChange,
+  onAsk,
+  onQuickAi,
+  onUpdateText,
+  onUpdateStyle,
+  onBeginTextEdit,
+  onEndTextEdit,
+  onResetBlock,
+  onDeleteBlock,
+  revisions,
+  snapshotBusy,
+  restoringRevisionId,
+  onSnapshot,
+  onRestoreRevision,
+}: InspectorProps) {
+  const selectionAvailable = Boolean(selectedBlock);
+  const selectionBlocked = aiScope === "selection" && !selectionAvailable;
+  const applyDisabled =
+    aiBusy || selectionBlocked || aiInstruction.trim().length === 0;
+  const prompts = aiScope === "selection" ? SELECTION_PROMPTS : DOCUMENT_PROMPTS;
+  const engineBadge = `${aiStatus?.label ?? "Local engine"}${
+    aiStatus?.generative && aiStatus.model ? ` · ${aiStatus.model}` : ""
+  }`;
+  const engineHelp = aiStatus?.generative
+    ? aiStatus.hint
+    : "Built-in engine · polish, tone, tighten, plain language, bullets, fonts, and replace. Connect a model key on the server for freeform rewrites.";
+  const historyBusy = snapshotBusy || restoringRevisionId !== null;
+  const badge = selectedBlock
+    ? selectedBlock.isNew
+      ? "New block"
+      : selectedBlock.edited
+        ? "Edited"
+        : "Original"
+    : null;
+
+  return (
+    <aside
+      aria-label="Selected text, AI edits, and version history"
+      className="thin-scrollbar flex min-h-0 flex-col gap-4 border-t border-ink/10 bg-paper-2/50 p-4 lg:h-full lg:overflow-y-auto lg:border-l lg:border-t-0"
+    >
+      {/* Selected text ---------------------------------------------------- */}
+      <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
+            Selected text
+          </h2>
+          {badge ? (
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 text-[10px] font-medium",
+                selectedBlock?.isNew
+                  ? "bg-butter/70 text-ink"
+                  : selectedBlock?.edited
+                    ? "bg-flame/10 text-flame"
+                    : "bg-ink/[0.06] text-soft",
+              )}
+            >
+              {badge}
+            </span>
+          ) : null}
+        </div>
+
+        {selectedBlock ? (
+          <div className="mt-3">
+            <textarea
+              key={selectedBlock.id}
+              aria-label="Selected text"
+              value={selectedBlock.text}
+              onChange={(event) => onUpdateText(event.target.value)}
+              onFocus={onBeginTextEdit}
+              onBlur={onEndTextEdit}
+              rows={Math.min(
+                10,
+                Math.max(4, Math.ceil((selectedBlock.text.length || 48) / 42)),
+              )}
+              spellCheck
+              placeholder="This block is empty. Type to put words back."
+              className="w-full resize-y rounded-xl border border-ink/10 bg-white/70 px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-ink outline-none transition placeholder:text-soft/55 focus:border-flame/55 focus:ring-2 focus:ring-flame/10"
+            />
+
+            {overflowWarning ? (
+              <div
+                data-overflow-warning="true"
+                className="mt-2.5 flex items-start gap-2 rounded-xl border border-flame/30 bg-flame/[0.07] px-3 py-2 text-[11.5px] leading-5 text-ink"
+              >
+                <span
+                  aria-hidden="true"
+                  className="mt-[3px] flex h-3.5 w-3.5 flex-none items-center justify-center rounded-full bg-flame text-[9px] font-bold text-paper"
+                >
+                  !
+                </span>
+                <span>
+                  This is taller than the original text box and may run over
+                  nearby content. Shorten it or reduce the font size — the
+                  export matches what you see here.
+                </span>
+              </div>
+            ) : null}
+
+            <div className="mt-3 grid grid-cols-[minmax(0,1fr)_86px] gap-2">
+              <label className="block">
+                <span className="sr-only">Font family</span>
+                <select
+                  value={selectedBlock.fontFamily}
+                  onChange={(event) =>
+                    onUpdateStyle({
+                      fontFamily: event.target.value as FontKey,
+                    })
+                  }
+                  className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
+                >
+                  {!FONT_LABELS[selectedBlock.fontFamily] ? (
+                    <option value={selectedBlock.fontFamily}>
+                      {getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)}
+                    </option>
+                  ) : null}
+                  {FONT_GROUPS.map((group) => (
+                    <optgroup key={group.category} label={group.category}>
+                      {group.fonts.map((entry) => (
+                        <option key={entry.key} value={entry.key}>
+                          {entry.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="sr-only">Font size in points</span>
+                <input
+                  type="number"
+                  min={4}
+                  max={160}
+                  step={0.5}
+                  value={Math.round(selectedBlock.fontSize * 10) / 10}
+                  onChange={(event) => {
+                    if (event.target.value === "") return;
+                    const next = Number(event.target.value);
+                    if (!Number.isFinite(next)) return;
+                    onUpdateStyle({ fontSize: clamp(next, 4, 200) });
+                  }}
+                  className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
+                />
+              </label>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <ToggleButton
+                label="Bold"
+                pressed={selectedBlock.bold}
+                onClick={() => onUpdateStyle({ bold: !selectedBlock.bold })}
+              >
+                <Bold className="h-3.5 w-3.5" aria-hidden="true" />
+              </ToggleButton>
+              <ToggleButton
+                label="Italic"
+                pressed={selectedBlock.italic}
+                onClick={() => onUpdateStyle({ italic: !selectedBlock.italic })}
+              >
+                <Italic className="h-3.5 w-3.5" aria-hidden="true" />
+              </ToggleButton>
+              <span
+                aria-hidden="true"
+                className="mx-0.5 h-6 w-px bg-ink/10"
+              />
+              {(
+                [
+                  ["left", "Align left", AlignLeft],
+                  ["center", "Align centre", AlignCenter],
+                  ["right", "Align right", AlignRight],
+                ] as Array<[BlockAlign, string, typeof AlignLeft]>
+              ).map(([align, label, Icon]) => (
+                <ToggleButton
+                  key={align}
+                  label={label}
+                  pressed={selectedBlock.align === align}
+                  onClick={() => onUpdateStyle({ align })}
+                >
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                </ToggleButton>
+              ))}
+              <input
+                type="color"
+                aria-label="Text colour"
+                title="Text colour"
+                value={selectedBlock.color}
+                onChange={(event) => onUpdateStyle({ color: event.target.value })}
+                className="h-8 w-8 cursor-pointer rounded-lg border border-ink/10 bg-paper-3 p-1"
+              />
+              {selectedBlock.isNew ? (
+                <label className="ml-auto flex items-center gap-1.5 text-[11px] text-soft">
+                  <span>Box</span>
+                  <input
+                    type="number"
+                    min={40}
+                    max={2000}
+                    step={4}
+                    aria-label="Text box width in points"
+                    value={Math.round(selectedBlock.width)}
+                    onChange={(event) => {
+                      if (event.target.value === "") return;
+                      const next = Number(event.target.value);
+                      if (!Number.isFinite(next)) return;
+                      onUpdateStyle({ width: clamp(next, 24, 4000) });
+                    }}
+                    className="h-8 w-[62px] rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
+                  />
+                  <span>pt</span>
+                </label>
+              ) : null}
+            </div>
+
+            <div className="mt-3">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-soft">
+                AI quick edits
+              </p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {QUICK_ACTIONS.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    title={action.instruction}
+                    disabled={aiBusy}
+                    onClick={() => onQuickAi(action.instruction)}
+                    className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/50 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-3 flex items-center justify-between gap-2 border-t border-ink/10 pt-3">
+              <button
+                type="button"
+                onClick={onResetBlock}
+                disabled={!selectedBlock.isNew && !selectedBlock.edited}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                {selectedBlock.isNew ? "Remove block" : "Reset"}
+              </button>
+              {!selectedBlock.isNew ? (
+                <button
+                  type="button"
+                  onClick={onDeleteBlock}
+                  disabled={selectedBlock.text.length === 0}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-flame disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Delete text
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="mt-3 flex items-start gap-3 rounded-xl border border-dashed border-ink/15 bg-paper/60 p-3">
+            <Type className="mt-0.5 h-4 w-4 flex-none text-flame" aria-hidden="true" />
+            <p className="text-[13px] leading-5 text-soft">
+              Click any paragraph or line on the page to edit it. Changed blocks
+              are repainted in place; everything else stays exactly as it was.
+            </p>
+          </div>
+        )}
+      </section>
+
+      {/* AI --------------------------------------------------------------- */}
+      <section className="dark-card-shadow shrink-0 rounded-2xl bg-ink p-4 text-paper">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <AiAvatar size={34} busy={aiBusy} />
+            <div className="min-w-0">
+              <h2 className="font-serif text-lg leading-none">Unfold AI</h2>
+              <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/45">
+                Edit with words
+              </p>
+            </div>
+          </div>
+          <span
+            title={engineBadge}
+            className="max-w-[48%] truncate rounded-full border border-white/12 px-2 py-1 text-[10px] font-medium text-paper/70"
+          >
+            {engineBadge}
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-white/[0.04] p-1 text-[11.5px] font-medium">
+          <button
+            type="button"
+            aria-pressed={aiScope === "document"}
+            onClick={() => onAiScopeChange("document")}
+            className={cn(
+              "rounded-lg px-2 py-1.5 transition-colors",
+              aiScope === "document"
+                ? "bg-paper text-ink"
+                : "text-paper/60 hover:text-paper",
+            )}
+          >
+            Whole document
+          </button>
+          <button
+            type="button"
+            aria-pressed={aiScope === "selection"}
+            disabled={!selectionAvailable}
+            title={
+              selectionAvailable
+                ? "Edit only the selected text block"
+                : "Select a text block on the page first"
+            }
+            onClick={() => onAiScopeChange("selection")}
+            className={cn(
+              "rounded-lg px-2 py-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-35",
+              aiScope === "selection"
+                ? "bg-paper text-ink"
+                : "text-paper/60 hover:text-paper",
+            )}
+          >
+            Selected text
+          </button>
+        </div>
+
+        <textarea
+          aria-label="Instruction for Unfold AI"
+          value={aiInstruction}
+          onChange={(event) => onAiInstructionChange(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              event.preventDefault();
+              if (!applyDisabled) onAsk();
+            }
+          }}
+          rows={3}
+          placeholder="e.g. Tighten the summary. Keep every number exactly as it is."
+          className="mt-3 w-full resize-y rounded-xl border border-white/12 bg-white/[0.055] px-3 py-2.5 text-[13px] leading-6 text-paper outline-none transition placeholder:text-paper/35 focus:border-butter/60 focus:ring-2 focus:ring-butter/15"
+        />
+
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {prompts.map((prompt) => (
+            <button
+              key={prompt}
+              type="button"
+              onClick={() => onAiInstructionChange(prompt)}
+              className="rounded-full border border-white/10 px-2.5 py-1 text-left text-[10.5px] text-paper/65 transition-colors hover:border-butter/50 hover:text-paper"
+            >
+              {prompt}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={onAsk}
+          disabled={applyDisabled}
+          className="mt-3 inline-flex h-10 w-full items-center justify-center gap-2 rounded-full bg-butter px-4 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {aiBusy ? (
+            <>
+              <span className="spinner" aria-hidden="true" />
+              Editing…
+            </>
+          ) : (
+            <>
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              Apply with AI
+            </>
+          )}
+        </button>
+
+        <p className="mt-2.5 text-[11px] leading-5 text-paper/45">
+          {selectionBlocked
+            ? "Select a block on the page first, or switch the scope to the whole document."
+            : engineHelp}
+        </p>
+
+        <div aria-live="polite" data-ai-message="true">
+          {aiMessage ? (
+            <div
+              className={cn(
+                "mt-3 rounded-xl border px-3 py-2.5 text-[12.5px] leading-5",
+                aiMessage.role === "error"
+                  ? "border-flame/50 bg-flame/10 text-paper"
+                  : "border-white/10 bg-white/[0.055] text-paper/85",
+              )}
+            >
+              <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/40">
+                <span>
+                  {aiMessage.role === "error"
+                    ? "Couldn’t apply that"
+                    : `Unfold AI${aiMessage.engine ? ` · ${aiMessage.engine}` : ""}`}
+                </span>
+                {typeof aiMessage.count === "number" && aiMessage.count > 0 ? (
+                  <span>{aiMessage.count} changed</span>
+                ) : null}
+              </div>
+              <p className="mt-1.5">{aiMessage.text}</p>
+              {aiMessage.note ? (
+                <p className="mt-1.5 text-[11px] leading-5 text-paper/45">
+                  {aiMessage.note}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Version history -------------------------------------------------- */}
+      <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
+            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            Version history
+          </h2>
+          <button
+            type="button"
+            onClick={onSnapshot}
+            disabled={!projectId || historyBusy}
+            className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/45 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {snapshotBusy ? "Saving…" : "Snapshot"}
+          </button>
+        </div>
+
+        {revisions.length === 0 ? (
+          <p className="mt-3 text-xs leading-5 text-soft">
+            AI passes and manual snapshots will appear here, ready to restore.
+          </p>
+        ) : (
+          <ol className="mt-3 space-y-1">
+            {revisions.slice(0, 6).map((revision) => {
+              const restoring = restoringRevisionId === revision.id;
+              return (
+                <li
+                  key={revision.id}
+                  className="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1.5 transition-colors hover:bg-paper-2/70"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-ink">
+                      {revision.label}
+                    </p>
+                    <p className="mt-0.5 text-[10.5px] text-soft">
+                      {timeAgo(revision.createdAt)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onRestoreRevision(revision.id)}
+                    disabled={historyBusy}
+                    className="flex-none rounded-full border border-ink/10 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/45 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {restoring ? "Restoring…" : "Restore"}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+        {revisions.length > 6 ? (
+          <p className="mt-2 text-[10.5px] text-soft">
+            + {revisions.length - 6} earlier versions in your workspace
+          </p>
+        ) : null}
+      </section>
+    </aside>
+  );
+}

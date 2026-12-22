@@ -1,0 +1,1977 @@
+"use client";
+
+import type { ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  Download,
+  FileText,
+  Maximize,
+  PanelLeft,
+  Plus,
+  Redo2,
+  Sparkles,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { Brand } from "@/components/Brand";
+import {
+  clamp,
+  cn,
+  fileStem,
+  formatBytes,
+  isTypingTarget,
+  newId,
+  normalizeHexColor,
+  timeAgo,
+} from "@/lib/format";
+import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
+import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
+import { buildSamplePdf } from "@/lib/pdf/sample";
+import {
+  type AiScope,
+  type AiStatus,
+  type AskResponse,
+  type PageState,
+  type ProjectDetail,
+  type ProjectSummary,
+  type RevisionDetail,
+  type RevisionSummary,
+  type TextBlock,
+  MAX_FILE_BYTES,
+  MAX_PAGES,
+} from "@/lib/types";
+import { apiFetch, apiJson } from "@/lib/workspace-client";
+import { Inspector } from "./Inspector";
+import { PageCanvas } from "./PageCanvas";
+import { ProjectSidebar } from "./ProjectSidebar";
+import type { AiMessage, BlockStylePatch } from "./types";
+
+type BusyState = { label: string; percent?: number };
+type NoticeKind = "success" | "error" | "info";
+type Notice = { kind: NoticeKind; text: string };
+
+const FALLBACK_AI_STATUS: AiStatus = {
+  engine: "local",
+  label: "Local engine",
+  generative: false,
+  model: null,
+  hint: "Built-in editing handles polish, tone, tightening, plain language, bullets, and find-and-replace. Connect a model key on the server for freeform rewrites and translation.",
+};
+
+const EXPORT_OPTIONS: Array<{
+  format: ExportFormat;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    format: "pdf",
+    label: "PDF",
+    badge: "PDF",
+    hint: "Layout preserved; edited blocks are repainted in place.",
+  },
+  {
+    format: "docx",
+    label: "Word document",
+    badge: "DOCX",
+    hint: "A clean, reflowable .docx for editing in Word.",
+  },
+  {
+    format: "md",
+    label: "Markdown",
+    badge: "MD",
+    hint: "Headings, bullets, and paragraphs kept simple.",
+  },
+  {
+    format: "txt",
+    label: "Plain text",
+    badge: "TXT",
+    hint: "Just the words, with no styling at all.",
+  },
+];
+
+function stampNow(): number {
+  return Date.now();
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error && error.message
+    ? error.message
+    : "Something went wrong. Please try again.";
+}
+
+function syncBlock(block: TextBlock): TextBlock {
+  if (block.isNew) return { ...block, edited: true };
+  const origin = block.original;
+  const styleIsOriginal =
+    !origin ||
+    (block.fontSize === origin.fontSize &&
+      block.fontFamily === origin.fontFamily &&
+      (block.fontName ?? "") === (origin.fontName ?? "") &&
+      block.bold === origin.bold &&
+      block.italic === origin.italic &&
+      block.color === origin.color &&
+      block.align === origin.align &&
+      block.lineHeight === origin.lineHeight);
+  return {
+    ...block,
+    edited: block.text !== block.originalText || !styleIsOriginal,
+  };
+}
+
+function toSummary(project: ProjectDetail): ProjectSummary {
+  return {
+    id: project.id,
+    title: project.title,
+    fileName: project.fileName,
+    fileSize: project.fileSize,
+    pageCount: project.pageCount,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  };
+}
+
+function titleFromFileName(name: string): string {
+  const base = fileStem(name).replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!base) return "Untitled document";
+  return base.charAt(0).toUpperCase() + base.slice(1);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function IconButton({
+  label,
+  title,
+  onClick,
+  disabled = false,
+  active = false,
+  className,
+  children,
+}: {
+  label: string;
+  title?: string;
+  onClick: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={title ?? label}
+      onClick={onClick}
+      disabled={disabled}
+      aria-pressed={active || undefined}
+      className={cn(
+        "inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-35",
+        active
+          ? "border-ink bg-ink text-paper"
+          : "border-ink/12 bg-paper-3/70 text-ink hover:border-ink/35 hover:bg-paper-3",
+        className,
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+function BusyOverlay({ busy }: { busy: BusyState }) {
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-paper/70 px-4 backdrop-blur-sm"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+    >
+      <div className="w-full max-w-sm rounded-[26px] border border-ink/10 bg-paper-3 p-6 shadow-2xl">
+        <div className="flex items-center gap-3">
+          <span className="spinner spinner-lg flex-none text-flame" aria-hidden="true" />
+          <div>
+            <p className="font-serif text-xl leading-tight">
+              {busy.percent === undefined ? "Reopening your page…" : "Working on it."}
+            </p>
+            <p className="mt-0.5 text-xs text-soft">
+              Please keep this tab open.
+            </p>
+          </div>
+        </div>
+        <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-ink/10">
+          {typeof busy.percent === "number" ? (
+            <div
+              className="h-full rounded-full bg-flame transition-[width] duration-300"
+              style={{ width: `${clamp(busy.percent, 4, 100)}%` }}
+            />
+          ) : (
+            <div className="h-full w-1/3 animate-pulse rounded-full bg-flame" />
+          )}
+        </div>
+        <p className="mt-3 text-sm leading-6 text-soft">{busy.label}</p>
+      </div>
+    </div>
+  );
+}
+
+function Toast({
+  notice,
+  onDismiss,
+}: {
+  notice: Notice;
+  onDismiss: () => void;
+}) {
+  const Icon =
+    notice.kind === "error" ? AlertTriangle : notice.kind === "success" ? Check : Sparkles;
+  return (
+    <div
+      role={notice.kind === "error" ? "alert" : "status"}
+      className={cn(
+        "fixed bottom-5 left-4 right-4 z-[80] flex max-w-sm items-start gap-3 rounded-2xl border px-4 py-3 text-sm leading-6 shadow-2xl sm:left-auto sm:right-5",
+        notice.kind === "error"
+          ? "border-flame/30 bg-[#fff8f4] text-ink"
+          : "border-ink/12 bg-paper-3 text-ink",
+      )}
+    >
+      <span
+        className={cn(
+          "mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-full",
+          notice.kind === "error"
+            ? "bg-flame text-paper"
+            : notice.kind === "success"
+              ? "bg-moss text-paper"
+              : "bg-butter text-ink",
+        )}
+      >
+        <Icon className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
+      </span>
+      <p className="min-w-0 flex-1">{notice.text}</p>
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label="Dismiss notification"
+        className="mt-0.5 rounded-full p-0.5 text-soft transition-colors hover:text-ink"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+export function Workspace() {
+  // Data -------------------------------------------------------------------
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [pages, setPages] = useState<PageState[]>([]);
+  const pagesRef = useRef<PageState[]>([]);
+  const projectIdRef = useRef<string | null>(null);
+  const [pageImages, setPageImages] = useState<Record<number, string>>({});
+  const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [revisions, setRevisions] = useState<RevisionSummary[]>([]);
+
+  // History ----------------------------------------------------------------
+  const pastRef = useRef<PageState[][]>([]);
+  const futureRef = useRef<PageState[][]>([]);
+  const txRef = useRef(false);
+  const txSnapshotRef = useRef(false);
+  const [historyState, setHistoryState] = useState({
+    canUndo: false,
+    canRedo: false,
+  });
+
+  // Interface --------------------------------------------------------------
+  const [loadingWorkspace, setLoadingWorkspace] = useState(true);
+  const [busy, setBusy] = useState<BusyState | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState<ExportFormat | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [availWidth, setAvailWidth] = useState(0);
+  const [addTextMode, setAddTextMode] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [mobileFilesOpen, setMobileFilesOpen] = useState(false);
+  const [docNotice, setDocNotice] = useState<string | null>(null);
+  const [overflowWarning, setOverflowWarning] = useState(false);
+
+  // AI ---------------------------------------------------------------------
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMessage, setAiMessage] = useState<AiMessage | null>(null);
+  const [aiScope, setAiScope] = useState<AiScope>("document");
+  const [aiInstruction, setAiInstruction] = useState("");
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const suppressSaveRef = useRef(false);
+
+  // Derived ----------------------------------------------------------------
+  const currentProject =
+    projects.find((project) => project.id === projectId) ?? null;
+  const activePage =
+    pages.find((page) => page.id === activePageId) ?? pages[0] ?? null;
+  const activePageIndex = activePage
+    ? pages.findIndex((page) => page.id === activePage.id)
+    : -1;
+  const selectedBlock =
+    activePage && selectedBlockId
+      ? activePage.blocks.find((block) => block.id === selectedBlockId) ?? null
+      : null;
+  const hasDocument = Boolean(projectId && activePage);
+  const isBusy = busy !== null;
+  const fitScale =
+    activePage && availWidth > 0
+      ? Math.min(1, availWidth / activePage.width)
+      : 1;
+  const displayScale = activePage ? clamp(fitScale * zoom, 0.15, 4) : 1;
+  // The stacks themselves live in refs so edits never re-render for
+  // bookkeeping. Only this small availability flag is React state, and it is
+  // refreshed from event handlers, never read from refs during render.
+  const canUndo = historyState.canUndo;
+  const canRedo = historyState.canRedo;
+
+  // Helpers ----------------------------------------------------------------
+  const refreshHistoryFlags = () => {
+    setHistoryState({
+      canUndo: pastRef.current.length > 0,
+      canRedo: futureRef.current.length > 0,
+    });
+  };
+
+  const showNotice = (kind: NoticeKind, text: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    setNotice({ kind, text });
+    noticeTimerRef.current = window.setTimeout(
+      () => {
+        setNotice(null);
+        noticeTimerRef.current = null;
+      },
+      kind === "error" ? 7000 : 5000,
+    );
+  };
+
+  const applyPages = (
+    updater: (previous: PageState[]) => PageState[],
+    options: { record?: boolean } = {},
+  ) => {
+    const previous = pagesRef.current;
+    const next = updater(previous);
+    if (next === previous) return;
+
+    if (options.record !== false) {
+      if (!txRef.current) {
+        pastRef.current = [...pastRef.current.slice(-59), previous];
+        futureRef.current = [];
+      } else if (!txSnapshotRef.current) {
+        pastRef.current = [...pastRef.current.slice(-59), previous];
+        futureRef.current = [];
+        txSnapshotRef.current = true;
+      }
+    }
+
+    pagesRef.current = next;
+    setPages(next);
+    refreshHistoryFlags();
+  };
+
+  const beginTransaction = () => {
+    if (txRef.current) return;
+    txRef.current = true;
+    txSnapshotRef.current = false;
+  };
+
+  const endTransaction = () => {
+    txRef.current = false;
+    txSnapshotRef.current = false;
+  };
+
+  // Stable callbacks: they only touch refs and state setters, which lets the
+  // keyboard shortcut effect depend on them without re-subscribing.
+  const flagHistory = useCallback(() => {
+    setHistoryState({
+      canUndo: pastRef.current.length > 0,
+      canRedo: futureRef.current.length > 0,
+    });
+  }, []);
+
+  const undo = useCallback(() => {
+    const previous = pastRef.current.pop();
+    if (!previous) return;
+    txRef.current = false;
+    txSnapshotRef.current = false;
+    futureRef.current = [pagesRef.current, ...futureRef.current.slice(0, 59)];
+    pagesRef.current = previous;
+    setPages(previous);
+    flagHistory();
+    setAddTextMode(false);
+  }, [flagHistory]);
+
+  const redo = useCallback(() => {
+    const next = futureRef.current.shift();
+    if (!next) return;
+    txRef.current = false;
+    txSnapshotRef.current = false;
+    pastRef.current = [...pastRef.current.slice(-59), pagesRef.current];
+    pagesRef.current = next;
+    setPages(next);
+    flagHistory();
+    setAddTextMode(false);
+  }, [flagHistory]);
+
+  const loadRevisions = async (targetProjectId: string) => {
+    try {
+      const data = await apiJson<{ revisions: RevisionSummary[] }>(
+        `/api/projects/${targetProjectId}/revisions`,
+      );
+      setRevisions(data.revisions);
+    } catch {
+      setRevisions([]);
+    }
+  };
+
+  const adoptProject = (
+    project: ProjectDetail,
+    images: Record<number, string>,
+  ) => {
+    pastRef.current = [];
+    futureRef.current = [];
+    txRef.current = false;
+    txSnapshotRef.current = false;
+
+    pagesRef.current = project.pages;
+    projectIdRef.current = project.id;
+    suppressSaveRef.current = true;
+
+    setPages(project.pages);
+    setPageImages(images);
+    setProjectId(project.id);
+    setTitleDraft(project.title);
+    setActivePageId(project.pages[0]?.id ?? null);
+    setSelectedBlockId(null);
+    setAddTextMode(false);
+    setZoom(1);
+    setAiMessage(null);
+    setAiInstruction("");
+    setAiScope("document");
+    setDocNotice(null);
+    setExportOpen(false);
+    setMobileFilesOpen(false);
+    setSaveState("saved");
+    refreshHistoryFlags();
+
+    setProjects((previous) => {
+      const summary = toSummary(project);
+      const exists = previous.some((item) => item.id === summary.id);
+      return exists
+        ? previous.map((item) => (item.id === summary.id ? summary : item))
+        : [summary, ...previous];
+    });
+
+    void loadRevisions(project.id);
+  };
+
+  const clearEditor = () => {
+    pagesRef.current = [];
+    projectIdRef.current = null;
+    pastRef.current = [];
+    futureRef.current = [];
+    txRef.current = false;
+    txSnapshotRef.current = false;
+    suppressSaveRef.current = false;
+    setPages([]);
+    setPageImages({});
+    setProjectId(null);
+    setTitleDraft("");
+    setActivePageId(null);
+    setSelectedBlockId(null);
+    setRevisions([]);
+    setAiMessage(null);
+    setAiInstruction("");
+    setAiScope("document");
+    setAddTextMode(false);
+    setDocNotice(null);
+    setSaveState("saved");
+    setExportOpen(false);
+    setMobileFilesOpen(false);
+    refreshHistoryFlags();
+  };
+
+  const openProject = async (targetId: string) => {
+    if (busy) return;
+    setMobileFilesOpen(false);
+    setBusy({ label: "Reopening your document…" });
+    try {
+      const detail = await apiJson<{ project: ProjectDetail }>(
+        `/api/projects/${targetId}`,
+      );
+      const project = detail.project;
+      if (!project.pages || project.pages.length === 0) {
+        throw new Error("That document doesn’t contain any editable pages.");
+      }
+
+      const response = await apiFetch(`/api/projects/${targetId}/file`);
+      if (!response.ok) {
+        throw new Error(
+          "The original PDF couldn’t be loaded, so page previews are unavailable.",
+        );
+      }
+      const buffer = await response.arrayBuffer();
+      const indices = Array.from({ length: MAX_PAGES }, (_, index) => index);
+      const images = await renderPdfPages(buffer, indices, (percent, label) =>
+        setBusy({ percent, label }),
+      );
+      adoptProject(project, images);
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    } finally {
+      setBusy(null);
+      setLoadingWorkspace(false);
+    }
+  };
+
+  const importBuffer = async (
+    buffer: ArrayBuffer,
+    fileName: string,
+    title: string,
+  ) => {
+    if (buffer.byteLength === 0) throw new Error("That file is empty.");
+    if (buffer.byteLength > MAX_FILE_BYTES) {
+      throw new Error("That PDF is larger than the 12 MB limit.");
+    }
+
+    setBusy({ label: "Opening the PDF…", percent: 2 });
+    try {
+      const analyzed = await analyzePdf(buffer, (percent, label) =>
+        setBusy({ percent, label }),
+      );
+      if (analyzed.pages.length === 0) {
+        throw new Error("No pages were found in that PDF.");
+      }
+      const hasText = analyzed.pages.some((page) => page.blocks.length > 0);
+
+      setBusy({ percent: 97, label: "Saving to your workspace…" });
+      const created = await apiJson<{ project: ProjectSummary }>(
+        "/api/projects",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            title,
+            fileName,
+            fileSize: buffer.byteLength,
+            mimeType: "application/pdf",
+            fileBase64: arrayBufferToBase64(buffer),
+            pages: analyzed.pages,
+          }),
+        },
+      );
+
+      const detail: ProjectDetail = { ...created.project, pages: analyzed.pages };
+      adoptProject(detail, analyzed.images);
+
+      if (hasText) {
+        showNotice("success", `${fileName} is ready to edit.`);
+      } else {
+        const message =
+          "This PDF has no text layer, so there are no paragraphs to edit yet. You can still add text blocks over the pages and export a PDF. OCR is not included.";
+        setDocNotice(message);
+        showNotice("info", "No text layer found — you can still add text and export.");
+      }
+    } finally {
+      setBusy(null);
+      setLoadingWorkspace(false);
+    }
+  };
+
+  const handleFile = async (file: File) => {
+    const isPdf =
+      file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    if (!isPdf) {
+      showNotice("error", "That’s not a PDF. Choose a .pdf file to import.");
+      return;
+    }
+    if (file.size === 0) {
+      showNotice("error", "That file is empty.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      showNotice(
+        "error",
+        `That PDF is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
+      );
+      return;
+    }
+
+    try {
+      const buffer = await file.arrayBuffer();
+      await importBuffer(buffer, file.name, titleFromFileName(file.name));
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    }
+  };
+
+  const createSampleDocument = async () => {
+    setMobileFilesOpen(false);
+    setBusy({ label: "Setting up a sample brief…", percent: 1 });
+    try {
+      const buffer = await buildSamplePdf();
+      await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
+    } catch (error) {
+      setLoadingWorkspace(false);
+      showNotice("error", getErrorMessage(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const commitTitle = async () => {
+    if (!projectId) return;
+    const current = projects.find((project) => project.id === projectId);
+    const nextTitle = titleDraft.trim();
+    if (!nextTitle) {
+      setTitleDraft(current?.title ?? "Untitled document");
+      return;
+    }
+    if (current && current.title === nextTitle) return;
+
+    const previousTitle = current?.title ?? "";
+    try {
+      const data = await apiJson<{ project: ProjectSummary }>(
+        `/api/projects/${projectId}`,
+        { method: "PATCH", body: JSON.stringify({ title: nextTitle }) },
+      );
+      setTitleDraft(data.project.title);
+      setProjects((previous) =>
+        previous.map((project) =>
+          project.id === projectId
+            ? {
+                ...project,
+                title: data.project.title,
+                updatedAt: data.project.updatedAt,
+              }
+            : project,
+        ),
+      );
+    } catch (error) {
+      setTitleDraft(previousTitle);
+      showNotice("error", getErrorMessage(error));
+    }
+  };
+
+  const selectPage = (pageId: string) => {
+    setActivePageId(pageId);
+    setSelectedBlockId(null);
+    setAddTextMode(false);
+    setMobileFilesOpen(false);
+  };
+
+  const stepPage = (direction: -1 | 1) => {
+    const target = pages[activePageIndex + direction];
+    if (!target) return;
+    selectPage(target.id);
+  };
+
+  const addBlankPage = () => {
+    endTransaction();
+    if (!activePage) return;
+    const newPage: PageState = {
+      id: newId("page"),
+      sourcePageIndex: null,
+      width: activePage.width,
+      height: activePage.height,
+      background: "#ffffff",
+      blocks: [],
+    };
+    applyPages((previous) => {
+      const index = previous.findIndex((page) => page.id === activePage.id);
+      if (index < 0) return previous;
+      const next = [...previous];
+      next.splice(index + 1, 0, newPage);
+      return next;
+    });
+    setActivePageId(newPage.id);
+    setSelectedBlockId(null);
+    setAddTextMode(false);
+  };
+
+  const duplicatePage = () => {
+    endTransaction();
+    if (!activePage) return;
+    const clone: PageState = {
+      ...activePage,
+      id: newId("page"),
+      blocks: activePage.blocks.map((block) => ({
+        ...block,
+        id: newId("blk"),
+        original: block.original ? { ...block.original } : null,
+      })),
+    };
+    applyPages((previous) => {
+      const index = previous.findIndex((page) => page.id === activePage.id);
+      if (index < 0) return previous;
+      const next = [...previous];
+      next.splice(index + 1, 0, clone);
+      return next;
+    });
+    setActivePageId(clone.id);
+    setSelectedBlockId(null);
+    setAddTextMode(false);
+  };
+
+  const movePage = (direction: -1 | 1) => {
+    endTransaction();
+    const working = pagesRef.current;
+    const index = working.findIndex((page) => page.id === activePageId);
+    const targetIndex = index + direction;
+    if (index < 0 || targetIndex < 0 || targetIndex >= working.length) return;
+    const targetPageId = working[targetIndex].id;
+    applyPages((previous) => {
+      const fromIndex = previous.findIndex((page) => page.id === activePageId);
+      const toIndex = previous.findIndex((page) => page.id === targetPageId);
+      if (fromIndex < 0 || toIndex < 0) return previous;
+      const next = [...previous];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return next;
+    });
+  };
+
+  const deletePage = () => {
+    endTransaction();
+    const working = pagesRef.current;
+    if (working.length <= 1) {
+      showNotice("info", "A document needs at least one page.");
+      return;
+    }
+    const index = working.findIndex((page) => page.id === activePageId);
+    if (index < 0) return;
+    const next = working.filter((page) => page.id !== activePageId);
+    const nextActive = next[index] ?? next[index - 1] ?? next[0] ?? null;
+    applyPages(() => next);
+    setActivePageId(nextActive?.id ?? null);
+    setSelectedBlockId(null);
+    setAddTextMode(false);
+  };
+
+  const updateSelectedBlock = (
+    updater: (block: TextBlock) => TextBlock,
+    options: { record?: boolean } = {},
+  ) => {
+    if (!activePage || !selectedBlockId) return;
+    const pageId = activePage.id;
+    const blockId = selectedBlockId;
+    applyPages(
+      (previous) =>
+        previous.map((page) =>
+          page.id === pageId
+            ? {
+                ...page,
+                blocks: page.blocks.map((block) =>
+                  block.id === blockId ? syncBlock(updater(block)) : block,
+                ),
+              }
+            : page,
+        ),
+      options,
+    );
+  };
+
+  const updateSelectedText = (text: string) => {
+    updateSelectedBlock((block) => ({ ...block, text }));
+  };
+
+  const updateSelectedStyle = (patch: BlockStylePatch) => {
+    if (!activePage) return;
+    updateSelectedBlock((block) => {
+      const next: TextBlock = { ...block };
+
+      if (patch.fontSize !== undefined) next.fontSize = clamp(patch.fontSize, 4, 200);
+      if (patch.fontFamily !== undefined) {
+        next.fontFamily = patch.fontFamily;
+        next.fontName = patch.fontName;
+      }
+      if (patch.fontName !== undefined) next.fontName = patch.fontName;
+      if (patch.bold !== undefined) next.bold = patch.bold;
+      if (patch.italic !== undefined) next.italic = patch.italic;
+      if (patch.color !== undefined) {
+        next.color = normalizeHexColor(patch.color, block.color);
+      }
+      if (patch.lineHeight !== undefined) {
+        next.lineHeight = clamp(patch.lineHeight, 1, 2.4);
+      }
+
+      if (patch.align !== undefined) {
+        const alignChanged = patch.align !== block.align;
+        next.align = patch.align;
+        if (block.isNew && alignChanged) {
+          if (next.align === "center") {
+            next.x = Math.max(0, (activePage.width - next.width) / 2);
+          } else if (next.align === "right") {
+            next.x = Math.max(0, activePage.width - next.width - 48);
+          }
+        }
+      }
+
+      // Geometry is fixed for blocks that came from the original page so the
+      // repaint always covers the text underneath. New blocks are fully free.
+      if (patch.width !== undefined && block.isNew) {
+        const maxWidth = Math.max(40, activePage.width - 24);
+        const nextWidth = clamp(patch.width, 24, maxWidth);
+        const delta = nextWidth - block.width;
+        if (block.align === "center") {
+          next.x = clamp(block.x - delta / 2, 0, Math.max(0, activePage.width - nextWidth));
+        } else if (block.align === "right") {
+          next.x = clamp(block.x - delta, 0, Math.max(0, activePage.width - nextWidth));
+        } else {
+          next.x = clamp(block.x, 0, Math.max(0, activePage.width - nextWidth));
+        }
+        next.width = nextWidth;
+      }
+
+      return next;
+    });
+  };
+
+  const resetSelectedBlock = () => {
+    endTransaction();
+    if (!activePage || !selectedBlock) return;
+    if (selectedBlock.isNew) {
+      const pageId = activePage.id;
+      const blockId = selectedBlock.id;
+      applyPages((previous) =>
+        previous.map((page) =>
+          page.id === pageId
+            ? { ...page, blocks: page.blocks.filter((block) => block.id !== blockId) }
+            : page,
+        ),
+      );
+      setSelectedBlockId(null);
+      return;
+    }
+    updateSelectedBlock((block) => ({
+      ...block,
+      text: block.originalText,
+      ...(block.original ?? {}),
+      isNew: false,
+      edited: false,
+    }));
+  };
+
+  const deleteSelectedBlock = () => {
+    endTransaction();
+    if (!activePage || !selectedBlock) return;
+    if (selectedBlock.isNew) {
+      resetSelectedBlock();
+      return;
+    }
+    updateSelectedBlock((block) => ({ ...block, text: "" }));
+  };
+
+  const addTextAt = (x: number, y: number) => {
+    endTransaction();
+    if (!activePage) return;
+    const width = clamp(
+      Math.min(240, activePage.width - x - 24),
+      72,
+      Math.max(72, activePage.width - 24),
+    );
+    const block: TextBlock = {
+      id: newId("blk"),
+      text: "New text",
+      originalText: "",
+      x: clamp(x, 0, Math.max(0, activePage.width - width)),
+      y: clamp(y, 0, Math.max(0, activePage.height - 24)),
+      width,
+      height: Math.max(16, 13 * 1.25),
+      fontSize: 13,
+      fontFamily: "sans",
+      bold: false,
+      italic: false,
+      color: "#16211c",
+      background: activePage.background,
+      align: "left",
+      lineHeight: 1.25,
+      isNew: true,
+      edited: true,
+      original: null,
+    };
+    const pageId = activePage.id;
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id === pageId
+          ? { ...page, blocks: [...page.blocks, block] }
+          : page,
+      ),
+    );
+    setSelectedBlockId(block.id);
+    setAddTextMode(false);
+  };
+
+  const createRevision = async (
+    label: string,
+    targetProjectId?: string | null,
+  ): Promise<boolean> => {
+    const id = targetProjectId ?? projectIdRef.current;
+    if (!id) return false;
+    try {
+      const data = await apiJson<{ revision: RevisionSummary }>(
+        `/api/projects/${id}/revisions`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            label: label.slice(0, 140),
+            pages: pagesRef.current,
+          }),
+        },
+      );
+      setRevisions((previous) =>
+        [
+          data.revision,
+          ...previous.filter((item) => item.id !== data.revision.id),
+        ].slice(0, 24),
+      );
+      return true;
+    } catch {
+      showNotice("error", "That version snapshot couldn’t be saved.");
+      return false;
+    }
+  };
+
+  const runAi = async (
+    instructionOverride?: string,
+    scopeOverride?: AiScope,
+    idsOverride?: string[],
+  ) => {
+    if (!projectId || aiBusy) return;
+    const activeProjectId = projectIdRef.current;
+    if (!activeProjectId) return;
+
+    const instruction = (instructionOverride ?? aiInstruction).trim();
+    const scope = scopeOverride ?? aiScope;
+    const targetIds =
+      scope === "selection"
+        ? (idsOverride ?? (selectedBlock ? [selectedBlock.id] : []))
+        : [];
+
+    if (!instruction) {
+      setAiMessage({
+        role: "error",
+        text: "Tell Unfold what to change first — a phrase, a sentence, or a full instruction.",
+        at: stampNow(),
+      });
+      return;
+    }
+    if (scope === "selection" && targetIds.length === 0) {
+      setAiMessage({
+        role: "error",
+        text: "Select a piece of text on the page first, or switch the scope to the whole document.",
+        at: stampNow(),
+      });
+      return;
+    }
+
+    setAiBusy(true);
+    setAiMessage(null);
+
+    try {
+      const payload = {
+        instruction,
+        scope,
+        selectedIds: targetIds,
+        pages: pagesRef.current.map((page, index) => ({
+          pageIndex: index,
+          blocks: page.blocks.map((block) => ({
+            id: block.id,
+            text: block.text,
+            fontSize: block.fontSize,
+            fontFamily: block.fontFamily,
+            fontName: block.fontName,
+            bold: block.bold,
+            italic: block.italic,
+            color: block.color,
+            align: block.align,
+          })),
+        })),
+      };
+
+      const response = await apiJson<AskResponse>("/api/ai/ask", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      // If the person switched documents while the model was thinking, do not
+      // apply the edits to whatever happens to be open now.
+      if (projectIdRef.current !== activeProjectId) return;
+
+      const existingIds = new Set(
+        pagesRef.current.flatMap((page) => page.blocks.map((block) => block.id)),
+      );
+      const usableEdits = response.edits.filter(
+        (edit) =>
+          existingIds.has(edit.blockId) &&
+          ((typeof edit.text === "string" && edit.text !== undefined) ||
+            (edit.style !== undefined &&
+              Object.keys(edit.style).length > 0)),
+      );
+
+      if (usableEdits.length > 0) {
+        const editMap = new Map(
+          usableEdits.map((edit) => [edit.blockId, edit] as const),
+        );
+        applyPages((previous) =>
+          previous.map((page) => ({
+            ...page,
+            blocks: page.blocks.map((block) => {
+              const edit = editMap.get(block.id);
+              if (!edit) return block;
+              const next: TextBlock = {
+                ...block,
+                ...(typeof edit.text === "string" ? { text: edit.text } : {}),
+                ...(edit.style ?? {}),
+              };
+              return syncBlock(next);
+            }),
+          })),
+        );
+
+        setAiMessage({
+          role: "assistant",
+          text: response.message,
+          engine: response.engineLabel,
+          count: usableEdits.length,
+          note:
+            response.fallbackReason && response.fallbackReason !== response.message
+              ? response.fallbackReason
+              : null,
+          at: stampNow(),
+        });
+        setAiInstruction("");
+        await createRevision(`AI · ${instruction}`, activeProjectId);
+      } else {
+        setAiMessage({
+          role: "assistant",
+          text: response.message,
+          engine: response.engineLabel,
+          count: 0,
+          note: response.fallbackReason ?? null,
+          at: stampNow(),
+        });
+      }
+    } catch (error) {
+      if (projectIdRef.current === activeProjectId) {
+        setAiMessage({
+          role: "error",
+          text: getErrorMessage(error),
+          at: stampNow(),
+        });
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const snapshotNow = async () => {
+    if (!projectId || snapshotBusy) return;
+    setSnapshotBusy(true);
+    const ok = await createRevision("Manual snapshot");
+    setSnapshotBusy(false);
+    if (ok) showNotice("success", "Snapshot saved to version history.");
+  };
+
+  const restoreRevision = async (revisionId: string) => {
+    if (!projectId || snapshotBusy || restoringRevisionId !== null) return;
+    setRestoringRevisionId(revisionId);
+    endTransaction();
+    const activeProjectId = projectId;
+    try {
+      const data = await apiJson<{ revision: RevisionDetail }>(
+        `/api/projects/${activeProjectId}/revisions/${revisionId}`,
+      );
+      const restoredPages = data.revision.pages;
+      if (!restoredPages || restoredPages.length === 0) {
+        throw new Error("That version doesn’t contain any pages.");
+      }
+
+      applyPages(() => restoredPages);
+      pagesRef.current = restoredPages;
+      setActivePageId(restoredPages[0].id);
+      setSelectedBlockId(null);
+      setAddTextMode(false);
+      setZoom(1);
+      setAiMessage(null);
+      setDocNotice(null);
+
+      await createRevision(
+        `Restored · ${data.revision.label}`,
+        activeProjectId,
+      );
+      showNotice("success", `Restored “${data.revision.label}”.`);
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    } finally {
+      setRestoringRevisionId(null);
+    }
+  };
+
+  const deleteProject = async (targetId: string) => {
+    const target = projects.find((project) => project.id === targetId);
+    const confirmed = window.confirm(
+      `Delete “${target?.title ?? "this document"}” and its version history? This can’t be undone.`,
+    );
+    if (!confirmed) return;
+
+    try {
+      await apiJson<{ ok: boolean }>(`/api/projects/${targetId}`, {
+        method: "DELETE",
+      });
+      const remaining = projects.filter((project) => project.id !== targetId);
+      setProjects(remaining);
+
+      if (projectIdRef.current === targetId) {
+        if (remaining.length > 0) {
+          await openProject(remaining[0].id);
+        } else {
+          clearEditor();
+        }
+      }
+      showNotice("success", "Document deleted from your workspace.");
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    }
+  };
+
+  const handleExport = async (format: ExportFormat) => {
+    setExportOpen(false);
+    if (!projectId || exportBusy) return;
+    setExportBusy(format);
+    try {
+      const current = pagesRef.current;
+      const detail = format === "pdf" ? "PDF" : format === "docx" ? "Word" : format === "md" ? "Markdown" : "text";
+      await exportDocument({
+        pages: current,
+        images: pageImages,
+        title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
+        format,
+      });
+      showNotice("success", `Your ${detail} file is downloading.`);
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
+  // Effects ----------------------------------------------------------------
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAddTextMode(false);
+        setExportOpen(false);
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey) || isTypingTarget(event.target)) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key === "z") {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+      } else if (key === "y") {
+        event.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [undo, redo]);
+
+  useEffect(() => {
+    // Keep selection pointers valid when a page or block disappears. Defer to a
+    // frame so the effect never triggers a synchronous re-render cascade.
+    if (
+      !(
+        (selectedBlockId &&
+          !pages.some((page) =>
+            page.blocks.some((block) => block.id === selectedBlockId),
+          )) ||
+        (pages.length > 0 &&
+          (!activePageId || !pages.some((page) => page.id === activePageId)))
+      )
+    ) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      if (
+        selectedBlockId &&
+        !pagesRef.current.some((page) =>
+          page.blocks.some((block) => block.id === selectedBlockId),
+        )
+      ) {
+        setSelectedBlockId(null);
+      }
+      if (
+        pagesRef.current.length > 0 &&
+        (!activePageId ||
+          !pagesRef.current.some((page) => page.id === activePageId))
+      ) {
+        setActivePageId(pagesRef.current[0].id);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pages, activePageId, selectedBlockId]);
+
+  // Warn when an edited original block has grown past its original footprint,
+  // because replacement text can only be repainted inside that box without
+  // covering neighbouring content.
+  useEffect(() => {
+    const measurable = Boolean(
+      selectedBlock &&
+        !selectedBlock.isNew &&
+        selectedBlockId &&
+        selectedBlock.edited,
+    );
+    const frame = window.requestAnimationFrame(() => {
+      if (!measurable || !selectedBlock || !selectedBlockId) {
+        setOverflowWarning(false);
+        return;
+      }
+      const element = document.querySelector<HTMLElement>(
+        `[data-block-id="${selectedBlockId}"]`,
+      );
+      if (!element) {
+        setOverflowWarning(false);
+        return;
+      }
+      // The block's original height is measured from the PDF text layer, so
+      // allow a fraction of a line for CSS/PDF line-height differences before
+      // calling a replacement "too tall".
+      const limit = selectedBlock.height * displayScale;
+      const tolerance = Math.max(3, selectedBlock.fontSize * displayScale * 0.25);
+      setOverflowWarning(element.scrollHeight > limit + tolerance);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pages, selectedBlock, selectedBlockId, displayScale]);
+
+  useEffect(() => {
+    const node = scrollRef.current;
+    if (!node) return;
+    const measure = () => {
+      const styles = window.getComputedStyle(node);
+      const left = Number.parseFloat(styles.paddingLeft || "0");
+      const right = Number.parseFloat(styles.paddingRight || "0");
+      setAvailWidth(Math.max(160, node.clientWidth - left - right));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasDocument]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    if (suppressSaveRef.current) {
+      suppressSaveRef.current = false;
+      return;
+    }
+
+    setSaveState("saving");
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await apiJson<{ project: ProjectSummary }>(
+          `/api/projects/${projectId}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ pages: pagesRef.current }),
+          },
+        );
+        setSaveState("saved");
+        setProjects((previous) =>
+          previous.map((project) =>
+            project.id === projectId
+              ? {
+                  ...project,
+                  pageCount: data.project.pageCount,
+                  updatedAt: data.project.updatedAt,
+                }
+              : project,
+          ),
+        );
+      } catch {
+        setSaveState("error");
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [pages, projectId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const boot = async () => {
+      try {
+        const [status, list] = await Promise.all([
+          apiJson<AiStatus>("/api/ai/status").catch(() => null),
+          apiJson<{ projects: ProjectSummary[] }>("/api/projects"),
+        ]);
+        if (cancelled) return;
+        setAiStatus(status ?? FALLBACK_AI_STATUS);
+        setProjects(list.projects);
+
+        const wantsSample =
+          new URLSearchParams(window.location.search).get("sample") === "1";
+        if (wantsSample) {
+          window.history.replaceState({}, "", "/workspace");
+          setLoadingWorkspace(false);
+          await createSampleDocument();
+          return;
+        }
+
+        if (list.projects.length > 0) {
+          await openProject(list.projects[0].id);
+          return;
+        }
+        setLoadingWorkspace(false);
+      } catch (error) {
+        if (!cancelled) {
+          showNotice("error", getErrorMessage(error));
+          setLoadingWorkspace(false);
+        }
+      }
+    };
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+    // The boot routine only uses refs, stable setters and helpers that do not
+    // read changing state, so it runs once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  // Page shell -------------------------------------------------------------
+  return (
+    <div className="flex min-h-dvh flex-col bg-paper">
+      <header className="sticky top-0 z-40 flex h-16 shrink-0 items-center gap-2 border-b border-ink/10 bg-paper/90 px-3 backdrop-blur sm:gap-3 sm:px-5">
+        {hasDocument ? (
+          <button
+            type="button"
+            onClick={() => setMobileFilesOpen(true)}
+            aria-label="Open files and pages"
+            className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 lg:hidden"
+          >
+            <PanelLeft className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : null}
+
+        <Brand compact responsive className="shrink-0" />
+
+        {currentProject ? (
+          <>
+            <span
+              aria-hidden="true"
+              className="hidden h-6 w-px bg-ink/10 md:block"
+            />
+            <input
+              aria-label="Document title"
+              value={titleDraft}
+              onChange={(event) => setTitleDraft(event.target.value)}
+              onBlur={() => void commitTitle()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                } else if (event.key === "Escape") {
+                  setTitleDraft(currentProject.title);
+                  event.currentTarget.blur();
+                }
+              }}
+              maxLength={160}
+              spellCheck={false}
+              className="hidden max-w-[360px] min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1.5 font-serif text-[19px] font-semibold tracking-[-0.015em] text-ink outline-none transition-colors hover:border-ink/10 focus:border-ink/20 focus:bg-paper-3 md:block"
+            />
+          </>
+        ) : null}
+
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
+          {hasDocument ? (
+            <>
+              <span
+                role="status"
+                aria-live="polite"
+                className="mr-1 hidden items-center gap-1.5 text-[11px] text-soft md:inline-flex"
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    saveState === "saved"
+                      ? "bg-moss"
+                      : saveState === "saving"
+                        ? "animate-pulse bg-butter"
+                        : "bg-flame",
+                  )}
+                />
+                {saveState === "saved"
+                  ? "Saved"
+                  : saveState === "saving"
+                    ? "Saving…"
+                    : "Save failed"}
+              </span>
+
+              <IconButton
+                label="Undo"
+                title="Undo (Ctrl/⌘ + Z)"
+                onClick={undo}
+                disabled={!canUndo || isBusy || aiBusy}
+              >
+                <Undo2 className="h-4 w-4" aria-hidden="true" />
+              </IconButton>
+              <IconButton
+                label="Redo"
+                title="Redo (Ctrl/⌘ + Shift + Z)"
+                onClick={redo}
+                disabled={!canRedo || isBusy || aiBusy}
+              >
+                <Redo2 className="h-4 w-4" aria-hidden="true" />
+              </IconButton>
+
+              <div className="relative">
+                {exportOpen ? (
+                  <button
+                    type="button"
+                    aria-label="Close export menu"
+                    onClick={() => setExportOpen(false)}
+                    className="fixed inset-0 z-40 cursor-default"
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setExportOpen((value) => !value)}
+                  aria-expanded={exportOpen}
+                  aria-haspopup="menu"
+                  disabled={exportBusy !== null}
+                  className="relative z-50 inline-flex h-9 items-center gap-1.5 rounded-full bg-ink px-3.5 text-xs font-semibold text-paper transition-colors hover:bg-flame disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px]"
+                >
+                  {exportBusy ? (
+                    <span className="spinner" aria-hidden="true" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{exportBusy ? "Exporting…" : "Export"}</span>
+                  <ChevronDown
+                    className="h-3.5 w-3.5 opacity-60"
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {exportOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="Export format"
+                    className="absolute right-0 top-full z-50 mt-2 w-[292px] max-w-[calc(100vw-1.5rem)] rounded-2xl border border-ink/10 bg-paper-3 p-2 shadow-2xl"
+                  >
+                    <p className="px-2 pb-1.5 pt-1 font-mono text-[9.5px] uppercase tracking-[0.18em] text-soft">
+                      Take it with you
+                    </p>
+                    {EXPORT_OPTIONS.map((option) => (
+                      <button
+                        key={option.format}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void handleExport(option.format)}
+                        className="flex w-full items-start gap-3 rounded-xl px-2 py-2.5 text-left transition-colors hover:bg-paper-2/80"
+                      >
+                        <span className="mt-0.5 inline-flex h-8 w-9 flex-none items-center justify-center rounded-lg border border-ink/10 bg-paper font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-flame">
+                          {option.badge}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-[13px] font-semibold text-ink">
+                            {option.label}
+                          </span>
+                          <span className="mt-0.5 block text-[11.5px] leading-5 text-soft">
+                            {option.hint}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    <p className="mt-1 border-t border-ink/10 px-2 pb-1 pt-2 text-[10.5px] leading-5 text-soft">
+                      PDF keeps the original page and repaints only edited
+                      blocks. Word, Markdown, and text reflow your edits
+                      cleanly.
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+        </div>
+      </header>
+
+      {loadingWorkspace && !hasDocument ? (
+        <div className="flex flex-1 items-center justify-center px-5 py-24">
+          <div className="text-center">
+            <span
+              className="spinner spinner-lg mx-auto block text-flame"
+              aria-hidden="true"
+            />
+            <p className="mt-4 font-serif text-2xl">Opening your workspace…</p>
+            <p className="mt-1 text-sm text-soft">
+              Finding your most recent document.
+            </p>
+          </div>
+        </div>
+      ) : hasDocument && activePage ? (
+        <div className="flex min-h-0 flex-1 flex-col lg:grid lg:h-[calc(100dvh-4rem)] lg:grid-cols-[264px_minmax(0,1fr)_376px] lg:overflow-hidden">
+          <aside className="hidden min-h-0 border-r border-ink/10 bg-paper-3/60 lg:block">
+            <ProjectSidebar
+              projects={projects}
+              currentProjectId={projectId}
+              pages={pages}
+              activePageId={activePageId}
+              pageImages={pageImages}
+              onSelectProject={(id) => void openProject(id)}
+              onDeleteProject={(id) => void deleteProject(id)}
+              onNewFile={() => {
+                setMobileFilesOpen(false);
+                fileInputRef.current?.click();
+              }}
+              onSelectPage={selectPage}
+              disabled={isBusy}
+            />
+          </aside>
+
+          <main className="flex min-h-[70dvh] min-w-0 flex-col lg:min-h-0 lg:overflow-hidden">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-ink/10 bg-paper-3/70 px-3 py-2 sm:px-4">
+              <div className="mr-1 flex items-center gap-1.5">
+                <IconButton
+                  label="Previous page"
+                  onClick={() => stepPage(-1)}
+                  disabled={activePageIndex <= 0}
+                >
+                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <span className="min-w-[86px] text-center font-mono text-[10.5px] uppercase tracking-[0.14em] text-soft">
+                  Page {activePageIndex + 1} / {pages.length}
+                </span>
+                <IconButton
+                  label="Next page"
+                  onClick={() => stepPage(1)}
+                  disabled={activePageIndex >= pages.length - 1}
+                >
+                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+              </div>
+
+              <span
+                aria-hidden="true"
+                className="hidden h-6 w-px bg-ink/10 sm:block"
+              />
+
+              <div className="flex items-center gap-1.5">
+                <IconButton
+                  label="Zoom out"
+                  onClick={() => setZoom((value) => clamp(value - 0.1, 0.5, 2))}
+                  disabled={zoom <= 0.5}
+                >
+                  <ZoomOut className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <span className="w-11 text-center font-mono text-[10.5px] text-soft">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <IconButton
+                  label="Zoom in"
+                  onClick={() => setZoom((value) => clamp(value + 0.1, 0.5, 2))}
+                  disabled={zoom >= 2}
+                >
+                  <ZoomIn className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Fit page to width"
+                  onClick={() => setZoom(1)}
+                  disabled={zoom === 1}
+                >
+                  <Maximize className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+              </div>
+
+              <span
+                aria-hidden="true"
+                className="hidden h-6 w-px bg-ink/10 sm:block"
+              />
+
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                <IconButton
+                  label={
+                    addTextMode ? "Cancel adding text" : "Add a text block"
+                  }
+                  title={
+                    addTextMode
+                      ? "Cancel adding text (Esc)"
+                      : "Add a text block, then click on the page"
+                  }
+                  active={addTextMode}
+                  onClick={() => setAddTextMode((value) => !value)}
+                  disabled={aiBusy}
+                >
+                  <Type className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Add a blank page"
+                  onClick={addBlankPage}
+                  disabled={aiBusy}
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Duplicate this page"
+                  onClick={duplicatePage}
+                  disabled={aiBusy}
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Move this page earlier"
+                  onClick={() => movePage(-1)}
+                  disabled={activePageIndex <= 0 || aiBusy}
+                >
+                  <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Move this page later"
+                  onClick={() => movePage(1)}
+                  disabled={activePageIndex >= pages.length - 1 || aiBusy}
+                >
+                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label="Delete this page"
+                  onClick={deletePage}
+                  disabled={pages.length <= 1 || aiBusy}
+                  className="hover:border-flame/40 hover:text-flame"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+              </div>
+            </div>
+
+            {docNotice ? (
+              <div className="flex shrink-0 items-start gap-2 border-b border-butter/60 bg-butter/25 px-4 py-2 text-[12px] leading-5 text-ink">
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 flex-none text-flame"
+                  aria-hidden="true"
+                />
+                <p className="flex-1">{docNotice}</p>
+                <button
+                  type="button"
+                  onClick={() => setDocNotice(null)}
+                  aria-label="Dismiss notice"
+                  className="mt-0.5 text-soft transition-colors hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
+            {addTextMode ? (
+              <div className="flex shrink-0 items-center gap-2 border-b border-flame/20 bg-flame/[0.06] px-4 py-2 text-[12px] leading-5 text-ink">
+                <Type className="h-3.5 w-3.5 flex-none text-flame" aria-hidden="true" />
+                Click anywhere on the page to place a new text block. Press Esc
+                to cancel.
+              </div>
+            ) : null}
+
+            <div
+              ref={scrollRef}
+              className="dot-grid thin-scrollbar min-h-0 flex-1 overflow-auto bg-paper-2/60 p-4 sm:p-8"
+            >
+              <div className="mx-auto flex flex-col items-center">
+                <div
+                  className="document-shadow overflow-hidden"
+                  style={{ width: activePage.width * displayScale }}
+                >
+                  <PageCanvas
+                    page={activePage}
+                    imageUrl={
+                      activePage.sourcePageIndex !== null
+                        ? pageImages[activePage.sourcePageIndex]
+                        : undefined
+                    }
+                    scale={displayScale}
+                    selectedBlockId={selectedBlockId}
+                    addTextMode={addTextMode}
+                    onSelectBlock={(blockId) => {
+                      setSelectedBlockId(blockId);
+                      if (blockId) setAddTextMode(false);
+                    }}
+                    onPlaceText={addTextAt}
+                  />
+                </div>
+                <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
+                  Click text on the page to edit it. Only changed blocks are
+                  repainted; untouched lines stay crisp in the original layout.
+                </p>
+              </div>
+            </div>
+          </main>
+
+          <Inspector
+            projectId={projectId}
+            selectedBlock={selectedBlock}
+            overflowWarning={overflowWarning}
+            aiStatus={aiStatus}
+            aiBusy={aiBusy}
+            aiMessage={aiMessage}
+            aiScope={aiScope}
+            aiInstruction={aiInstruction}
+            onAiScopeChange={setAiScope}
+            onAiInstructionChange={setAiInstruction}
+            onAsk={() => void runAi()}
+            onQuickAi={(instruction) =>
+              void runAi(
+                instruction,
+                "selection",
+                selectedBlock ? [selectedBlock.id] : [],
+              )
+            }
+            onUpdateText={updateSelectedText}
+            onUpdateStyle={updateSelectedStyle}
+            onBeginTextEdit={beginTransaction}
+            onEndTextEdit={endTransaction}
+            onResetBlock={resetSelectedBlock}
+            onDeleteBlock={deleteSelectedBlock}
+            revisions={revisions}
+            snapshotBusy={snapshotBusy}
+            restoringRevisionId={restoringRevisionId}
+            onSnapshot={() => void snapshotNow()}
+            onRestoreRevision={(revisionId) => void restoreRevision(revisionId)}
+          />
+        </div>
+      ) : (
+        <div className="flex flex-1 flex-col items-center px-5 py-12 sm:py-16">
+          <div className="w-full max-w-3xl text-center">
+            <p className="inline-flex items-center gap-2 rounded-full border border-ink/15 bg-paper-3 px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.18em] text-soft">
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-flame"
+                aria-hidden="true"
+              />
+              Your workspace · no account
+            </p>
+            <h1 className="mt-6 font-serif text-[clamp(2.7rem,7vw,4.9rem)] leading-[0.93] tracking-[-0.04em] text-ink">
+              Bring us your{" "}
+              <span className="relative inline-block italic">
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-[-0.04em] bottom-[0.08em] -z-10 h-[0.3em] -rotate-1 bg-butter/85"
+                />
+                <span className="relative">flattest</span>
+              </span>{" "}
+              PDF.
+            </h1>
+            <p className="mx-auto mt-5 max-w-xl text-[16px] leading-[1.75] text-soft sm:text-[17px]">
+              Drop in a text-based PDF and Unfold will turn its text layer into
+              paragraphs you can edit on the page. You can also start with a
+              short sample brief if you would rather look around first.
+            </p>
+
+            <div
+              onDragEnter={(event) => {
+                event.preventDefault();
+                setDragActive(true);
+              }}
+              onDragOver={(event) => {
+                event.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={(event) => {
+                if (
+                  !event.currentTarget.contains(event.relatedTarget as Node | null)
+                ) {
+                  setDragActive(false);
+                }
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                setDragActive(false);
+                const file = event.dataTransfer.files?.[0];
+                if (file) void handleFile(file);
+                else showNotice("error", "That drop didn’t include a file.");
+              }}
+              className={cn(
+                "mx-auto mt-9 w-full max-w-2xl rounded-[28px] border-2 border-dashed p-6 text-center transition-colors sm:p-10",
+                dragActive
+                  ? "border-flame bg-flame/[0.06]"
+                  : "border-ink/20 bg-paper-3/70",
+              )}
+            >
+              <span
+                className={cn(
+                  "mx-auto flex h-14 w-14 items-center justify-center rounded-full border transition-colors",
+                  dragActive
+                    ? "border-flame bg-flame text-paper"
+                    : "border-ink/10 bg-paper text-flame",
+                )}
+              >
+                <Upload className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <p className="mt-4 font-serif text-2xl tracking-[-0.02em] text-ink">
+                {dragActive ? "Drop it right here." : "Drop a PDF here."}
+              </p>
+              <p className="mx-auto mt-1.5 max-w-sm text-sm leading-6 text-soft">
+                Up to 40 pages and 12 MB. Text-based PDFs work best; scanned
+                images have no text layer to edit yet.
+              </p>
+              <div className="mt-6 flex flex-col items-center justify-center gap-3 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-11 items-center justify-center rounded-full bg-ink px-5 text-sm font-semibold text-paper transition-colors hover:bg-flame"
+                >
+                  Choose a PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void createSampleDocument()}
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-ink/20 bg-paper-3/60 px-5 text-sm font-medium text-ink transition-colors hover:border-ink/50 hover:bg-paper-3"
+                >
+                  <Sparkles className="h-4 w-4 text-flame" aria-hidden="true" />
+                  Try a sample brief
+                </button>
+              </div>
+            </div>
+
+            <div className="mx-auto mt-7 grid max-w-2xl gap-x-6 gap-y-2.5 text-left text-[13px] leading-6 text-soft sm:grid-cols-3">
+              {[
+                "Edit any paragraph in place",
+                "Repaint only what changed",
+                "Export to PDF, Word, Markdown, or text",
+              ].map((item) => (
+                <span key={item} className="flex items-start gap-2">
+                  <Check
+                    className="mt-1 h-3.5 w-3.5 flex-none text-flame"
+                    aria-hidden="true"
+                  />
+                  {item}
+                </span>
+              ))}
+            </div>
+
+            {projects.length > 0 ? (
+              <div className="mx-auto mt-12 w-full max-w-2xl text-left">
+                <h2 className="font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-soft">
+                  Pick up where you left off
+                </h2>
+                <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {projects.slice(0, 4).map((project) => (
+                    <li key={project.id}>
+                      <button
+                        type="button"
+                        onClick={() => void openProject(project.id)}
+                        className="flex w-full items-center gap-3 rounded-2xl border border-ink/10 bg-paper-3 px-3.5 py-3 text-left transition-colors hover:border-flame/45"
+                      >
+                        <span className="flex h-9 w-9 flex-none items-center justify-center rounded-[10px] border border-ink/10 bg-paper text-flame">
+                          <FileText className="h-4 w-4" aria-hidden="true" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block truncate font-serif text-[16px] leading-5 text-ink">
+                            {project.title}
+                          </span>
+                          <span className="mt-0.5 block truncate text-[11px] text-soft">
+                            {project.pageCount}{" "}
+                            {project.pageCount === 1 ? "page" : "pages"} ·{" "}
+                            {timeAgo(project.updatedAt)}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
+            <p className="mx-auto mt-10 max-w-lg text-xs leading-5 text-soft/80">
+              Files stay in a private workspace keyed to this browser. Nothing
+              is public, and there is no account to verify.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) void handleFile(file);
+        }}
+      />
+
+      {mobileFilesOpen && hasDocument ? (
+        <div className="fixed inset-0 z-50 lg:hidden">
+          <button
+            type="button"
+            aria-label="Close files and pages"
+            onClick={() => setMobileFilesOpen(false)}
+            className="absolute inset-0 bg-ink/45"
+          />
+          <div className="absolute inset-y-0 left-0 w-[86%] max-w-sm border-r border-ink/10 bg-paper-3 shadow-2xl">
+            <ProjectSidebar
+              projects={projects}
+              currentProjectId={projectId}
+              pages={pages}
+              activePageId={activePageId}
+              pageImages={pageImages}
+              onSelectProject={(id) => void openProject(id)}
+              onDeleteProject={(id) => void deleteProject(id)}
+              onNewFile={() => {
+                setMobileFilesOpen(false);
+                fileInputRef.current?.click();
+              }}
+              onSelectPage={selectPage}
+              onClose={() => setMobileFilesOpen(false)}
+              disabled={isBusy}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {busy ? <BusyOverlay busy={busy} /> : null}
+      {notice ? (
+        <Toast notice={notice} onDismiss={() => setNotice(null)} />
+      ) : null}
+    </div>
+  );
+}

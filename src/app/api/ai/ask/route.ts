@@ -1,0 +1,55 @@
+import { askUnfold } from "@/lib/ai/ask";
+import { askRequestSchema } from "@/lib/schemas";
+import {
+  jsonError,
+  readJson,
+} from "@/lib/server/http";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+const MAX_BLOCKS = 650;
+
+export async function POST(request: Request) {
+  const parsed = askRequestSchema.safeParse(await readJson(request));
+  if (!parsed.success) {
+    return jsonError("That request was missing instructions or editable text.", 400);
+  }
+
+  const { instruction, scope, selectedIds = [], pages } = parsed.data;
+  const selected = new Set(selectedIds);
+
+  if (scope === "selection" && selected.size === 0) {
+    return jsonError("Select a piece of text on the page first.", 400);
+  }
+
+  const blocks = pages
+    .flatMap((page) =>
+      page.blocks.map((block) => ({
+        id: block.id,
+        text: block.text,
+        fontSize: block.fontSize,
+      })),
+    )
+    .filter((block) => block.text.trim().length > 0)
+    .filter((block) => scope === "document" || selected.has(block.id));
+
+  if (blocks.length === 0) {
+    return jsonError("There is no editable text in that selection.", 400);
+  }
+  if (blocks.length > MAX_BLOCKS) {
+    return jsonError(
+      "This file has more text than one pass can handle. Select a section, or split the PDF and try again.",
+      413,
+    );
+  }
+
+  try {
+    const result = await askUnfold({ instruction, scope, blocks });
+    return Response.json(result);
+  } catch (error) {
+    console.error("[unfold] AI edit failed", error);
+    return jsonError("Unfold couldn’t finish that edit. Please try again.", 500);
+  }
+}

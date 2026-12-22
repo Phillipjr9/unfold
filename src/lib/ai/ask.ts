@@ -1,0 +1,334 @@
+import { z } from "zod";
+import {
+  clamp,
+  normalizeHexColor,
+  resolveFontRequest,
+} from "@/lib/format";
+import type {
+  AiBlockInput,
+  AiEdit,
+  AiScope,
+  AskResponse,
+  BlockStyle,
+} from "@/lib/types";
+import { localAsk } from "./local";
+import { callModel, getProvider, type ModelProvider } from "./provider";
+
+const MODEL_MAX_BATCHES = 8;
+const MODEL_BATCH_BLOCKS = 22;
+const MODEL_BATCH_CHARS = 7200;
+
+const styleSchema = z
+  .object({
+    fontSize: z.number().optional(),
+    fontFamily: z.string().max(80).optional(),
+    fontName: z.string().max(120).optional(),
+    bold: z.boolean().optional(),
+    italic: z.boolean().optional(),
+    color: z.string().max(20).optional(),
+    align: z.enum(["left", "center", "right"]).optional(),
+    lineHeight: z.number().optional(),
+  })
+  .strict();
+
+const replySchema = z.object({
+  summary: z.string().optional(),
+  edits: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        blockId: z.string().optional(),
+        text: z.string().max(60000).optional(),
+        style: styleSchema.optional(),
+      }),
+    )
+    .max(400)
+    .default([]),
+});
+
+const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF, working only from the block ids and text supplied.
+
+Return ONLY valid JSON in this exact shape:
+{"summary":"one short sentence describing what changed","edits":[{"id":"the exact block id","text":"replacement text","style":{"fontFamily":"georgia","bold":true}}]}
+
+Rules:
+- Include only blocks that actually change. Never invent or guess block ids.
+- Return plain text only in "text" — no markdown, HTML, or quotation marks around the value.
+- Keep every fact, name, number, date, and unit unchanged unless the instruction explicitly asks to change it.
+- A block is one visual paragraph, heading, or line of the document. Keep replacements close to the original length unless the instruction asks to shorten or expand.
+- Match the language of the original unless asked to translate.
+- Turn line breaks into spaces inside a paragraph. Bullet lists may use "• " at the start of each line.
+- You may change typography with a "style" object. Use fontFamily values from the catalog when the instruction names a font (for example "georgia", "calibri", "times-new-roman", "courier-new", "playfair-display", "jetbrains-mono"); for a font outside the catalog, use a slugified fontFamily and put the original name in style.fontName. Style may also set fontSize, bold, italic, color, align, and lineHeight.
+- If nothing should change, return {"summary":"...","edits":[]}.`;
+
+function batchBlocks(blocks: AiBlockInput[]): AiBlockInput[][] {
+  const batches: AiBlockInput[][] = [];
+  let current: AiBlockInput[] = [];
+  let charCount = 0;
+
+  for (const block of blocks) {
+    const length = Math.min(block.text.length, 9000);
+    const wouldOverflow =
+      current.length >= MODEL_BATCH_BLOCKS || charCount + length > MODEL_BATCH_CHARS;
+    if (current.length > 0 && wouldOverflow) {
+      batches.push(current);
+      current = [];
+      charCount = 0;
+    }
+    current.push(block);
+    charCount += length;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+function parseModelJson(raw: string): z.infer<typeof replySchema> {
+  let text = raw.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) text = fenced[1].trim();
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    text = text.slice(firstBrace, lastBrace + 1);
+  }
+  const parsed: unknown = JSON.parse(text);
+  return replySchema.parse(parsed);
+}
+
+function sanitizeSummary(summary: string | undefined): string {
+  if (!summary) return "";
+  return summary.replace(/\s+/g, " ").trim().slice(0, 260);
+}
+
+function sanitizeStyle(
+  style: z.infer<typeof styleSchema> | undefined,
+  original: AiBlockInput,
+): Partial<BlockStyle> | undefined {
+  if (!style) return undefined;
+  const next: Partial<BlockStyle> = {};
+
+  if (typeof style.fontSize === "number" && Number.isFinite(style.fontSize)) {
+    next.fontSize = clamp(style.fontSize, 4, 200);
+  }
+  if (typeof style.fontFamily === "string" && style.fontFamily.trim()) {
+    const resolved = resolveFontRequest(
+      style.fontName?.trim() || style.fontFamily,
+    );
+    next.fontFamily = resolved.fontFamily;
+    next.fontName = resolved.fontName;
+  } else if (typeof style.fontName === "string" && style.fontName.trim()) {
+    const resolved = resolveFontRequest(style.fontName);
+    next.fontFamily = resolved.fontFamily;
+    next.fontName = resolved.fontName;
+  }
+  if (typeof style.bold === "boolean") next.bold = style.bold;
+  if (typeof style.italic === "boolean") next.italic = style.italic;
+  if (typeof style.color === "string" && style.color.trim()) {
+    next.color = normalizeHexColor(style.color, original.color ?? "#17211c");
+  }
+  if (style.align === "left" || style.align === "center" || style.align === "right") {
+    next.align = style.align;
+  }
+  if (typeof style.lineHeight === "number" && Number.isFinite(style.lineHeight)) {
+    next.lineHeight = clamp(style.lineHeight, 1, 2.4);
+  }
+
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function withPeriod(value: string): string {
+  if (!value) return value;
+  return /[.!?…]["')\]]?$/.test(value) ? value : `${value}.`;
+}
+
+function countLabel(count: number): string {
+  return `${count} ${count === 1 ? "block" : "blocks"}`;
+}
+
+async function askModelForBatch(
+  provider: ModelProvider,
+  instruction: string,
+  scope: AiScope,
+  batch: AiBlockInput[],
+): Promise<{ edits: AiEdit[]; summary: string }> {
+  const user = JSON.stringify({
+    instruction,
+    scope: scope === "document" ? "whole document" : "selected blocks only",
+    blocks: batch.map((block) => ({
+      id: block.id,
+      text: block.text,
+      fontSize: block.fontSize,
+      fontFamily: block.fontFamily,
+      fontName: block.fontName,
+      bold: block.bold,
+      italic: block.italic,
+      color: block.color,
+      align: block.align,
+    })),
+  });
+
+  const raw = await callModel(provider, SYSTEM_PROMPT, user);
+  const reply = parseModelJson(raw);
+  const byId = new Map(batch.map((block) => [block.id, block]));
+  const allowDelete = /\b(delete|remove|clear|drop|erase)\b/i.test(instruction);
+  const edits: AiEdit[] = [];
+  const seen = new Set<string>();
+
+  for (const edit of reply.edits) {
+    const id = edit.id ?? edit.blockId;
+    if (!id || seen.has(id)) continue;
+    const original = byId.get(id);
+    if (!original) continue;
+    const style = sanitizeStyle(edit.style, original);
+    const text = edit.text;
+    const hasText = typeof text === "string";
+    const textChanged = hasText && text !== original.text;
+    const textDeleted = hasText && !text.trim() && allowDelete;
+    if (!textChanged && !textDeleted && !style) continue;
+    if (hasText && text.length > 30000) continue;
+    seen.add(id);
+    const next: AiEdit = { blockId: id };
+    if (hasText) next.text = text;
+    if (style) next.style = style;
+    edits.push(next);
+  }
+
+  return { edits, summary: sanitizeSummary(reply.summary) };
+}
+
+function mergeEdits(edits: AiEdit[]): AiEdit[] {
+  const merged = new Map<string, AiEdit>();
+  for (const edit of edits) {
+    const previous = merged.get(edit.blockId);
+    if (!previous) {
+      merged.set(edit.blockId, { ...edit, style: edit.style ? { ...edit.style } : undefined });
+      continue;
+    }
+    merged.set(edit.blockId, {
+      blockId: edit.blockId,
+      text: edit.text ?? previous.text,
+      style: { ...(previous.style ?? {}), ...(edit.style ?? {}) },
+    });
+  }
+  return [...merged.values()].filter(
+    (edit) =>
+      (typeof edit.text === "string") ||
+      (edit.style !== undefined && Object.keys(edit.style).length > 0),
+  );
+}
+
+/**
+ * Turn a natural-language instruction into block edits. A connected model is
+ * used when available; otherwise (and whenever a call fails) the local engine
+ * handles the request. Every model response is validated before it can reach
+ * the editor.
+ */
+export async function askUnfold(input: {
+  instruction: string;
+  scope: AiScope;
+  blocks: AiBlockInput[];
+}): Promise<AskResponse> {
+  const { instruction, scope } = input;
+  const blocks = input.blocks.filter((block) => block.text.trim().length > 0);
+
+  if (blocks.length === 0) {
+    return {
+      edits: [],
+      message: "There is no editable text in that selection.",
+      engine: "local",
+      engineLabel: "Local engine",
+    };
+  }
+
+  const provider = getProvider();
+  if (!provider) {
+    const local = localAsk(instruction, blocks, scope);
+    return {
+      ...local,
+      engine: "local",
+      engineLabel: "Local engine",
+      fallbackReason: null,
+    };
+  }
+
+  const batches = batchBlocks(blocks);
+  const modelBatches = batches.slice(0, MODEL_MAX_BATCHES);
+  const overflowBlocks = batches
+    .slice(MODEL_MAX_BATCHES)
+    .flatMap((batch) => batch);
+
+  const results = await Promise.allSettled(
+    modelBatches.map((batch) =>
+      askModelForBatch(provider, instruction, scope, batch),
+    ),
+  );
+
+  const allEdits: AiEdit[] = [];
+  const summaries: string[] = [];
+  const failedBatches: AiBlockInput[][] = [];
+  let succeeded = 0;
+
+  results.forEach((result, index) => {
+    if (result.status === "fulfilled") {
+      succeeded += 1;
+      allEdits.push(...result.value.edits);
+      if (result.value.summary) summaries.push(result.value.summary);
+    } else {
+      failedBatches.push(modelBatches[index]);
+    }
+  });
+
+  if (succeeded === 0) {
+    const local = localAsk(instruction, blocks, scope);
+    return {
+      ...local,
+      engine: "local",
+      engineLabel: "Local engine",
+      fallbackReason:
+        "The connected model didn’t return usable edits, so the built-in engine handled this request.",
+    };
+  }
+
+  let usedLocal = false;
+  const fallbackBlocks = [...failedBatches.flat(), ...overflowBlocks];
+  if (fallbackBlocks.length > 0) {
+    const local = localAsk(instruction, fallbackBlocks, scope);
+    if (local.edits.length > 0) {
+      allEdits.push(...local.edits);
+      usedLocal = true;
+      summaries.push("");
+    }
+  }
+
+  const edits = mergeEdits(allEdits);
+  const summary = summaries.find((item) => item.length > 0) ?? "";
+  let message = summary
+    ? withPeriod(summary)
+    : edits.length > 0
+      ? `Updated ${countLabel(edits.length)}.`
+      : "Nothing needed changing for that request.";
+
+  if (edits.length > 0) {
+    message = `${message.replace(/[.\s]+$/, "")} · ${countLabel(edits.length)} changed.`;
+  }
+
+  const notes: string[] = [];
+  if (usedLocal || failedBatches.length > 0) {
+    notes.push(
+      "Some sections were handled by the built-in engine because the connected model didn’t return usable edits for them.",
+    );
+  }
+  if (overflowBlocks.length > 0) {
+    notes.push(
+      "This is a very long file, so the tail was edited by the built-in engine. For a consistent voice on long documents, edit one section at a time.",
+    );
+  }
+
+  return {
+    edits,
+    message: notes.length > 0 ? `${message} ${notes.join(" ")}` : message,
+    engine: provider.kind,
+    engineLabel: provider.engineLabel,
+    fallbackReason: notes.length > 0 ? notes.join(" ") : null,
+  };
+}
