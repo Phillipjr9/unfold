@@ -105,6 +105,10 @@ Page previews, text recognition, and all exports run in the browser. The server
 stores the document's page state, the original file, and version history per
 workspace.
 
+Serverless hosts cap request and response sizes (4.5 MB on Vercel), so files
+upload in 3 MB pieces, large page data is sent gzipped, and large responses are
+streamed.
+
 ## Local development
 
 ```bash

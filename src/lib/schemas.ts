@@ -59,9 +59,8 @@ export const pagesSchema = z.array(pageStateSchema).min(1).max(MAX_PAGES);
 export const createProjectSchema = z.object({
   title: z.string().trim().min(1).max(160),
   fileName: z.string().trim().min(1).max(240),
-  fileSize: z.number().int().nonnegative().max(MAX_FILE_BYTES),
+  fileSize: z.number().int().positive().max(MAX_FILE_BYTES),
   mimeType: z.enum(SOURCE_TYPES).default("application/pdf"),
-  fileBase64: z.string().min(20).max(18_000_000),
   pages: pagesSchema,
 });
 

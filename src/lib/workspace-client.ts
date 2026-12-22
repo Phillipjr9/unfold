@@ -1,3 +1,5 @@
+import { UPLOAD_PIECE_BYTES, type PageState, type ProjectSummary, type SourceType } from "@/lib/types";
+
 export const WORKSPACE_HEADER = "x-unfold-workspace";
 const STORAGE_KEY = "unfold_workspace_id";
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,80}$/;
@@ -41,15 +43,24 @@ export function workspaceHeaders(initial?: HeadersInit): Headers {
   return headers;
 }
 
+/** Longer bodies are sent gzipped: page data shrinks to about a tenth. */
+const GZIP_ABOVE_CHARS = 1_000_000;
+
 export async function apiFetch(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
   const headers = workspaceHeaders(init.headers);
-  if (typeof init.body === "string" && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
+  let body = init.body;
+  if (typeof body === "string") {
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (body.length > GZIP_ABOVE_CHARS && typeof CompressionStream !== "undefined") {
+      const zipped = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
+      body = await new Response(zipped).blob();
+      headers.set("Content-Encoding", "gzip");
+    }
   }
-  return fetch(path, { ...init, headers, cache: "no-store" });
+  return fetch(path, { ...init, body, headers, cache: "no-store" });
 }
 
 export async function apiJson<T>(
@@ -68,4 +79,31 @@ export async function apiJson<T>(
     );
   }
   return payload as T;
+}
+
+/**
+ * Saves a new document: its record first, then its file in pieces. If a piece
+ * fails, the record is removed again.
+ */
+export async function createProject(
+  details: { title: string; fileName: string; mimeType: SourceType; pages: PageState[] },
+  file: ArrayBuffer,
+): Promise<ProjectSummary> {
+  const { project } = await apiJson<{ project: ProjectSummary }>("/api/projects", {
+    method: "POST",
+    body: JSON.stringify({ ...details, fileSize: file.byteLength }),
+  });
+  try {
+    for (let offset = 0; offset < file.byteLength; offset += UPLOAD_PIECE_BYTES) {
+      await apiJson(`/api/projects/${project.id}/file?offset=${offset}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file.slice(offset, offset + UPLOAD_PIECE_BYTES),
+      });
+    }
+  } catch (error) {
+    await apiFetch(`/api/projects/${project.id}`, { method: "DELETE" }).catch(() => undefined);
+    throw error;
+  }
+  return project;
 }

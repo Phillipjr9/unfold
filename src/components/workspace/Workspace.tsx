@@ -62,7 +62,7 @@ import {
   MAX_FILE_BYTES,
   MAX_PAGES,
 } from "@/lib/types";
-import { apiFetch, apiJson } from "@/lib/workspace-client";
+import { apiFetch, apiJson, createProject } from "@/lib/workspace-client";
 import { Inspector } from "./Inspector";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -225,16 +225,6 @@ function titleFromFileName(name: string): string {
   const base = fileStem(name).replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
   if (!base) return "Untitled document";
   return base.charAt(0).toUpperCase() + base.slice(1);
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  }
-  return btoa(binary);
 }
 
 function IconButton({
@@ -683,22 +673,12 @@ export function Workspace() {
       const hasText = analyzed.pages.some((page) => page.blocks.length > 0);
 
       setBusy({ percent: 97, label: "Saving to your workspace…" });
-      const created = await apiJson<{ project: ProjectSummary }>(
-        "/api/projects",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            title,
-            fileName,
-            fileSize: buffer.byteLength,
-            mimeType: type,
-            fileBase64: arrayBufferToBase64(buffer),
-            pages: analyzed.pages,
-          }),
-        },
+      const project = await createProject(
+        { title, fileName, mimeType: type, pages: analyzed.pages },
+        buffer,
       );
 
-      const detail: ProjectDetail = { ...created.project, pages: analyzed.pages };
+      const detail: ProjectDetail = { ...project, pages: analyzed.pages };
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
       if (!hasText) {

@@ -1,5 +1,11 @@
 export const MAX_PAGES = 40;
 export const MAX_FILE_BYTES = 12 * 1024 * 1024;
+/**
+ * Files upload in pieces this size, so that no request outgrows a serverless
+ * host's limit (4.5 MB on Vercel). It must stay a multiple of 3, so that the
+ * pieces' base64 forms join into the base64 of the whole file.
+ */
+export const UPLOAD_PIECE_BYTES = 3 * 1024 * 1024;
 /** The kinds of file the editor opens. */
 export const SOURCE_TYPES = ["application/pdf", "image/jpeg", "image/png"] as const;
 export type SourceType = (typeof SOURCE_TYPES)[number];

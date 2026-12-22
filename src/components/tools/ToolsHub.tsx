@@ -38,7 +38,7 @@ import {
   splitPdf,
 } from "@/lib/tools/helpers";
 import { isToolId, TOOLS, type ToolId } from "@/lib/tools/catalog";
-import { apiJson } from "@/lib/workspace-client";
+import { createProject } from "@/lib/workspace-client";
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
@@ -486,14 +486,10 @@ export function ToolsHub() {
         case "share": {
           if (!buffer || !first) throw new Error("Choose a PDF first.");
           const analyzed = await analyzePdf(buffer);
-          const base64 = Buffer.from(new Uint8Array(buffer)).toString("base64");
-          const created = await apiJson<{ project: { id: string } }>("/api/projects", {
-            method: "POST",
-            body: JSON.stringify({ title: name, fileName: first.name, fileSize: buffer.byteLength, mimeType: "application/pdf", fileBase64: base64, pages: analyzed.pages }),
-          });
+          const project = await createProject({ title: name, fileName: first.name, mimeType: "application/pdf", pages: analyzed.pages }, buffer);
           const link = `${window.location.origin}/workspace`;
           await navigator.clipboard.writeText(link);
-          setMessage({ kind: "success", text: `Saved to your workspace (${created.project.id.slice(0, 8)}…). Link copied: ${link}` });
+          setMessage({ kind: "success", text: `Saved to your workspace (${project.id.slice(0, 8)}…). Link copied: ${link}` });
           break;
         }
         default:

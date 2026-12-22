@@ -1,3 +1,5 @@
+import { gunzipSync } from "node:zlib";
+
 export const WORKSPACE_HEADER = "x-unfold-workspace";
 
 const WORKSPACE_PATTERN = /^[A-Za-z0-9_-]{8,80}$/;
@@ -22,12 +24,42 @@ export function jsonError(message: string, status: number): Response {
   return Response.json({ error: message }, { status });
 }
 
+/** Far above any real document, so a tiny gzip bomb can't exhaust memory. */
+const MAX_INFLATED_BYTES = 64 * 1024 * 1024;
+
 export async function readJson(request: Request): Promise<unknown | null> {
   try {
-    return await request.json();
+    let bytes: Buffer = Buffer.from(await request.arrayBuffer());
+    // The browser gzips large bodies to fit under hosts' request limits.
+    // Looking at the bytes also copes with a proxy that has already unpacked them.
+    if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+      bytes = gunzipSync(bytes, { maxOutputLength: MAX_INFLATED_BYTES });
+    }
+    return JSON.parse(bytes.toString("utf8"));
   } catch {
     return null;
   }
+}
+
+/**
+ * A response sent as a stream. Serverless hosts cap the size of ordinary
+ * responses (4.5 MB on Vercel) but not of streamed ones.
+ */
+export function streamed(bytes: Uint8Array, headers: HeadersInit): Response {
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) return controller.close();
+      controller.enqueue(bytes.subarray(offset, (offset += 256 * 1024)));
+    },
+  });
+  return new Response(body, { headers });
+}
+
+export function streamedJson(value: unknown): Response {
+  return streamed(new TextEncoder().encode(JSON.stringify(value)), {
+    "Content-Type": "application/json",
+  });
 }
 
 export function errorMessage(error: unknown): string {
