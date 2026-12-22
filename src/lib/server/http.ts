@@ -1,4 +1,5 @@
 import { gunzipSync } from "node:zlib";
+import { NO_DATABASE } from "@/lib/types";
 
 export const WORKSPACE_HEADER = "x-unfold-workspace";
 
@@ -26,6 +27,11 @@ export function jsonError(message: string, status: number): Response {
 
 /** Far above any real document, so a tiny gzip bomb can't exhaust memory. */
 const MAX_INFLATED_BYTES = 64 * 1024 * 1024;
+
+/** Tells the editor to keep documents in the browser instead. */
+export function noDatabase(): Response {
+  return Response.json({ error: "This site has no database.", code: NO_DATABASE }, { status: 503 });
+}
 
 export async function readJson(request: Request): Promise<unknown | null> {
   try {

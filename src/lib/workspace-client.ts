@@ -1,4 +1,5 @@
-import { UPLOAD_PIECE_BYTES, type PageState, type ProjectSummary, type SourceType } from "@/lib/types";
+import { localFetch } from "@/lib/local-store";
+import { NO_DATABASE, UPLOAD_PIECE_BYTES, type PageState, type ProjectSummary, type SourceType } from "@/lib/types";
 
 export const WORKSPACE_HEADER = "x-unfold-workspace";
 const STORAGE_KEY = "unfold_workspace_id";
@@ -46,10 +47,17 @@ export function workspaceHeaders(initial?: HeadersInit): Headers {
 /** Longer bodies are sent gzipped: page data shrinks to about a tenth. */
 const GZIP_ABOVE_CHARS = 1_000_000;
 
+let keptHere = false;
+/** True once the server has said it has no database: documents stay in this browser. */
+export const savesInBrowser = () => keptHere;
+
 export async function apiFetch(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
+  const documents = path.startsWith("/api/projects");
+  if (documents && keptHere) return localFetch(path, init);
+
   const headers = workspaceHeaders(init.headers);
   let body = init.body;
   if (typeof body === "string") {
@@ -60,7 +68,15 @@ export async function apiFetch(
       headers.set("Content-Encoding", "gzip");
     }
   }
-  return fetch(path, { ...init, body, headers, cache: "no-store" });
+  const response = await fetch(path, { ...init, body, headers, cache: "no-store" });
+  if (documents && response.status === 503) {
+    const payload = (await response.clone().json().catch(() => null)) as { code?: unknown } | null;
+    if (payload?.code === NO_DATABASE) {
+      keptHere = true;
+      return localFetch(path, init);
+    }
+  }
+  return response;
 }
 
 export async function apiJson<T>(

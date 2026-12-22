@@ -1,3 +1,6 @@
+/** The error code of a server that has nowhere to keep documents. */
+export const NO_DATABASE = "no-database";
+
 export const MAX_PAGES = 40;
 export const MAX_FILE_BYTES = 12 * 1024 * 1024;
 /**

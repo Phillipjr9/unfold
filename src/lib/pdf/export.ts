@@ -31,12 +31,16 @@ export type ExportInput = {
   fonts?: DocumentFont[];
 };
 
+export type ExportedFile = { blob: Blob; name: string };
+
 export type ExportResult = {
   /** Characters in edited text that the fonts couldn't write as typed. */
   simplified: number;
+  /** What was saved, for offering it again. */
+  file: ExportedFile;
 };
 
-function downloadBlob(blob: Blob, filename: string): void {
+function downloadBlob(blob: Blob, filename: string): ExportedFile {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -46,6 +50,7 @@ function downloadBlob(blob: Blob, filename: string): void {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return { blob, name: filename };
 }
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -314,11 +319,11 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
 
   await writer.finish();
   const bytes = await output.save();
-  downloadBlob(
+  const file = downloadBlob(
     new Blob([bytes as BlobPart], { type: "application/pdf" }),
     exportFilename(input.title, "pdf", "-edited"),
   );
-  return { simplified };
+  return { simplified, file };
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +369,7 @@ function headingDepth(
   return 0;
 }
 
-async function exportDocx(input: ExportInput): Promise<void> {
+async function exportDocx(input: ExportInput): Promise<ExportedFile> {
   const {
     AlignmentType,
     Document,
@@ -454,7 +459,7 @@ async function exportDocx(input: ExportInput): Promise<void> {
   });
 
   const blob = await Packer.toBlob(doc);
-  downloadBlob(blob, exportFilename(input.title, "docx"));
+  return downloadBlob(blob, exportFilename(input.title, "docx"));
 }
 
 function blockToMarkdown(block: TextBlock, bodySize: number): string {
@@ -485,7 +490,7 @@ function blockToMarkdown(block: TextBlock, bodySize: number): string {
   return chunks.join("\n\n");
 }
 
-function exportMarkdown(input: ExportInput): void {
+function exportMarkdown(input: ExportInput): ExportedFile {
   const bodySize = weightedBodySize(input.pages);
   const pageChunks = input.pages.map((page) =>
     page.blocks
@@ -494,7 +499,7 @@ function exportMarkdown(input: ExportInput): void {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n---\n\n").trim();
-  downloadBlob(
+  return downloadBlob(
     new Blob([content ? `${content}\n` : ""], {
       type: "text/markdown;charset=utf-8",
     }),
@@ -502,7 +507,7 @@ function exportMarkdown(input: ExportInput): void {
   );
 }
 
-function exportTxt(input: ExportInput): void {
+function exportTxt(input: ExportInput): ExportedFile {
   const pageChunks = input.pages.map((page) =>
     page.blocks
       .map((block) => block.text.trim())
@@ -510,7 +515,7 @@ function exportTxt(input: ExportInput): void {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n").trim();
-  downloadBlob(
+  return downloadBlob(
     new Blob([content ? `${content}\n` : ""], {
       type: "text/plain;charset=utf-8",
     }),
@@ -529,14 +534,13 @@ async function exportPicture(input: ExportInput, format: "jpg" | "png"): Promise
     simplified += rendered.simplified;
   }
   if (files.length === 1) {
-    downloadBlob(files[0], exportFilename(input.title, format, "-edited"));
-  } else {
-    const { default: JSZip } = await import("jszip");
-    const zip = new JSZip();
-    files.forEach((file, index) => zip.file(`page-${index + 1}.${format}`, file));
-    downloadBlob(await zip.generateAsync({ type: "blob" }), exportFilename(input.title, "zip", "-edited"));
+    return { simplified, file: downloadBlob(files[0], exportFilename(input.title, format, "-edited")) };
   }
-  return { simplified };
+  const { default: JSZip } = await import("jszip");
+  const zip = new JSZip();
+  files.forEach((file, index) => zip.file(`page-${index + 1}.${format}`, file));
+  const archive = await zip.generateAsync({ type: "blob" });
+  return { simplified, file: downloadBlob(archive, exportFilename(input.title, "zip", "-edited")) };
 }
 
 export async function exportDocument(input: ExportInput): Promise<ExportResult> {
@@ -547,16 +551,12 @@ export async function exportDocument(input: ExportInput): Promise<ExportResult> 
     case "png":
       return exportPicture(input, input.format);
     case "docx":
-      await exportDocx(input);
-      break;
+      return { simplified: 0, file: await exportDocx(input) };
     case "md":
-      exportMarkdown(input);
-      break;
+      return { simplified: 0, file: exportMarkdown(input) };
     case "txt":
-      exportTxt(input);
-      break;
+      return { simplified: 0, file: exportTxt(input) };
     default:
       throw new Error("Unsupported export format.");
   }
-  return { simplified: 0 };
 }

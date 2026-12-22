@@ -1,10 +1,11 @@
 import { and, desc, eq, inArray, lt, not, sql } from "drizzle-orm";
-import { db } from "@/db";
+import { db, hasDatabase } from "@/db";
 import { projectFiles, projects, revisions } from "@/db/schema";
 import { createProjectSchema } from "@/lib/schemas";
 import {
   getWorkspaceId,
   jsonError,
+  noDatabase,
   readJson,
 } from "@/lib/server/http";
 import { toProjectSummary } from "@/lib/server/serialize";
@@ -27,6 +28,7 @@ async function discardAbandonedUploads(workspaceId: string) {
 }
 
 export async function GET(request: Request) {
+  if (!hasDatabase()) return noDatabase();
   const workspaceId = getWorkspaceId(request);
   try {
     const rows = await db
@@ -53,6 +55,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (!hasDatabase()) return noDatabase();
   const workspaceId = getWorkspaceId(request);
   const parsed = createProjectSchema.safeParse(await readJson(request));
   if (!parsed.success) {

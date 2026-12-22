@@ -3,7 +3,7 @@
  * can never disagree about what exists.
  */
 export type ToolId =
-  | "merge" | "split" | "extract" | "remove" | "rearrange" | "rotate"
+  | "editimage" | "merge" | "split" | "extract" | "remove" | "rearrange" | "rotate"
   | "resize" | "compress" | "pagenumbers" | "watermark" | "removewatermark"
   | "protect" | "annotate" | "addimage" | "table" | "esign" | "fillform"
   | "ocr" | "pdf2word" | "pdf2txt" | "pdf2md" | "pdf2csv" | "pdf2ppt"
@@ -11,6 +11,7 @@ export type ToolId =
   | "jpg2pdf" | "png2pdf" | "share";
 
 export type ToolCategory =
+  | "Edit"
   | "Organize"
   | "Optimize"
   | "Annotate"
@@ -26,22 +27,23 @@ export type ToolDef = {
 };
 
 export const TOOLS: ToolDef[] = [
+  { id: "editimage", title: "Edit Image", blurb: "Change the text in a JPG or PNG.", category: "Edit" },
   { id: "merge", title: "Merge PDF", blurb: "Combine several PDFs into one.", category: "Organize" },
   { id: "split", title: "Split PDF", blurb: "Split into one PDF per page.", category: "Organize" },
   { id: "extract", title: "Extract Pages", blurb: "Keep only the pages you choose.", category: "Organize" },
   { id: "remove", title: "Remove Pages", blurb: "Delete pages from a PDF.", category: "Organize" },
   { id: "rearrange", title: "Rearrange Pages", blurb: "Reorder pages by number.", category: "Organize" },
-  { id: "rotate", title: "Rotate PDF", blurb: "Rotate every page.", category: "Organize" },
+  { id: "rotate", title: "Rotate PDF", blurb: "Turn a PDF, JPG, or PNG.", category: "Organize" },
   { id: "resize", title: "Resize Pages", blurb: "Change page size to A4 or Letter.", category: "Organize" },
   { id: "compress", title: "Compress PDF", blurb: "Re-render pages at a smaller size.", category: "Optimize" },
   { id: "protect", title: "Protect PDF", blurb: "Flatten pages so text can’t be selected.", category: "Optimize" },
   { id: "pagenumbers", title: "Add Page Numbers", blurb: "Stamp numbers on every page.", category: "Annotate" },
-  { id: "watermark", title: "Add Watermark", blurb: "Add a diagonal text watermark.", category: "Annotate" },
+  { id: "watermark", title: "Add Watermark", blurb: "Stamp text across a PDF, JPG, or PNG.", category: "Annotate" },
   { id: "removewatermark", title: "Remove Watermark", blurb: "Cover common watermark areas.", category: "Annotate" },
-  { id: "annotate", title: "Annotate PDF", blurb: "Add a note box to each page.", category: "Annotate" },
-  { id: "addimage", title: "Add Image to PDF", blurb: "Place an image on the first page.", category: "Annotate" },
+  { id: "annotate", title: "Annotate PDF", blurb: "Add a note box to a PDF, JPG, or PNG.", category: "Annotate" },
+  { id: "addimage", title: "Add Image to PDF", blurb: "Place an image on a PDF, JPG, or PNG.", category: "Annotate" },
   { id: "table", title: "Insert Table", blurb: "Add a simple table to the PDF.", category: "Annotate" },
-  { id: "esign", title: "eSign PDF", blurb: "Draw a signature and place it.", category: "Sign" },
+  { id: "esign", title: "eSign PDF", blurb: "Sign a PDF, JPG, or PNG.", category: "Sign" },
   { id: "fillform", title: "Fill Out PDF Form", blurb: "Fill AcroForm fields.", category: "Sign" },
   { id: "ocr", title: "OCR PDF", blurb: "Recognize text in scanned pages.", category: "Convert" },
   { id: "pdf2word", title: "PDF to Word", blurb: "Export a clean DOCX.", category: "Convert" },
@@ -58,6 +60,9 @@ export const TOOLS: ToolDef[] = [
   { id: "png2pdf", title: "PNG to PDF", blurb: "Make a PDF from PNGs.", category: "Convert" },
   { id: "share", title: "Share PDF", blurb: "Save and copy a workspace link.", category: "Share" },
 ];
+
+/** Tools that take a JPG or PNG as well as a PDF, and give the same back. */
+export const PICTURE_TOOLS: ToolId[] = ["rotate", "watermark", "annotate", "addimage", "esign"];
 
 export function isToolId(value: string | null): value is ToolId {
   return TOOLS.some((tool) => tool.id === value);

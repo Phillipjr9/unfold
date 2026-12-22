@@ -1,17 +1,20 @@
 "use client";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   Download,
   FileText,
+  Play,
   Upload,
 } from "lucide-react";
 import { Brand } from "@/components/Brand";
-import { cn, fileStem, plural } from "@/lib/format";
+import { sourceTypeOf } from "@/lib/files";
+import { cn, fileStem, formatBytes, plural } from "@/lib/format";
+import { setPendingPdf } from "@/lib/pending-file";
 import { exportDocument } from "@/lib/pdf/export";
 import { createOcrWorker } from "@/lib/image/ocr";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
@@ -21,6 +24,7 @@ import {
   addWatermark,
   annotatePdf,
   coverWatermark,
+  downloadBlob,
   downloadBytes,
   downloadText,
   extractPages,
@@ -29,6 +33,7 @@ import {
   listFormFields,
   mergePdfs,
   parsePageNumbers,
+  parsePageOrder,
   readFileBuffer,
   removePages,
   reorderPages,
@@ -36,9 +41,22 @@ import {
   rotatePdf,
   signPdf,
   splitPdf,
+  type SavedFile,
 } from "@/lib/tools/helpers";
-import { isToolId, TOOLS, type ToolId } from "@/lib/tools/catalog";
-import { createProject } from "@/lib/workspace-client";
+import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog";
+import { editPicture } from "@/lib/tools/picture";
+import { MAX_FILE_BYTES } from "@/lib/types";
+import { createProject, savesInBrowser } from "@/lib/workspace-client";
+
+/** What each tool's file picker takes, where that isn't just a PDF. */
+const TAKES: Partial<Record<ToolId, [accept: string, label: string]>> = {
+  editimage: [".jpg,.jpeg,.png", "JPG or PNG"],
+  jpg2pdf: [".jpg,.jpeg", "JPG"],
+  png2pdf: [".png", "PNG"],
+  word2pdf: [".docx", "DOCX"],
+  ppt2pdf: [".pptx", "PPTX"],
+  excel2pdf: [".xlsx,.xls", "XLSX or XLS"],
+};
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
@@ -83,6 +101,10 @@ export function ToolsHub() {
   const [option2, setOption2] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ kind: "success" | "error" | "info"; text: string; dismissed?: boolean } | null>(null);
+  // What the tool made, kept so it can be downloaded again.
+  const [result, setResult] = useState<{ name: string; size: number; url: string; picture: boolean } | null>(null);
+  const resultUrl = useRef<string | null>(null);
+  const router = useRouter();
   const [formFields, setFormFields] = useState<Array<{ name: string; type: string }>>([]);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const signatureRef = useRef<HTMLCanvasElement | null>(null);
@@ -93,7 +115,25 @@ export function ToolsHub() {
   const activeDef = useMemo(() => TOOLS.find((t) => t.id === activeTool) ?? TOOLS[0], [activeTool]);
   const categories = useMemo(() => [...new Set(TOOLS.map((t) => t.category))], []);
 
+  const offer = (file: SavedFile | null) => {
+    if (resultUrl.current) URL.revokeObjectURL(resultUrl.current);
+    resultUrl.current = file ? URL.createObjectURL(file.blob) : null;
+    setResult(
+      file && resultUrl.current
+        ? { name: file.name, size: file.blob.size, url: resultUrl.current, picture: /\.(jpe?g|png)$/i.test(file.name) }
+        : null,
+    );
+  };
+
+  useEffect(
+    () => () => {
+      if (resultUrl.current) URL.revokeObjectURL(resultUrl.current);
+    },
+    [],
+  );
+
   const resetTool = (id: ToolId) => {
+    offer(null);
     setActiveTool(id);
     setFiles([]);
     setSecondFiles([]);
@@ -105,7 +145,7 @@ export function ToolsHub() {
     signedRef.current = false;
   };
 
-  const openFromUrl = (id: ToolId) => {
+  const openTool = (id: ToolId) => {
     resetTool(id);
     // The panel sits below the full tool grid, so bring it into view.
     requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start" }));
@@ -149,21 +189,57 @@ export function ToolsHub() {
   const pickFiles = (list: FileList | null, setter: (f: File[]) => void) => {
     if (!list) return;
     setter([...list]);
+    // The last result belongs to the last file.
+    offer(null);
+    setMessage(null);
+    setFormFields([]);
+    setFormValues({});
   };
 
   const run = async () => {
     setBusy(true);
     setMessage(null);
+    offer(null);
     try {
       const first = files[0];
       const name = first ? fileStem(first.name) : "unfold-tool";
       const buffer = first ? await readFileBuffer(first) : null;
+      const type = first ? sourceTypeOf(first) : null;
+
+      // A JPG or PNG goes through the same edit and comes back as a picture.
+      if (first && type && type !== "application/pdf" && PICTURE_TOOLS.includes(activeTool)) {
+        const stamp = activeTool === "esign" ? await signature() : null;
+        if (activeTool === "addimage" && secondFiles.length === 0) throw new Error("Choose the image to add.");
+        const blob = await editPicture(first, type, (pdf) =>
+          activeTool === "rotate"
+            ? rotatePdf(pdf, Number(option || "90"))
+            : activeTool === "watermark"
+              ? addWatermark(pdf, option || "DRAFT")
+              : activeTool === "annotate"
+                ? annotatePdf(pdf, option || "Note")
+                : activeTool === "addimage"
+                  ? addImageToPdf(pdf, secondFiles[0])
+                  : signPdf(pdf, stamp!),
+        );
+        const suffix = { rotate: "rotated", watermark: "watermarked", annotate: "annotated", addimage: "with-image", esign: "signed" };
+        offer(downloadBlob(blob, `${name}-${suffix[activeTool as keyof typeof suffix]}.${type === "image/png" ? "png" : "jpg"}`));
+        setMessage({ kind: "success", text: "Your picture is ready." });
+        return;
+      }
 
       switch (activeTool) {
+        case "editimage": {
+          if (!first) throw new Error("Choose a JPG or PNG first.");
+          if (!type || type === "application/pdf") throw new Error("Choose a JPG or PNG picture.");
+          if (first.size > MAX_FILE_BYTES) throw new Error(`That picture is ${formatBytes(first.size)}. The editor handles files up to 12 MB.`);
+          setPendingPdf(first);
+          router.push("/workspace");
+          break;
+        }
         case "merge": {
           if (files.length < 2) throw new Error("Choose at least two PDFs to merge.");
           const bytes = await mergePdfs(files);
-          downloadBytes(bytes, "merged.pdf");
+          offer(downloadBytes(bytes, "merged.pdf"));
           setMessage({ kind: "success", text: `Merged ${plural(files.length, "PDF")}.` });
           break;
         }
@@ -174,7 +250,7 @@ export function ToolsHub() {
           const zip = new JSZip();
           for (const part of parts) zip.file(part.name, part.bytes);
           const blob = await zip.generateAsync({ type: "uint8array" });
-          downloadBytes(blob, `${name}-split.zip`, "application/zip");
+          offer(downloadBytes(blob, `${name}-split.zip`, "application/zip"));
           setMessage({ kind: "success", text: `Split into ${plural(parts.length, "PDF")}.` });
           break;
         }
@@ -185,7 +261,7 @@ export function ToolsHub() {
           const keep = parsePageNumbers(option || "1", src.getPageCount());
           if (keep.length === 0) throw new Error("No valid pages in that list.");
           const bytes = await extractPages(buffer, keep);
-          downloadBytes(bytes, `${name}-extracted.pdf`);
+          offer(downloadBytes(bytes, `${name}-extracted.pdf`));
           setMessage({ kind: "success", text: `Extracted ${plural(keep.length, "page")}.` });
           break;
         }
@@ -195,7 +271,7 @@ export function ToolsHub() {
           const src = await PDFDocument.load(buffer, { ignoreEncryption: true });
           const remove = parsePageNumbers(option || "1", src.getPageCount());
           const bytes = await removePages(buffer, remove);
-          downloadBytes(bytes, `${name}-removed.pdf`);
+          offer(downloadBytes(bytes, `${name}-removed.pdf`));
           setMessage({ kind: "success", text: `Removed ${plural(remove.length, "page")}.` });
           break;
         }
@@ -203,9 +279,11 @@ export function ToolsHub() {
           if (!buffer) throw new Error("Choose a PDF first.");
           const { PDFDocument } = await import("pdf-lib");
           const src = await PDFDocument.load(buffer, { ignoreEncryption: true });
-          const order = parsePageNumbers(option || "1", src.getPageCount());
-          const bytes = await reorderPages(buffer, order);
-          downloadBytes(bytes, `${name}-reordered.pdf`);
+          const listed = parsePageOrder(option, src.getPageCount());
+          if (listed.length === 0) throw new Error("Type the new order, for example 3, 1, 2.");
+          // Pages left off the list follow in their old order.
+          const bytes = await reorderPages(buffer, [...listed, ...src.getPageIndices().filter((i) => !listed.includes(i))]);
+          offer(downloadBytes(bytes, `${name}-reordered.pdf`));
           setMessage({ kind: "success", text: "Pages reordered." });
           break;
         }
@@ -213,7 +291,7 @@ export function ToolsHub() {
           if (!buffer) throw new Error("Choose a PDF first.");
           const degreesValue = Number(option || "90");
           const bytes = await rotatePdf(buffer, degreesValue);
-          downloadBytes(bytes, `${name}-rotated.pdf`);
+          offer(downloadBytes(bytes, `${name}-rotated.pdf`));
           setMessage({ kind: "success", text: `Rotated by ${degreesValue}°.` });
           break;
         }
@@ -222,7 +300,7 @@ export function ToolsHub() {
           const preset = option || "a4";
           const size = preset === "letter" ? { w: 612, h: 792 } : preset === "a5" ? { w: 420, h: 595 } : { w: 595, h: 842 };
           const bytes = await resizePdf(buffer, size.w, size.h);
-          downloadBytes(bytes, `${name}-resized.pdf`);
+          offer(downloadBytes(bytes, `${name}-resized.pdf`));
           setMessage({ kind: "success", text: `Resized to ${preset.toUpperCase()}.` });
           break;
         }
@@ -236,42 +314,42 @@ export function ToolsHub() {
           }
           const rendered = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
           Object.assign(images, rendered.images);
-          await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" });
-          setMessage({ kind: "success", text: activeTool === "protect" ? "Flattened PDF downloaded — text is no longer selectable." : "Compressed PDF downloaded." });
+          offer((await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" })).file);
+          setMessage({ kind: "success", text: activeTool === "protect" ? "Flattened PDF ready — text is no longer selectable." : "Compressed PDF ready." });
           break;
         }
         case "pagenumbers": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const bytes = await addPageNumbers(buffer, option || "bottom-center");
-          downloadBytes(bytes, `${name}-numbered.pdf`);
+          offer(downloadBytes(bytes, `${name}-numbered.pdf`));
           setMessage({ kind: "success", text: "Page numbers added." });
           break;
         }
         case "watermark": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const bytes = await addWatermark(buffer, option || "DRAFT");
-          downloadBytes(bytes, `${name}-watermarked.pdf`);
+          offer(downloadBytes(bytes, `${name}-watermarked.pdf`));
           setMessage({ kind: "success", text: "Watermark added." });
           break;
         }
         case "removewatermark": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const bytes = await coverWatermark(buffer);
-          downloadBytes(bytes, `${name}-cleaned.pdf`);
+          offer(downloadBytes(bytes, `${name}-cleaned.pdf`));
           setMessage({ kind: "info", text: "Covered the most common watermark areas. For stubborn watermarks, use Annotate to cover them precisely." });
           break;
         }
         case "annotate": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const bytes = await annotatePdf(buffer, option || "Note");
-          downloadBytes(bytes, `${name}-annotated.pdf`);
+          offer(downloadBytes(bytes, `${name}-annotated.pdf`));
           setMessage({ kind: "success", text: "Annotation added." });
           break;
         }
         case "addimage": {
           if (!buffer || secondFiles.length === 0) throw new Error("Choose a PDF and an image.");
           const bytes = await addImageToPdf(buffer, secondFiles[0]);
-          downloadBytes(bytes, `${name}-with-image.pdf`);
+          offer(downloadBytes(bytes, `${name}-with-image.pdf`));
           setMessage({ kind: "success", text: "Image added to the first page." });
           break;
         }
@@ -279,20 +357,15 @@ export function ToolsHub() {
           if (!buffer) throw new Error("Choose a PDF first.");
           const rows = (option || "Name,Value\nAlpha,1\nBeta,2").split("\n").map((line) => line.split(",").map((c) => c.trim()));
           const bytes = await insertTablePdf(buffer, rows);
-          downloadBytes(bytes, `${name}-table.pdf`);
-          setMessage({ kind: "success", text: "Table added." });
+          offer(downloadBytes(bytes, `${name}-table.pdf`));
+          setMessage({ kind: "success", text: "Table added on a new last page." });
           break;
         }
         case "esign": {
           if (!buffer) throw new Error("Choose a PDF first.");
-          const canvas = signatureRef.current;
-          if (!canvas || !signedRef.current) throw new Error("Draw your signature first.");
-          const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-          if (!blob) throw new Error("Couldn’t capture the signature.");
-          const sigBuffer = await blob.arrayBuffer();
-          const bytes = await signPdf(buffer, sigBuffer);
-          downloadBytes(bytes, `${name}-signed.pdf`);
-          setMessage({ kind: "success", text: "Signed PDF downloaded. Use Share PDF to send it on." });
+          const bytes = await signPdf(buffer, await signature());
+          offer(downloadBytes(bytes, `${name}-signed.pdf`));
+          setMessage({ kind: "success", text: "Signed PDF ready." });
           break;
         }
         case "fillform": {
@@ -304,8 +377,8 @@ export function ToolsHub() {
             break;
           }
           const bytes = await fillForm(buffer, formValues);
-          downloadBytes(bytes, `${name}-filled.pdf`);
-          setMessage({ kind: "success", text: "Filled PDF downloaded." });
+          offer(downloadBytes(bytes, `${name}-filled.pdf`));
+          setMessage({ kind: "success", text: "Filled PDF ready." });
           break;
         }
         case "ocr": {
@@ -318,8 +391,8 @@ export function ToolsHub() {
             texts.push(`--- Page ${Number(index) + 1} ---\n${data.text}`);
           }
           await worker.terminate();
-          downloadText(texts.join("\n\n"), `${name}-ocr.txt`);
-          setMessage({ kind: "success", text: `OCR complete for ${plural(texts.length, "page")}. Text downloaded.` });
+          offer(downloadText(texts.join("\n\n"), `${name}-ocr.txt`));
+          setMessage({ kind: "success", text: `OCR complete for ${plural(texts.length, "page")}.` });
           break;
         }
         case "pdf2word":
@@ -329,8 +402,8 @@ export function ToolsHub() {
           const analyzed = await analyzePdf(buffer);
           const { images } = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
           const format = activeTool === "pdf2word" ? "docx" : activeTool === "pdf2md" ? "md" : "txt";
-          await exportDocument({ pages: analyzed.pages, images, title: name, format });
-          setMessage({ kind: "success", text: "Conversion downloaded." });
+          offer((await exportDocument({ pages: analyzed.pages, images, title: name, format })).file);
+          setMessage({ kind: "success", text: "Conversion ready." });
           break;
         }
         case "pdf2csv": {
@@ -343,8 +416,8 @@ export function ToolsHub() {
               rows.push(`${pageIndex + 1},${blockIndex + 1},${cell},${block.fontSize},${block.fontFamily}`);
             });
           });
-          downloadText(rows.join("\n"), `${name}.csv`, "text/csv;charset=utf-8");
-          setMessage({ kind: "success", text: "CSV downloaded." });
+          offer(downloadText(rows.join("\n"), `${name}.csv`, "text/csv;charset=utf-8"));
+          setMessage({ kind: "success", text: "CSV ready." });
           break;
         }
         case "pdf2ppt": {
@@ -357,8 +430,8 @@ export function ToolsHub() {
             const text = page.blocks.map((b) => b.text).join("\n\n").slice(0, 4000) || "Blank page";
             slide.addText(text, { x: 0.5, y: 0.5, w: 9, h: 4.5, fontSize: 14 });
           }
-          await pptx.writeFile({ fileName: `${name}.pptx` });
-          setMessage({ kind: "success", text: "PowerPoint downloaded." });
+          offer(downloadBlob((await pptx.write({ outputType: "blob" })) as Blob, `${name}.pptx`));
+          setMessage({ kind: "success", text: "PowerPoint ready." });
           break;
         }
         case "pdf2jpg":
@@ -385,8 +458,8 @@ export function ToolsHub() {
             }
           }
           const blob = await zip.generateAsync({ type: "uint8array" });
-          downloadBytes(blob, `${name}-${activeTool === "pdf2jpg" ? "jpg" : "png"}.zip`, "application/zip");
-          setMessage({ kind: "success", text: "Images downloaded as a ZIP." });
+          offer(downloadBytes(blob, `${name}-${activeTool === "pdf2jpg" ? "jpg" : "png"}.zip`, "application/zip"));
+          setMessage({ kind: "success", text: "Images packed into a ZIP." });
           break;
         }
         case "word2pdf": {
@@ -404,7 +477,7 @@ export function ToolsHub() {
             doc.text(line, 56, y);
             y += 15;
           }
-          downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`);
+          offer(downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
           setMessage({ kind: "success", text: "Word converted to PDF." });
           break;
         }
@@ -433,7 +506,7 @@ export function ToolsHub() {
               y += 15;
             }
           });
-          downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`);
+          offer(downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
           setMessage({ kind: "success", text: `Converted ${plural(texts.length, "slide")} to PDF.` });
           break;
         }
@@ -459,7 +532,7 @@ export function ToolsHub() {
               y += 13;
             }
           });
-          downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`);
+          offer(downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
           setMessage({ kind: "success", text: "Excel converted to PDF." });
           break;
         }
@@ -479,7 +552,7 @@ export function ToolsHub() {
             doc.addImage(url, file.type === "image/png" ? "PNG" : "JPEG", 0, 0, img.naturalWidth, img.naturalHeight);
             URL.revokeObjectURL(url);
           }
-          if (doc) downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${fileStem(files[0].name)}.pdf`);
+          if (doc) offer(downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${fileStem(files[0].name)}.pdf`));
           setMessage({ kind: "success", text: "Images converted to PDF." });
           break;
         }
@@ -489,7 +562,8 @@ export function ToolsHub() {
           const project = await createProject({ title: name, fileName: first.name, mimeType: "application/pdf", pages: analyzed.pages }, buffer);
           const link = `${window.location.origin}/workspace`;
           await navigator.clipboard.writeText(link);
-          setMessage({ kind: "success", text: `Saved to your workspace (${project.id.slice(0, 8)}…). Link copied: ${link}` });
+          const where = savesInBrowser() ? "your workspace in this browser" : "your workspace";
+          setMessage({ kind: "success", text: `Saved to ${where} (${project.id.slice(0, 8)}…). Link copied: ${link}` });
           break;
         }
         default:
@@ -502,13 +576,23 @@ export function ToolsHub() {
     }
   };
 
+  async function signature(): Promise<ArrayBuffer> {
+    const canvas = signatureRef.current;
+    if (!canvas || !signedRef.current) throw new Error("Draw your signature first.");
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("Couldn’t capture the signature.");
+    return blob.arrayBuffer();
+  }
+
   const needsSecondFile = activeTool === "addimage";
+  const [accept, takes] =
+    TAKES[activeTool] ?? (PICTURE_TOOLS.includes(activeTool) ? [".pdf,.jpg,.jpeg,.png", "PDF, JPG, or PNG"] : [".pdf", "PDF"]);
   const multiFile = ["merge", "jpg2pdf", "png2pdf"].includes(activeTool);
 
   return (
     <div className="min-h-screen bg-paper">
       <Suspense fallback={null}>
-        <ToolFromUrl onTool={openFromUrl} />
+        <ToolFromUrl onTool={openTool} />
       </Suspense>
       <header className="sticky top-0 z-40 border-b border-ink/10 bg-paper/85 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-5 sm:px-8">
@@ -537,7 +621,7 @@ export function ToolsHub() {
               <h2 className="font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-soft">{category}</h2>
               <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {TOOLS.filter((t) => t.category === category).map((tool) => (
-                  <ToolButton key={tool.id} active={activeTool === tool.id} onClick={() => resetTool(tool.id)}>
+                  <ToolButton key={tool.id} active={activeTool === tool.id} onClick={() => openTool(tool.id)}>
                     <span className="flex items-center gap-2 font-serif text-[17px] text-ink">
                       <FileText className="h-4 w-4 text-flame" aria-hidden="true" />
                       {tool.title}
@@ -564,13 +648,13 @@ export function ToolsHub() {
             <label className="block rounded-2xl border-2 border-dashed border-ink/20 bg-paper/60 p-5 text-center">
               <Upload className="mx-auto h-5 w-5 text-flame" aria-hidden="true" />
               <span className="mt-2 block text-sm font-medium text-ink">{multiFile ? "Choose files" : "Choose file"}</span>
-              <span className="mt-1 block text-xs text-soft">{files.length > 0 ? files.map((f) => f.name).join(", ") : "PDF, DOCX, PPTX, XLSX, JPG, or PNG depending on the tool"}</span>
+              <span className="mt-1 block text-xs text-soft">{files.length > 0 ? files.map((f) => f.name).join(", ") : takes}</span>
               <input
                 // A new field per tool, so it can't keep showing a cleared file.
                 key={activeTool}
                 type="file"
                 multiple={multiFile}
-                accept={activeTool === "word2pdf" ? ".docx" : activeTool === "ppt2pdf" ? ".pptx" : activeTool === "excel2pdf" ? ".xlsx,.xls" : activeTool === "jpg2pdf" ? ".jpg,.jpeg" : activeTool === "png2pdf" ? ".png" : ".pdf"}
+                accept={accept}
                 className="mt-3 block w-full text-xs text-soft"
                 onChange={(event) => pickFiles(event.target.files, setFiles)}
               />
@@ -587,7 +671,7 @@ export function ToolsHub() {
               <div className="rounded-2xl border border-ink/10 bg-paper/60 p-5">
                 <p className="text-sm font-medium text-ink">Options</p>
                 {activeTool === "extract" || activeTool === "remove" || activeTool === "rearrange" ? (
-                  <input value={option} onChange={(e) => setOption(e.target.value)} placeholder="Pages, e.g. 1, 3-5" className="mt-3 h-10 w-full rounded-xl border border-ink/10 bg-paper-3 px-3 text-sm outline-none focus:border-flame/50" />
+                  <input value={option} onChange={(e) => setOption(e.target.value)} placeholder={activeTool === "rearrange" ? "New order, e.g. 3, 1, 2" : "Pages, e.g. 1, 3-5"} className="mt-3 h-10 w-full rounded-xl border border-ink/10 bg-paper-3 px-3 text-sm outline-none focus:border-flame/50" />
                 ) : activeTool === "rotate" ? (
                   <select value={option} onChange={(e) => setOption(e.target.value)} className="mt-3 h-10 w-full rounded-xl border border-ink/10 bg-paper-3 px-3 text-sm">
                     <option value="90">90° clockwise</option>
@@ -611,7 +695,7 @@ export function ToolsHub() {
                     <option value="bottom-left">Bottom left</option>
                   </select>
                 ) : (
-                  <p className="mt-3 text-xs leading-5 text-soft">No extra options needed for this tool.</p>
+                  <p className="mt-3 text-xs leading-5 text-soft">{activeTool === "editimage" ? "Your picture opens in the editor. Click any line to change it, then press Download." : "No extra options needed for this tool."}</p>
                 )}
               </div>
             )}
@@ -665,8 +749,8 @@ export function ToolsHub() {
 
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
-              {busy ? <span className="spinner" aria-hidden="true" /> : <Download className="h-4 w-4" aria-hidden="true" />}
-              {busy ? "Working…" : "Run tool"}
+              {busy ? <span className="spinner" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
+              {busy ? "Working…" : activeTool === "editimage" ? "Open in editor" : "Run tool"}
             </button>
             {message ? (
               <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink", message.dismissed && "invisible")}>
@@ -675,6 +759,20 @@ export function ToolsHub() {
               </p>
             ) : null}
           </div>
+
+          {result ? (
+            <div className="mt-4 flex flex-col items-start gap-3 rounded-2xl border border-moss/30 bg-moss/[0.06] p-4">
+              {result.picture ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={result.url} alt="The edited picture" className="max-h-80 max-w-full rounded-xl border border-ink/10 bg-white" />
+              ) : null}
+              <a href={result.url} download={result.name} className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-full bg-flame px-5 py-2 text-sm font-semibold text-white hover:bg-ink">
+                <Download className="h-4 w-4 flex-none" aria-hidden="true" />
+                <span className="min-w-0 break-all">Download {result.name}</span>
+              </a>
+              <p className="text-xs text-soft">{formatBytes(result.size)}</p>
+            </div>
+          ) : null}
         </section>
 
         <p className="mt-8 max-w-3xl text-xs leading-5 text-soft">

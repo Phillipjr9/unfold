@@ -69,7 +69,7 @@ export function newId(prefix: string): string {
 }
 
 export function fileStem(name: string): string {
-  return name.replace(/\.(pdf|jpe?g|png)$/i, "").trim() || "unfold-document";
+  return name.replace(/\.(pdf|jpe?g|png|docx|pptx|xlsx?)$/i, "").trim() || "unfold-document";
 }
 
 // ---------------------------------------------------------------------------

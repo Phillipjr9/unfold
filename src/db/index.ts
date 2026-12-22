@@ -9,13 +9,17 @@ type Database = ReturnType<typeof drizzle>;
 
 let database: Database | undefined;
 
+/** DATABASE_URL, or the POSTGRES_URL that Vercel's Supabase connection provides. */
+const address = () => process.env.DATABASE_URL || process.env.POSTGRES_URL;
+
+export const hasDatabase = () => Boolean(address());
+
 /**
- * DATABASE_URL, or the POSTGRES_URL that Vercel's Supabase connection provides.
  * pg reads sslmode=require as "verify the certificate", which Supabase's pooler
  * fails; the flag restores the usual Postgres meaning, "encrypt".
  */
 function connectionString(): string {
-  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  const url = address();
   if (!url) {
     throw new Error("DATABASE_URL or POSTGRES_URL is required");
   }

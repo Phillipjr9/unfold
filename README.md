@@ -116,6 +116,13 @@ photographed at an angle) isn't corrected.
 - Characters that none of a block's fonts contain are simplified or written as
   `?`, and the editor tells you when that happens.
 
+## Tools
+
+Each tool on `/tools` saves its result and keeps a Download button for it.
+Rotate, Add Watermark, Annotate, Add Image, and eSign also take a JPEG or PNG
+and give the same kind of picture back. **Edit Image** opens a picture in the
+editor to change its text.
+
 ## Picture export
 
 A JPEG or PNG can be saved back in the same format at its original size, with
@@ -140,15 +147,18 @@ streamed.
 
 ```bash
 npm install
-npx drizzle-kit push   # create projects, project_files, revisions tables
+npx drizzle-kit push   # only with a database: create its three tables
 npm run dev            # http://localhost:3000
 ```
 
 `predev` and `prebuild` copy the font library, the recognition engine, and
 PDF.js assets from `node_modules` into `public/vendor`.
 
-`DATABASE_URL` must point at a PostgreSQL instance (`POSTGRES_URL`, which
-Vercel's Supabase connection sets, works too). No seeding is needed: open
+A database is optional. With `DATABASE_URL` (or `POSTGRES_URL`, which Vercel's
+Supabase connection sets) pointing at PostgreSQL, documents and their versions
+are saved there. Without one they are saved in the visitor's browser, so the
+site works with no setup; clearing the browser's data removes them, and they
+aren't moved over if a database is added later. No seeding is needed: open
 `/workspace?sample=1` to load a generated two-page sample brief, or upload a
 file.
 
@@ -159,6 +169,7 @@ src/
   app/
     page.tsx                 marketing site
     workspace/page.tsx       editor workspace
+    tools/page.tsx           one-off tools: organize, stamp, sign, convert
     api/ai/ask, status       instruction -> block edits; engine status
     api/projects, [id]/...   project CRUD, stored PDF, revision history
     api/health               database readiness probe
@@ -176,6 +187,7 @@ src/
     fonts/                   font library, embedded fonts, line layout
     schemas.ts               zod validation for every write path
     types.ts                 shared document model
+    local-store.ts           the browser's stand-in when there's no database
   db/                        Drizzle schema and client
 public/
   pdf.worker.min.mjs         PDF.js worker
@@ -185,6 +197,7 @@ public/
 ## Privacy
 
 Documents live in a workspace namespace keyed by a random id in the browser's
-local storage — there is no account. Page previews and exports are rendered on
+local storage — there is no account. Without a database, the documents
+themselves stay in that browser too. Page previews and exports are rendered on
 the client, and fonts you add stay there too. If a model is connected, only the text of the blocks in scope is
 sent to that provider for the edit, never the file itself.

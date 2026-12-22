@@ -33,7 +33,7 @@ type ViewportLike = {
 type PdfPageLike = {
   getViewport(params: { scale: number }): ViewportLike;
   getTextContent(): Promise<unknown>;
-  render(params: { canvas: HTMLCanvasElement; viewport: ViewportLike }): {
+  render(params: { canvas: HTMLCanvasElement; viewport: ViewportLike; background?: string }): {
     promise: Promise<void>;
   };
   cleanup(): void;
@@ -808,6 +808,25 @@ export async function analyzePdf(
  * Used when a saved workspace document is reopened; the editable page state
  * lives in Postgres, while pixels and fonts come from the stored PDF.
  */
+/** Draws a PDF's first page at `scale` pixels per point, on `background`. */
+export async function drawFirstPage(data: ArrayBuffer, scale: number, background: string): Promise<HTMLCanvasElement> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    const page = await opened.document.getPage(1);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    // pdf.js would ask for an opaque canvas, and whoever asks first decides.
+    canvas.getContext("2d");
+    await page.render({ canvas, viewport, background }).promise;
+    return canvas;
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
+}
+
 export async function renderPdfPages(
   data: ArrayBuffer,
   pageIndices: number[],

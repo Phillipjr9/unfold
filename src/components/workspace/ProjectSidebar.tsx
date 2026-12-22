@@ -20,6 +20,8 @@ export type ProjectSidebarProps = {
   onRemoveFont: (id: string, name: string) => void;
   onClose?: () => void;
   disabled?: boolean;
+  /** The site has no database, so documents are saved in this browser. */
+  inBrowser?: boolean;
 };
 
 export function ProjectSidebar({
@@ -36,6 +38,7 @@ export function ProjectSidebar({
   onRemoveFont,
   onClose,
   disabled = false,
+  inBrowser = false,
 }: ProjectSidebarProps) {
   const hasPages = Boolean(currentProjectId) && pages.length > 0;
   const userFonts = LIBRARY.filter((family) => family.files);
@@ -271,8 +274,8 @@ export function ProjectSidebar({
 
       <div className="hidden shrink-0 border-t border-ink/10 px-4 py-3 lg:block">
         <p className="text-[11px] leading-[1.55] text-soft">
-          Edits save automatically to your private workspace. Use the trash icon
-          beside a file to remove it.
+          Edits save automatically {inBrowser ? "in this browser" : "to your private workspace"}. Use
+          the trash icon beside a file to remove it.
         </p>
       </div>
     </div>

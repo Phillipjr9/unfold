@@ -9,6 +9,7 @@ import {
   Eraser,
   FileCode2,
   FileImage,
+  SquarePen,
   FileMinus2,
   FileOutput,
   FileSpreadsheet,
@@ -37,6 +38,7 @@ import { cn } from "@/lib/format";
 import { TOOLS, toolHref, type ToolCategory, type ToolId } from "@/lib/tools/catalog";
 
 const ICONS: Record<ToolId, LucideIcon> = {
+  editimage: SquarePen,
   merge: Combine,
   split: Scissors,
   extract: FileOutput,
@@ -71,6 +73,7 @@ const ICONS: Record<ToolId, LucideIcon> = {
 };
 
 const ESSENTIALS: ToolId[] = [
+  "editimage",
   "merge",
   "split",
   "compress",
@@ -78,7 +81,6 @@ const ESSENTIALS: ToolId[] = [
   "pdf2word",
   "word2pdf",
   "jpg2pdf",
-  "ocr",
 ];
 
 const TABS: Array<"Essentials" | "All" | Exclude<ToolCategory, "Share">> = [

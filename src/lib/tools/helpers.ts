@@ -2,12 +2,9 @@
 
 import { PDFDocument, degrees, rgb, StandardFonts } from "pdf-lib";
 
-export function downloadBytes(
-  bytes: Uint8Array | ArrayBuffer,
-  filename: string,
-  mime = "application/pdf",
-): void {
-  const blob = new Blob([bytes as BlobPart], { type: mime });
+export type SavedFile = { blob: Blob; name: string };
+
+export function downloadBlob(blob: Blob, filename: string): SavedFile {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -17,10 +14,19 @@ export function downloadBytes(
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return { blob, name: filename };
 }
 
-export function downloadText(text: string, filename: string, mime = "text/plain;charset=utf-8"): void {
-  downloadBytes(new TextEncoder().encode(text), filename, mime);
+export function downloadBytes(
+  bytes: Uint8Array | ArrayBuffer,
+  filename: string,
+  mime = "application/pdf",
+): SavedFile {
+  return downloadBlob(new Blob([bytes as BlobPart], { type: mime }), filename);
+}
+
+export function downloadText(text: string, filename: string, mime = "text/plain;charset=utf-8"): SavedFile {
+  return downloadBytes(new TextEncoder().encode(text), filename, mime);
 }
 
 export async function readFileBuffer(file: File): Promise<ArrayBuffer> {
@@ -35,24 +41,25 @@ export async function savePdf(doc: Awaited<ReturnType<typeof PDFDocument.create>
   return doc.save();
 }
 
-export function parsePageNumbers(input: string, max: number): number[] {
+/** The pages a list such as "3, 1-2" names, zero-based, in the order written. */
+export function parsePageOrder(input: string, max: number): number[] {
   const pages = new Set<number>();
+  const within = (n: string) => Math.min(max + 1, Number(n));
   for (const part of input.split(",")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const range = /^(\d+)\s*-\s*(\d+)$/.exec(trimmed);
-    if (range) {
-      const start = Number(range[1]);
-      const end = Number(range[2]);
-      for (let i = Math.min(start, end); i <= Math.max(start, end); i += 1) {
-        if (i >= 1 && i <= max) pages.add(i - 1);
-      }
-    } else {
-      const n = Number(trimmed);
-      if (Number.isInteger(n) && n >= 1 && n <= max) pages.add(n - 1);
+    const match = /^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$/.exec(part);
+    if (!match) continue;
+    const start = within(match[1]);
+    const end = within(match[2] ?? match[1]);
+    const step = start <= end ? 1 : -1;
+    for (let n = start; n !== end + step; n += step) {
+      if (n >= 1 && n <= max) pages.add(n - 1);
     }
   }
-  return [...pages].sort((a, b) => a - b);
+  return [...pages];
+}
+
+export function parsePageNumbers(input: string, max: number): number[] {
+  return parsePageOrder(input, max).sort((a, b) => a - b);
 }
 
 export async function mergePdfs(files: File[]): Promise<Uint8Array> {
@@ -237,25 +244,40 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
   return doc.save();
 }
 
+/** Adds the table on new pages at the end, so it never covers what's there. */
 export async function insertTablePdf(bytes: ArrayBuffer, rows: string[][]): Promise<Uint8Array> {
-  const { jsPDF } = await import("jspdf");
-  const src = await loadPdf(bytes);
-  const first = src.getPages()[0];
-  const { width, height } = first.getSize();
-  const doc = new jsPDF({ orientation: width > height ? "landscape" : "portrait", unit: "pt", format: [width, height] });
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(11);
-  const colCount = Math.max(...rows.map((r) => r.length), 1);
-  const colWidth = (width - 96) / colCount;
-  let y = 72;
+  const doc = await loadPdf(bytes);
+  const { width, height } = doc.getPages()[0].getSize();
+  const plain = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const known = new Set(plain.getCharacterSet());
+  const columns = Math.max(...rows.map((row) => row.length), 1);
+  const columnWidth = (width - 96) / columns;
+  let page = doc.addPage([width, height]);
+  let y = height - 72;
   rows.forEach((row, rowIndex) => {
-    row.forEach((cell, colIndex) => {
-      const x = 48 + colIndex * colWidth;
-      doc.setFillColor(rowIndex === 0 ? 235 : 255, rowIndex === 0 ? 228 : 255, rowIndex === 0 ? 214 : 255);
-      doc.rect(x, y - 12, colWidth, 18, "FD");
-      doc.text(String(cell).slice(0, 40), x + 4, y);
-    });
-    y += 18;
+    if (y < 48) {
+      page = doc.addPage([width, height]);
+      y = height - 72;
+    }
+    const font = rowIndex === 0 ? bold : plain;
+    for (let column = 0; column < columns; column += 1) {
+      const x = 48 + column * columnWidth;
+      page.drawRectangle({
+        x,
+        y: y - 6,
+        width: columnWidth,
+        height: 18,
+        color: rowIndex === 0 ? rgb(0.92, 0.89, 0.84) : rgb(1, 1, 1),
+        borderColor: rgb(0.3, 0.33, 0.31),
+        borderWidth: 0.75,
+      });
+      // The standard fonts only write Western European characters.
+      let text = [...(row[column] ?? "")].map((c) => (known.has(c.codePointAt(0)!) ? c : "?")).join("");
+      while (text && font.widthOfTextAtSize(text, 11) > columnWidth - 8) text = text.slice(0, -1);
+      page.drawText(text, { x: x + 4, y, size: 11, font, color: rgb(0.09, 0.13, 0.11) });
+    }
+    y -= 18;
   });
-  return doc.output("arraybuffer") as unknown as Uint8Array;
+  return doc.save();
 }

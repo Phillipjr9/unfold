@@ -45,7 +45,7 @@ import { resolveFont } from "@/lib/fonts/resolve";
 import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
 import type { Composed } from "@/lib/image/compose";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
-import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
+import { exportDocument, type ExportedFile, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takePendingPdf } from "@/lib/pending-file";
@@ -64,7 +64,7 @@ import {
   MAX_FILE_BYTES,
   MAX_PAGES,
 } from "@/lib/types";
-import { apiFetch, apiJson, createProject } from "@/lib/workspace-client";
+import { apiFetch, apiJson, createProject, savesInBrowser } from "@/lib/workspace-client";
 import { Inspector } from "./Inspector";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -72,7 +72,8 @@ import type { AiMessage, BlockStylePatch } from "./types";
 
 type BusyState = { label: string; percent?: number };
 type NoticeKind = "success" | "error" | "info";
-type Notice = { kind: NoticeKind; text: string };
+/** `file` offers what was just made, in case the browser didn't save it by itself. */
+type Notice = { kind: NoticeKind; text: string; file?: { url: string; name: string } };
 
 const FALLBACK_AI_STATUS: AiStatus = {
   engine: "local",
@@ -334,7 +335,19 @@ function Toast({
       >
         <Icon className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
       </span>
-      <p className="min-w-0 flex-1">{notice.text}</p>
+      <p className="min-w-0 flex-1">
+        {notice.text}
+        {notice.file ? (
+          <a
+            href={notice.file.url}
+            download={notice.file.name}
+            className="mt-2 flex w-fit max-w-full items-center gap-1.5 rounded-full bg-ink px-3.5 py-1.5 text-xs font-semibold text-paper hover:bg-flame"
+          >
+            <Download className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+            <span className="truncate">Download {notice.file.name}</span>
+          </a>
+        ) : null}
+      </p>
       <button
         type="button"
         onClick={onDismiss}
@@ -380,6 +393,8 @@ export function Workspace() {
   const [busy, setBusy] = useState<BusyState | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const noticeFileRef = useRef<string | null>(null);
+  const [inBrowser, setInBrowser] = useState(false);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
   const [exportOpen, setExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState<ExportFormat | null>(null);
@@ -445,17 +460,19 @@ export function Workspace() {
     });
   };
 
-  const showNotice = (kind: NoticeKind, text: string) => {
+  const showNotice = (kind: NoticeKind, text: string, made?: ExportedFile) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
-    setNotice({ kind, text });
+    if (noticeFileRef.current) URL.revokeObjectURL(noticeFileRef.current);
+    noticeFileRef.current = made ? URL.createObjectURL(made.blob) : null;
+    setNotice({ kind, text, file: made && { url: noticeFileRef.current!, name: made.name } });
     noticeTimerRef.current = window.setTimeout(
       () => {
         setNotice(null);
         noticeTimerRef.current = null;
       },
-      kind === "error" ? 7000 : 5000,
+      made ? 30000 : kind === "error" ? 7000 : 5000,
     );
   };
 
@@ -692,9 +709,9 @@ export function Workspace() {
 
       if (!hasText) {
         setDocNotice(
-          `No text could be read from this ${picture ? "picture" : "file"}. You can still add text on top and export.`,
+          `No text could be read from this ${picture ? "picture" : "file"}. You can still add text on top and download it.`,
         );
-        showNotice("info", "No text found — you can still add text and export.");
+        showNotice("info", "No text found — you can still add text and download it.");
       } else if (picture || analyzed.scannedPages > 0) {
         setDocNotice(
           `${picture ? "This is a picture" : "This file has scanned pages"}, so Unfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
@@ -1324,7 +1341,7 @@ export function Workspace() {
         md: "Markdown",
         txt: "text",
       };
-      const { simplified } = await exportDocument({
+      const { simplified, file } = await exportDocument({
         pages: current,
         images: pageImages,
         title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
@@ -1337,10 +1354,11 @@ export function Workspace() {
       if (simplified > 0) {
         showNotice(
           "info",
-          `Your PDF is downloading. ${plural(simplified, "character")} in edited text had no match in its fonts and ${simplified === 1 ? "was" : "were"} simplified or shown as “?”.`,
+          `Your ${names[format]} file is ready. ${plural(simplified, "character")} in edited text had no match in its fonts and ${simplified === 1 ? "was" : "were"} simplified or shown as “?”.`,
+          file,
         );
       } else {
-        showNotice("success", `Your ${names[format]} file is downloading.`);
+        showNotice("success", `Your ${names[format]} file is ready.`, file);
       }
     } catch (error) {
       showNotice("error", getErrorMessage(error));
@@ -1504,6 +1522,7 @@ export function Workspace() {
         if (cancelled) return;
         setAiStatus(status ?? FALLBACK_AI_STATUS);
         setProjects(list.projects);
+        setInBrowser(savesInBrowser());
 
         // A PDF chosen on the homepage takes priority over reopening.
         const handedOver = takePendingPdf();
@@ -1656,7 +1675,7 @@ export function Workspace() {
                 {exportOpen ? (
                   <button
                     type="button"
-                    aria-label="Close export menu"
+                    aria-label="Close download menu"
                     onClick={() => setExportOpen(false)}
                     className="fixed inset-0 z-40 cursor-default"
                   />
@@ -1674,7 +1693,7 @@ export function Workspace() {
                   ) : (
                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  <span>{exportBusy ? "Exporting…" : "Export"}</span>
+                  <span>{exportBusy ? "Preparing…" : "Download"}</span>
                   <ChevronDown
                     className="h-3.5 w-3.5 opacity-60"
                     aria-hidden="true"
@@ -1684,7 +1703,7 @@ export function Workspace() {
                 {exportOpen ? (
                   <div
                     role="menu"
-                    aria-label="Export format"
+                    aria-label="Download as"
                     className="absolute right-0 top-full z-50 mt-2 w-[292px] max-w-[calc(100vw-1.5rem)] rounded-2xl border border-ink/10 bg-paper-3 p-2 shadow-2xl"
                   >
                     <p className="px-2 pb-1.5 pt-1 font-mono text-[9.5px] uppercase tracking-[0.18em] text-soft">
@@ -1741,6 +1760,7 @@ export function Workspace() {
         <div className="flex min-h-0 flex-1 flex-col lg:grid lg:h-[calc(100dvh-4rem)] lg:grid-cols-[264px_minmax(0,1fr)_376px] lg:overflow-hidden">
           <aside className="hidden min-h-0 border-r border-ink/10 bg-paper-3/60 lg:block">
             <ProjectSidebar
+              inBrowser={inBrowser}
               projects={projects}
               currentProjectId={projectId}
               pages={pages}
@@ -2080,7 +2100,7 @@ export function Workspace() {
               {[
                 "Edit any paragraph in place",
                 "Repaint only what changed",
-                "Export to PDF, Word, Markdown, or text",
+                "Download as PDF, Word, Markdown, or text",
               ].map((item) => (
                 <span key={item} className="flex items-start gap-2">
                   <Check
@@ -2126,8 +2146,10 @@ export function Workspace() {
             ) : null}
 
             <p className="mx-auto mt-10 max-w-lg text-xs leading-5 text-soft/80">
-              Files stay in a private workspace keyed to this browser. Nothing
-              is public, and there is no account to verify.
+              {inBrowser
+                ? "Your files are saved in this browser."
+                : "Files stay in a private workspace keyed to this browser."}{" "}
+              Nothing is public, and there is no account to verify.
             </p>
           </div>
         </div>
@@ -2167,6 +2189,7 @@ export function Workspace() {
           />
           <div className="absolute inset-y-0 left-0 w-[86%] max-w-sm border-r border-ink/10 bg-paper-3 shadow-2xl">
             <ProjectSidebar
+              inBrowser={inBrowser}
               projects={projects}
               currentProjectId={projectId}
               pages={pages}
