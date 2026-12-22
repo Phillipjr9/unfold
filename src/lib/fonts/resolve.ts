@@ -10,6 +10,7 @@ import {
   libraryCssName,
   libraryFamily,
   matchLibraryFamily,
+  shippedCovers,
   type FontCategory,
   type FontWeight,
   type LibraryFamily,
@@ -55,6 +56,13 @@ const GENERIC: Record<FontCategory, string> = {
 const suffix = (weight: FontWeight, italic: boolean) =>
   `${weight === 700 ? " Bold" : ""}${italic ? " Italic" : ""}`;
 
+/** A shipped font behind one of the user's, for characters theirs doesn't have. */
+function spareFor(family: LibraryFamily, weight: FontWeight, italic: boolean) {
+  if (!family.files) return [];
+  const spare = closestFamily(family.category);
+  return [{ type: "library" as const, family: spare, ...availableStyle(spare, weight, italic) }];
+}
+
 function libraryResult(
   family: LibraryFamily,
   bold: boolean,
@@ -64,9 +72,13 @@ function libraryResult(
 ): ResolvedFont {
   const style = availableStyle(family, bold ? 700 : 400, italic);
   const face: Face = { type: "library", family, ...style };
+  const spare = spareFor(family, style.weight, style.italic);
   return {
-    faces: [face, ...before],
-    css: `"${libraryCssName(family)}", ${GENERIC[family.category]}`,
+    faces: [face, ...spare, ...before],
+    css: [family, ...spare.map((other) => other.family)]
+      .map((entry) => `"${libraryCssName(entry)}"`)
+      .concat(GENERIC[family.category])
+      .join(", "),
     ...style,
     label: `${family.name}${suffix(style.weight, style.italic)}`,
     note,
@@ -107,10 +119,16 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
     const lacking = wantedCodes(text).filter((code) => !embedded.some((other) => other.chars.has(code)));
     const scale = embedded[0].standScale ?? 1;
     const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
-    const source = twin?.name === font.family ? "Unfold's copy of it" : stand.name;
+    const source = stand.files ? "your font file" : twin?.name === font.family ? "Unfold's copy of it" : stand.name;
+    const spare = spareFor(stand, weight, choice.italic);
     return {
-      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), fallback],
-      css: [...embedded.map((other) => `"${other.cssName}"`), `"${libraryCssName(stand, scale)}"`, GENERIC[font.category]].join(", "),
+      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), fallback, ...spare],
+      css: [
+        ...embedded.map((other) => `"${other.cssName}"`),
+        `"${libraryCssName(stand, scale)}"`,
+        ...spare.map((other) => `"${libraryCssName(other.family)}"`),
+        GENERIC[font.category],
+      ].join(", "),
       weight,
       italic: choice.italic,
       label: `${font.family}${suffix(weight, choice.italic)}`,
@@ -140,7 +158,7 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
     faces.length === 0
       ? `This PDF has no ${suffix(weight, choice.italic).trim().toLowerCase() || "regular"} ${font.family}`
       : `${font.family} isn't stored inside this PDF`;
-  const substitute = stand.name === font.family ? "Unfold's copy" : stand.name;
+  const substitute = stand.files ? "your font file" : stand.name === font.family ? "Unfold's copy" : stand.name;
   return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${substitute}.`);
 }
 
@@ -152,9 +170,21 @@ export function resolveFont(choice: FontChoice, text: string, fonts: DocumentFon
   if (family) {
     const wanted = getFontLabel(choice.fontFamily, choice.fontName);
     const matched = choice.ocr && (!choice.original || choice.original.fontFamily === choice.fontFamily);
+    const lacking = family.chars ? wantedCodes(text).filter((code) => !family.chars!.has(code)) : [];
+    const spare = lacking.filter(shippedCovers);
+    const gone = lacking.filter((code) => !shippedCovers(code));
+    const own = [
+      "Your own font file, kept in this browser.",
+      spare.length ? `Characters it doesn't have come from ${closestFamily(family.category).name}: ${spelled(spare)}` : "",
+      gone.length ? `These can't be exported: ${spelled(gone)}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     const note = matched
       ? "The closest match to the picture. New words are built from the picture’s own letters."
-      : family.id === choice.fontFamily || wanted === family.name
+      : family.files
+        ? own
+        : family.id === choice.fontFamily || wanted === family.name
         ? "Included with Unfold, so exports match."
         : `Uses ${family.name}, which has the same letter widths as ${wanted}.`;
     return libraryResult(family, choice.bold, choice.italic, note);

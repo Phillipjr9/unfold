@@ -2,7 +2,7 @@
  * The fonts Unfold ships with. They are real files served by the app, so text
  * looks the same on screen, in an exported PDF, and in an exported image.
  * `scripts/vendor-assets.mjs` copies the files listed in library.json into
- * public/vendor/fonts.
+ * public/vendor/fonts. Fonts the user adds (user.ts) join the same list.
  */
 import families from "./library.json";
 
@@ -18,15 +18,26 @@ export type LibraryFamily = {
   latinExt: boolean;
   /** Fonts this one can replace, normalised: the same design or the same widths. */
   standsFor: string[];
+  /** Set on fonts the user added: an address for each style's file… */
+  files?: Record<string, string>;
+  /** …and the characters they have. */
+  chars?: Set<number>;
 };
 
-export const LIBRARY = families as LibraryFamily[];
-const BY_ID = new Map(LIBRARY.map((family) => [family.id, family]));
+const SHIPPED = families as LibraryFamily[];
+/** Every font the app can set text in, the user's own included. */
+export const LIBRARY: LibraryFamily[] = [...SHIPPED];
+let BY_ID = new Map(LIBRARY.map((family) => [family.id, family]));
 
 export const LATIN_RANGE =
   "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
 export const LATIN_EXT_RANGE =
   "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF";
+
+const SPANS = `${LATIN_RANGE},${LATIN_EXT_RANGE}`.split(",").map((span) => span.slice(2).split("-").map((end) => parseInt(end, 16)));
+
+/** Whether the shipped files reach this far: they hold Latin letters only. */
+export const shippedCovers = (code: number) => SPANS.some(([first, last = first]) => code >= first && code <= last);
 
 const STYLE_WORD =
   /^(regular|bold|italic|oblique|light|medium|semibold|demibold|demi|extrabold|ultrabold|black|heavy|thin|extralight|ultralight|book|roman|normal|it|bolditalic|boldoblique|boldit|semibolditalic|mediumitalic|lightitalic|identity|h|v)(mt|ps)?$/i;
@@ -63,15 +74,17 @@ export function fontKeyName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-const MATCHES: Map<string, LibraryFamily> = (() => {
+function namesOf(list: LibraryFamily[]): Map<string, LibraryFamily> {
   const map = new Map<string, LibraryFamily>();
-  for (const family of LIBRARY) {
+  for (const family of list) {
     for (const key of [fontKeyName(family.id), fontKeyName(family.name), ...family.standsFor]) {
-      if (!map.has(key)) map.set(key, family);
+      if (key && !map.has(key)) map.set(key, family);
     }
   }
   return map;
-})();
+}
+
+let MATCHES = namesOf(LIBRARY);
 
 /** The library family with the same design or widths as a named font, if any. */
 export function matchLibraryFamily(name?: string | null): LibraryFamily | null {
@@ -100,6 +113,7 @@ export function availableStyle(family: LibraryFamily, weight: FontWeight, italic
 
 export function libraryFiles(family: LibraryFamily, weight: FontWeight, italic: boolean) {
   const style = availableStyle(family, weight, italic);
+  if (family.files) return [{ subset: "all" as const, url: family.files[`${style.weight}${style.italic ? "i" : ""}`] }];
   const slant = style.italic ? "italic" : "normal";
   const subsets = family.latinExt ? (["latin", "latin-ext"] as const) : (["latin"] as const);
   return subsets.map((subset) => ({
@@ -109,7 +123,9 @@ export function libraryFiles(family: LibraryFamily, weight: FontWeight, italic: 
 }
 
 export function libraryCssName(family: LibraryFamily, scale = 1): string {
-  return scale === 1 ? `UF ${family.name}` : `UF ${family.name} ${Math.round(scale * 100)}`;
+  // The user's own font may share a name with a shipped one.
+  const name = `${family.files ? "UFU" : "UF"} ${family.name}`;
+  return scale === 1 ? name : `${name} ${Math.round(scale * 100)}`;
 }
 
 const faces = new Map<string, FontFace[]>();
@@ -122,10 +138,11 @@ function facesFor(family: LibraryFamily, weight: FontWeight, italic: boolean, sc
   let list = faces.get(key);
   if (!list) {
     list = libraryFiles(family, style.weight, style.italic).map(({ subset, url }) => {
-      const face = new FontFace(libraryCssName(family, scale), `url(${url}) format("woff")`, {
+      const source = family.files ? `url(${url})` : `url(${url}) format("woff")`;
+      const face = new FontFace(libraryCssName(family, scale), source, {
         weight: String(style.weight),
         style: style.italic ? "italic" : "normal",
-        unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE,
+        ...(subset === "all" ? {} : { unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE }),
         ...(scale === 1 ? {} : { sizeAdjust: `${Math.round(scale * 100)}%` }),
       });
       document.fonts.add(face);
@@ -167,4 +184,36 @@ export async function loadLibraryFace(
   const list = facesFor(family, weight, italic, scale);
   const needsExt = /[\u0100-\u024f\u1e00-\u1eff\u20a0-\u20c0]/.test(text);
   await Promise.all(list.slice(0, needsExt ? list.length : 1).map((face) => face.load()));
+}
+
+let version = 0;
+const listeners = new Set<() => void>();
+
+/** For screens that must redraw when a font is added or removed. */
+export function subscribeFonts(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+export function fontsVersion(): number {
+  return version;
+}
+
+/** Replace the fonts the user added. Theirs win over shipped fonts of the same name. */
+export function setUserFamilies(added: LibraryFamily[]): void {
+  for (const family of LIBRARY.slice(SHIPPED.length)) {
+    for (const [key, list] of faces) {
+      if (!key.startsWith(`${family.id}:`)) continue;
+      for (const face of list) document.fonts.delete(face);
+      faces.delete(key);
+    }
+  }
+  LIBRARY.splice(SHIPPED.length, LIBRARY.length, ...added);
+  BY_ID = new Map(LIBRARY.map((family) => [family.id, family]));
+  MATCHES = namesOf([...added, ...SHIPPED]);
+  for (const family of added) {
+    for (const style of family.styles) facesFor(family, style.startsWith("7") ? 700 : 400, style.endsWith("i"));
+  }
+  version += 1;
+  for (const listener of listeners) listener();
 }

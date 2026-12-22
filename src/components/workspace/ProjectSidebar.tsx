@@ -2,6 +2,7 @@
 
 import { FileText, Plus, Trash2, X } from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { LIBRARY } from "@/lib/fonts/library";
 import { cn, formatBytes, timeAgo } from "@/lib/format";
 import type { PageState, ProjectSummary } from "@/lib/types";
 
@@ -15,6 +16,8 @@ export type ProjectSidebarProps = {
   onDeleteProject: (projectId: string) => void;
   onNewFile: () => void;
   onSelectPage: (pageId: string) => void;
+  onAddFont: () => void;
+  onRemoveFont: (id: string, name: string) => void;
   onClose?: () => void;
   disabled?: boolean;
 };
@@ -29,10 +32,13 @@ export function ProjectSidebar({
   onDeleteProject,
   onNewFile,
   onSelectPage,
+  onAddFont,
+  onRemoveFont,
   onClose,
   disabled = false,
 }: ProjectSidebarProps) {
   const hasPages = Boolean(currentProjectId) && pages.length > 0;
+  const userFonts = LIBRARY.filter((family) => family.files);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -212,6 +218,55 @@ export function ProjectSidebar({
             </ol>
           </div>
         ) : null}
+
+        <div className="mt-7">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-mono text-[10px] font-semibold uppercase tracking-[0.2em] text-soft">
+              Your fonts
+            </h2>
+            <button
+              type="button"
+              onClick={onAddFont}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-ink/15 bg-paper-3 px-3 text-[11.5px] font-semibold text-ink transition-colors hover:border-flame/45"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Add font
+            </button>
+          </div>
+          {userFonts.length === 0 ? (
+            <p className="mt-3 text-[11px] leading-[1.55] text-soft">
+              Add a .ttf, .otf, or .woff file you’re licensed to use. It stays in
+              this browser.
+            </p>
+          ) : (
+            <ul className="mt-3 space-y-1">
+              {userFonts.map((family) => (
+                <li
+                  key={family.id}
+                  className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 hover:bg-paper-2/80"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-xs text-ink">{family.name}</span>
+                    <span className="block text-[10.5px] text-soft">
+                      {family.styles
+                        .map((style) => `${style.startsWith("7") ? "Bold" : "Regular"}${style.endsWith("i") ? " italic" : ""}`)
+                        .join(", ")}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveFont(family.id, family.name)}
+                    aria-label={`Remove font ${family.name}`}
+                    title="Remove font"
+                    className="inline-flex h-7 w-7 flex-none items-center justify-center rounded-full text-soft/55 transition-colors hover:bg-flame/10 hover:text-flame"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
 
       <div className="hidden shrink-0 border-t border-ink/10 px-4 py-3 lg:block">

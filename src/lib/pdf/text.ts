@@ -8,12 +8,16 @@
 import type { PDFDocument, PDFFont, PDFName, PDFNumber, PDFPage, PDFRef } from "pdf-lib";
 import { libraryFiles } from "@/lib/fonts/library";
 import type { Face, ResolvedFont } from "@/lib/fonts/resolve";
-import { woffToSfnt } from "@/lib/fonts/sfnt";
+import { keepGlyphs, woffToSfnt } from "@/lib/fonts/sfnt";
 
 type PdfLib = typeof import("pdf-lib");
 type Fontkit = Parameters<PDFDocument["registerFontkit"]>[0];
 
 type FontkitFont = {
+  postscriptName?: string | null;
+  directory: { tables: Record<string, unknown> };
+  /** pdf-lib asks this to tell CFF outlines from TrueType ones. */
+  cff?: unknown;
   unitsPerEm: number;
   ascent: number;
   descent: number;
@@ -28,6 +32,8 @@ type FontkitFont = {
 export type PdfFace = {
   /** Size to set this file at, relative to the text's. */
   scale: number;
+  /** Collects the glyphs shown, for a font that is trimmed to them. */
+  used?: Set<number>;
   has(code: number): boolean;
   /** Width in points, kerning included, letter spacing not. */
   width(text: string, size: number): number;
@@ -118,7 +124,8 @@ export type TextStyle = {
 
 export class PdfTextWriter {
   private faces = new Map<string, Promise<PdfFace>>();
-  private embedded: Array<{ font: PDFFont; openTypeCff: boolean }> = [];
+  /** `trim`: a font of the user's, of which only the glyphs shown are kept. */
+  private embedded: Array<{ font: PDFFont; openTypeCff: boolean; trim?: { bytes: Uint8Array; used: Set<number> } }> = [];
   private resources = new Map<PDFPage, Map<PDFRef, PDFName>>();
   /** Copies of embedded fonts whose widths include a letter spacing. */
   private spaced = new Map<PDFFont, Map<number, PDFRef>>();
@@ -128,14 +135,30 @@ export class PdfTextWriter {
     private pdf: PDFDocument,
     private fontkit: Fontkit,
   ) {
-    pdf.registerFontkit(fontkit);
+    // fontkit leaves `cff` unset on OpenType files, so pdf-lib would file their
+    // outlines as TrueType ones, which readers can't draw.
+    const create = (bytes: Uint8Array) => {
+      const font = (fontkit as unknown as { create(data: Uint8Array): FontkitFont }).create(bytes);
+      if (font.directory.tables["CFF "]) font.cff = true;
+      return font;
+    };
+    pdf.registerFontkit({ create } as unknown as Fontkit);
   }
 
-  private fromBytes(bytes: Uint8Array, has?: (code: number) => boolean): PdfFace {
+  private fromBytes(
+    bytes: Uint8Array,
+    { has, used, name }: { has?: (code: number) => boolean; used?: Set<number>; name?: string } = {},
+  ): PdfFace {
     const layout = this.fontkit.create(bytes) as unknown as FontkitFont;
+    // Named "ABCDEF+Name", as PDFs do. pdf-lib's own "Name-1234" would read back
+    // as some other font when the export is opened again.
+    const tag = Array.from({ length: 6 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
+    const base = (name ?? layout.postscriptName ?? "").replace(/[\s()<>[\]{}/%#]/g, "");
+    const customName = base ? `${tag}+${base}` : undefined;
     let embedding: Promise<PDFFont> | null = null;
     return {
       scale: 1,
+      used,
       layout,
       has: has ?? ((code) => layout.hasGlyphForCodePoint(code)),
       width: (text, size) =>
@@ -144,8 +167,12 @@ export class PdfTextWriter {
       ascent: layout.ascent / layout.unitsPerEm,
       descent: -layout.descent / layout.unitsPerEm,
       embed: () => {
-        embedding ??= this.pdf.embedFont(bytes, { subset: false, features: FEATURES }).then((font) => {
-          this.embedded.push({ font, openTypeCff: String.fromCharCode(...bytes.subarray(0, 4)) === "OTTO" });
+        embedding ??= this.pdf.embedFont(bytes, { subset: false, features: FEATURES, customName }).then((font) => {
+          this.embedded.push({
+            font,
+            openTypeCff: Boolean(layout.directory.tables["CFF "]),
+            trim: used && { bytes, used },
+          });
           return font;
         });
         return embedding;
@@ -198,8 +225,10 @@ export class PdfTextWriter {
     if (face.type === "standard") return [await this.standard(face.name, resolved.weight === 700, resolved.italic)];
     if (face.type === "document") {
       const { font } = face;
+      // The name the source PDF gave it, without that file's own tag or numbering.
+      const name = font.key.replace(/^[A-Z]{6}\+|#\d+$/g, "");
       return [
-        await this.cached(font.cssName, async () => this.fromBytes(font.bytes!, (code) => font.chars.has(code))),
+        await this.cached(font.cssName, async () => this.fromBytes(font.bytes!, { has: (code) => font.chars.has(code), name })),
       ];
     }
     const scale = face.scale ?? 1;
@@ -209,7 +238,9 @@ export class PdfTextWriter {
           this.cached(url, async () => {
             const response = await fetch(url);
             if (!response.ok) throw new Error(`The ${face.family.name} font couldn’t be loaded. Check your connection.`);
-            return this.fromBytes(await woffToSfnt(new Uint8Array(await response.arrayBuffer())));
+            const bytes = await woffToSfnt(new Uint8Array(await response.arrayBuffer()));
+            // The user's own fonts may be licensed: only the letters used go along.
+            return this.fromBytes(bytes, { used: face.family.files ? new Set() : undefined });
           });
         if (scale === 1) return plain();
         // The same file, set larger or smaller.
@@ -315,6 +346,7 @@ export class PdfTextWriter {
     const parts = [];
     let hex = "";
     for (const [index, glyph] of glyphs.entries()) {
+      run.face.used?.add(glyph.id);
       hex += glyph.id.toString(16).padStart(4, "0");
       const adjust = ((glyph.advanceWidth - positions[index].xAdvance) * 1000) / layout.unitsPerEm;
       if (Math.abs(adjust) >= 1) {
@@ -332,14 +364,21 @@ export class PdfTextWriter {
     const { PDFArray, PDFDict, PDFName } = this.pdfLib;
     // pdf-lib labels CFF-flavoured OpenType files as bare CFF, which strict
     // readers reject; say what they are.
-    for (const { font, openTypeCff } of this.embedded) {
-      if (!openTypeCff) continue;
-      const file = this.pdf.context
+    const { context } = this.pdf;
+    for (const { font, openTypeCff, trim } of this.embedded) {
+      if (!openTypeCff && !trim) continue;
+      const descriptor = context
         .lookup(font.ref, PDFDict)
         .lookup(PDFName.of("DescendantFonts"), PDFArray)
         .lookup(0, PDFDict)
-        .lookup(PDFName.of("FontDescriptor"), PDFDict)
-        .lookup(PDFName.of("FontFile3")) as unknown as
+        .lookup(PDFName.of("FontDescriptor"), PDFDict);
+      const entry = PDFName.of(openTypeCff ? "FontFile3" : "FontFile2");
+      if (trim) {
+        const file = context.flateStream(keepGlyphs(trim.bytes, trim.used), openTypeCff ? { Subtype: "OpenType" } : {});
+        context.assign(descriptor.get(entry) as PDFRef, file);
+        continue;
+      }
+      const file = descriptor.lookup(entry) as unknown as
         | { dict: { set(key: PDFName, value: PDFName): void } }
         | undefined;
       file?.dict.set(PDFName.of("Subtype"), PDFName.of("OpenType"));

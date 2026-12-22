@@ -12,6 +12,7 @@ import {
   Sparkles,
   Trash2,
   Type,
+  Upload,
 } from "lucide-react";
 import {
   clamp,
@@ -88,6 +89,8 @@ export type InspectorProps = {
   onQuickAi: (instruction: string) => void;
   onUpdateText: (text: string) => void;
   onUpdateStyle: (patch: BlockStylePatch) => void;
+  /** Open a font file and set the selected block in it. */
+  onAddFont: () => void;
   onBeginTextEdit: () => void;
   onEndTextEdit: () => void;
   onResetBlock: () => void;
@@ -149,6 +152,7 @@ export function Inspector({
   onQuickAi,
   onUpdateText,
   onUpdateStyle,
+  onAddFont,
   onBeginTextEdit,
   onEndTextEdit,
   onResetBlock,
@@ -295,8 +299,17 @@ export function Inspector({
                       ))}
                     </optgroup>
                   ) : null}
+                  {LIBRARY.some((family) => family.files) ? (
+                    <optgroup label="Your fonts">
+                      {LIBRARY.filter((family) => family.files).map((family) => (
+                        <option key={family.id} value={family.id}>
+                          {family.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
                   <optgroup label="Included with Unfold">
-                    {LIBRARY.map((family) => (
+                    {LIBRARY.filter((family) => !family.files).map((family) => (
                       <option key={family.id} value={family.id}>
                         {family.name}
                       </option>
@@ -339,6 +352,14 @@ export function Inspector({
                 {fontNote}
               </p>
             ) : null}
+            <button
+              type="button"
+              onClick={onAddFont}
+              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-ink underline underline-offset-2 hover:text-flame"
+            >
+              <Upload className="h-3 w-3" aria-hidden="true" />
+              Add a font file
+            </button>
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <ToggleButton

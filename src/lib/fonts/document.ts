@@ -266,6 +266,20 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
   );
 }
 
+/**
+ * Measure the stand-ins again after the user's own fonts change. Null if
+ * every size stands.
+ */
+export async function restandFonts(fonts: DocumentFont[]): Promise<DocumentFont[] | null> {
+  const next = await Promise.all(
+    fonts.map(async (font) => {
+      const standScale = font.bytes ? await standInScale(font) : font.standScale;
+      return standScale === font.standScale ? font : { ...font, standScale };
+    }),
+  );
+  return next.some((font, index) => font !== fonts[index]) ? next : null;
+}
+
 /** Drop the fonts of documents that are no longer open. */
 export function releaseDocumentFonts(keep: DocumentFont[]): void {
   const wanted = new Set(keep.map((font) => font.cssName));

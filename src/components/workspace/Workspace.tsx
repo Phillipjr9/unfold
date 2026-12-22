@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   Check,
@@ -39,9 +39,10 @@ import {
   timeAgo,
 } from "@/lib/format";
 import { ACCEPTED_FILES, sourceTypeOf } from "@/lib/files";
-import { releaseDocumentFonts, type DocumentFont } from "@/lib/fonts/document";
-import { registerLibraryFaces } from "@/lib/fonts/library";
+import { releaseDocumentFonts, restandFonts, type DocumentFont } from "@/lib/fonts/document";
+import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
+import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
 import type { Composed } from "@/lib/image/compose";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
@@ -403,6 +404,11 @@ export function Workspace() {
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fontInputRef = useRef<HTMLInputElement | null>(null);
+  // Set when the font picker was opened from a block's font list.
+  const fontForBlockRef = useRef(false);
+  // Changes when the user adds or removes a font, which redraws the screen.
+  const userFontsVersion = useSyncExternalStore(subscribeFonts, fontsVersion, () => 0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const suppressSaveRef = useRef(false);
 
@@ -705,7 +711,43 @@ export function Workspace() {
     }
   };
 
+  const chooseFontFiles = (forBlock = false) => {
+    fontForBlockRef.current = forBlock;
+    fontInputRef.current?.click();
+  };
+
+  const addFontFiles = async (files: File[]) => {
+    const forBlock = fontForBlockRef.current;
+    fontForBlockRef.current = false;
+    const added: Array<{ id: string; name: string }> = [];
+    try {
+      for (const file of files) added.push(await addFont(file));
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    }
+    const last = added[added.length - 1];
+    if (!last) return;
+    // Text already in the PDF's copy of this font keeps it; the file fills in.
+    const embedded = fonts.find((font) => font.key === selectedBlock?.docFont);
+    if (forBlock && matchLibraryFamily(embedded?.family)?.id !== last.id) {
+      updateSelectedStyle({ fontFamily: last.id, fontName: last.name });
+    }
+    if (added.length === files.length) {
+      const names = [...new Set(added.map((font) => font.name))].join(", ");
+      showNotice("success", `${names} added. It stays in this browser.`);
+    }
+  };
+
+  const deleteFont = async (id: string, name: string) => {
+    if (!window.confirm(`Remove ${name} from this browser? Text set in it will use another font.`)) return;
+    await removeFont(id);
+  };
+
   const handleFile = async (file: File) => {
+    if (isFontFile(file.name)) {
+      await addFontFiles([file]);
+      return;
+    }
     const type = sourceTypeOf(file);
     if (!type) {
       showNotice("error", "That file type isn’t supported. Choose a PDF, JPEG, or PNG.");
@@ -1457,6 +1499,7 @@ export function Workspace() {
         const [status, list] = await Promise.all([
           apiJson<AiStatus>("/api/ai/status").catch(() => null),
           apiJson<{ projects: ProjectSummary[] }>("/api/projects"),
+          restoreFonts(), // saved text may be set in them
         ]);
         if (cancelled) return;
         setAiStatus(status ?? FALLBACK_AI_STATUS);
@@ -1502,6 +1545,17 @@ export function Workspace() {
   }, []);
 
   useEffect(() => registerLibraryFaces(), []);
+
+  useEffect(() => {
+    if (userFontsVersion === 0) return;
+    let stale = false;
+    void restandFonts(fonts).then((next) => {
+      if (next && !stale) setFonts(next);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [userFontsVersion, fonts]);
 
   useEffect(
     () => () => {
@@ -1699,6 +1753,8 @@ export function Workspace() {
                 fileInputRef.current?.click();
               }}
               onSelectPage={selectPage}
+              onAddFont={() => chooseFontFiles()}
+              onRemoveFont={(id, name) => void deleteFont(id, name)}
               disabled={isBusy}
             />
           </aside>
@@ -1902,6 +1958,7 @@ export function Workspace() {
             }
             onUpdateText={updateSelectedText}
             onUpdateStyle={updateSelectedStyle}
+            onAddFont={() => chooseFontFiles(true)}
             onBeginTextEdit={beginTransaction}
             onEndTextEdit={endTransaction}
             onResetBlock={resetSelectedBlock}
@@ -1960,9 +2017,10 @@ export function Workspace() {
               onDrop={(event) => {
                 event.preventDefault();
                 setDragActive(false);
-                const file = event.dataTransfer.files?.[0];
-                if (file) void handleFile(file);
-                else showNotice("error", "That drop didn’t include a file.");
+                const files = [...(event.dataTransfer.files ?? [])];
+                if (files.length === 0) showNotice("error", "That drop didn’t include a file.");
+                else if (files.every((file) => isFontFile(file.name))) void addFontFiles(files);
+                else void handleFile(files[0]);
               }}
               className={cn(
                 "mx-auto mt-9 w-full max-w-2xl rounded-[28px] border-2 border-dashed p-6 text-center transition-colors sm:p-10",
@@ -2005,6 +2063,17 @@ export function Workspace() {
                   Try a sample brief
                 </button>
               </div>
+              <p className="mt-5 text-xs leading-5 text-soft">
+                Have the font your file was made with?{" "}
+                <button
+                  type="button"
+                  onClick={() => chooseFontFiles()}
+                  className="font-medium text-ink underline underline-offset-2 hover:text-flame"
+                >
+                  Add it first
+                </button>{" "}
+                and Unfold can use the real letters.
+              </p>
             </div>
 
             <div className="mx-auto mt-7 grid max-w-2xl gap-x-6 gap-y-2.5 text-left text-[13px] leading-6 text-soft sm:grid-cols-3">
@@ -2075,6 +2144,18 @@ export function Workspace() {
           if (file) void handleFile(file);
         }}
       />
+      <input
+        ref={fontInputRef}
+        type="file"
+        accept={FONT_FILES}
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          const files = [...(event.target.files ?? [])];
+          event.target.value = "";
+          if (files.length > 0) void addFontFiles(files);
+        }}
+      />
 
       {mobileFilesOpen && hasDocument ? (
         <div className="fixed inset-0 z-50 lg:hidden">
@@ -2098,6 +2179,8 @@ export function Workspace() {
                 fileInputRef.current?.click();
               }}
               onSelectPage={selectPage}
+              onAddFont={() => chooseFontFiles()}
+              onRemoveFont={(id, name) => void deleteFont(id, name)}
               onClose={() => setMobileFilesOpen(false)}
               disabled={isBusy}
             />

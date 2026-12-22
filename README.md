@@ -53,6 +53,20 @@ paragraphs that sit exactly where they were:
 The panel on the right says which of these applies to the selected block. The
 library is 39 open-licence families in Latin scripts, served by the app itself.
 
+### Your own fonts
+
+**Add font** takes a `.ttf`, `.otf`, or `.woff` file of up to 8 MB (not `.woff2`
+or `.ttc`, which can't go into a PDF). Use it for a licensed or unusual font you
+have the file for.
+
+- It's kept in this browser (IndexedDB) and never uploaded, so it isn't part of
+  the repository or the deployment, and another browser needs the file again.
+- It appears in the font list. Where a PDF names the same font, it supplies the
+  letters the PDF doesn't carry. Pictures opened after adding it can be matched
+  to it, and missing letters are drawn from it.
+- An exported PDF holds only the glyphs it shows. Check that your font licence
+  allows embedding.
+
 ## AI providers
 
 Without any configuration, the local engine handles polish, tone, formality,
@@ -172,5 +186,5 @@ public/
 
 Documents live in a workspace namespace keyed by a random id in the browser's
 local storage — there is no account. Page previews and exports are rendered on
-the client. If a model is connected, only the text of the blocks in scope is
+the client, and fonts you add stay there too. If a model is connected, only the text of the blocks in scope is
 sent to that provider for the edit, never the file itself.

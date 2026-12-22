@@ -336,3 +336,96 @@ export async function woffToSfnt(woff: Uint8Array): Promise<Uint8Array> {
   }
   return writeSfnt({ flavor: data.getUint32(4), tables });
 }
+
+/** Where CFF's per-glyph outlines start: glyph `i` runs from `at[i]` to `at[i + 1]`. */
+function charStrings(cff: Uint8Array): number[] {
+  const data = view(cff);
+  /** A CFF INDEX: a count, then offsets to that many pieces of data. */
+  const index = (start: number) => {
+    const count = data.getUint16(start);
+    if (count === 0) return { at: [], end: start + 2 };
+    const size = cff[start + 2];
+    const base = start + 2 + (count + 1) * size;
+    const at = Array.from({ length: count + 1 }, (_, i) =>
+      cff.subarray(start + 3 + i * size, start + 3 + (i + 1) * size).reduce((value, byte) => value * 256 + byte, 0),
+    ).map((offset) => base + offset);
+    return { at, end: at[count] };
+  };
+
+  const top = index(index(cff[2]).end);
+  // The first font's settings: numbers, each group followed by what they set.
+  let numbers: number[] = [];
+  for (let i = top.at[0]; i < top.at[1]; ) {
+    const byte = cff[i];
+    if (byte <= 21) {
+      if (byte === 17) return index(numbers[numbers.length - 1]).at;
+      numbers = [];
+      i += byte === 12 ? 2 : 1;
+    } else if (byte === 28) {
+      numbers.push(data.getInt16(i + 1));
+      i += 3;
+    } else if (byte === 29) {
+      numbers.push(data.getInt32(i + 1));
+      i += 5;
+    } else if (byte === 30) {
+      i += 1;
+      while (i < top.at[1] && (cff[i] & 0x0f) !== 0x0f && cff[i] >> 4 !== 0x0f) i += 1;
+      i += 1;
+      numbers.push(0);
+    } else if (byte < 247) {
+      numbers.push(byte - 139);
+      i += 1;
+    } else {
+      numbers.push(byte < 251 ? (byte - 247) * 256 + cff[i + 1] + 108 : -(byte - 251) * 256 - cff[i + 1] - 108);
+      i += 2;
+    }
+  }
+  return [];
+}
+
+/**
+ * Empty the outlines of every glyph not in `keep`, so a PDF carries only the
+ * letters it shows. Glyph ids stay as they were.
+ */
+export function keepGlyphs(font: Uint8Array, keep: Set<number>): Uint8Array {
+  const sfnt = readSfnt(font);
+  const { tables } = sfnt;
+  tables.delete("DSIG"); // a signature of the whole file, no longer true
+  const [glyf, head, loca, maxp] = ["glyf", "head", "loca", "maxp"].map((tag) => tables.get(tag));
+  const wanted = new Set([0, ...keep]);
+
+  if (glyf && head && loca && maxp) {
+    const long = view(head).getInt16(50) === 1;
+    const at = (glyph: number) => (long ? view(loca).getUint32(glyph * 4) : view(loca).getUint16(glyph * 2) * 2);
+    const count = view(maxp).getUint16(4);
+    // Accented letters are often built from other glyphs; those stay too.
+    // (A set being walked also visits what is added to it on the way.)
+    for (const glyph of wanted) {
+      if (glyph >= count || at(glyph + 1) - at(glyph) < 10) continue;
+      const data = view(glyf.subarray(at(glyph), at(glyph + 1)));
+      if (data.getInt16(0) >= 0) continue;
+      let offset = 10;
+      let flags: number;
+      do {
+        flags = data.getUint16(offset);
+        wanted.add(data.getUint16(offset + 2));
+        offset += 4 + (flags & 0x01 ? 4 : 2) + (flags & 0x08 ? 2 : flags & 0x40 ? 4 : flags & 0x80 ? 8 : 0);
+      } while (flags & 0x20);
+    }
+    const trimmed = glyf.slice();
+    for (let glyph = 0; glyph < count; glyph += 1) {
+      if (!wanted.has(glyph)) trimmed.fill(0, at(glyph), at(glyph + 1));
+    }
+    tables.set("glyf", trimmed);
+  } else {
+    const cff = tables.get("CFF ")?.slice();
+    if (!cff) return font;
+    const at = charStrings(cff);
+    for (let glyph = 0; glyph < at.length - 1; glyph += 1) {
+      // Every byte "end of outline": nothing is drawn, and the offsets still hold.
+      if (!wanted.has(glyph)) cff.fill(14, at[glyph], at[glyph + 1]);
+    }
+    tables.set("CFF ", cff);
+  }
+  return writeSfnt(sfnt);
+}
