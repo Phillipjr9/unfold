@@ -42,6 +42,7 @@ import { ACCEPTED_FILES, sourceTypeOf } from "@/lib/files";
 import { releaseDocumentFonts, type DocumentFont } from "@/lib/fonts/document";
 import { registerLibraryFaces } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
+import type { Composed } from "@/lib/image/compose";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
@@ -384,6 +385,8 @@ export function Workspace() {
   const [zoom, setZoom] = useState(1);
   const [availWidth, setAvailWidth] = useState(0);
   const [addTextMode, setAddTextMode] = useState(false);
+  // How the changed text of a picture was last drawn, for the font note.
+  const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mobileFilesOpen, setMobileFilesOpen] = useState(false);
   // Something worth knowing about how the file on screen was read.
@@ -1865,6 +1868,7 @@ export function Workspace() {
                       if (blockId) setAddTextMode(false);
                     }}
                     onPlaceText={addTextAt}
+                    onComposed={setComposed}
                   />
                 </div>
                 <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
@@ -1879,6 +1883,7 @@ export function Workspace() {
             projectId={projectId}
             selectedBlock={selectedBlock}
             fonts={fonts}
+            drawnLetters={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.drawn : undefined}
             overflowWarning={overflowWarning}
             aiStatus={aiStatus}
             aiBusy={aiBusy}

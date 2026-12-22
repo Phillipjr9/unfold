@@ -26,6 +26,8 @@ type FontkitFont = {
 
 /** One font file that text can be written with. */
 export type PdfFace = {
+  /** Size to set this file at, relative to the text's. */
+  scale: number;
   has(code: number): boolean;
   /** Width in points, kerning included, letter spacing not. */
   width(text: string, size: number): number;
@@ -133,6 +135,7 @@ export class PdfTextWriter {
     const layout = this.fontkit.create(bytes) as unknown as FontkitFont;
     let embedding: Promise<PDFFont> | null = null;
     return {
+      scale: 1,
       layout,
       has: has ?? ((code) => layout.hasGlyphForCodePoint(code)),
       width: (text, size) =>
@@ -179,6 +182,7 @@ export class PdfTextWriter {
         return width;
       };
       return {
+        scale: 1,
         layout: null,
         has: isWinAnsi,
         // Character by character: kerning isn't applied when these are written.
@@ -198,14 +202,22 @@ export class PdfTextWriter {
         await this.cached(font.cssName, async () => this.fromBytes(font.bytes!, (code) => font.chars.has(code))),
       ];
     }
+    const scale = face.scale ?? 1;
     return Promise.all(
-      libraryFiles(face.family, face.weight, face.italic).map(({ url }) =>
-        this.cached(url, async () => {
-          const response = await fetch(url);
-          if (!response.ok) throw new Error(`The ${face.family.name} font couldn’t be loaded. Check your connection.`);
-          return this.fromBytes(await woffToSfnt(new Uint8Array(await response.arrayBuffer())));
-        }),
-      ),
+      libraryFiles(face.family, face.weight, face.italic).map(async ({ url }) => {
+        const plain = () =>
+          this.cached(url, async () => {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`The ${face.family.name} font couldn’t be loaded. Check your connection.`);
+            return this.fromBytes(await woffToSfnt(new Uint8Array(await response.arrayBuffer())));
+          });
+        if (scale === 1) return plain();
+        // The same file, set larger or smaller.
+        return this.cached(`${url}@${scale}`, async () => {
+          const base = await plain();
+          return { ...base, scale, width: (text: string, size: number) => base.width(text, size * scale) };
+        });
+      }),
     );
   }
 
@@ -228,7 +240,8 @@ export class PdfTextWriter {
       const font = await run.face.embed();
       // Thousandths of the font size added to each letter. Set apart from the
       // glyphs, it reads as gaps when copied: "D E C E M B E R".
-      const extra = run.face.layout ? Math.round((style.spacing / style.size) * 1000) : 0;
+      const size = style.size * run.face.scale;
+      const extra = run.face.layout ? Math.round((style.spacing / size) * 1000) : 0;
       const ref = extra ? this.spacedRef(font, extra) : font.ref;
       let names = this.resources.get(page);
       if (!names) {
@@ -245,7 +258,7 @@ export class PdfTextWriter {
         lib.pushGraphicsState(),
         lib.beginText(),
         lib.setFillingRgbColor(...style.color),
-        lib.setFontAndSize(name, style.size),
+        lib.setFontAndSize(name, size),
         lib.setCharacterSpacing(extra ? 0 : style.spacing),
         lib.setCharacterSqueeze(squeeze * 100),
         lib.setTextRenderingMode(style.invisible ? lib.TextRenderingMode.Invisible : lib.TextRenderingMode.Fill),

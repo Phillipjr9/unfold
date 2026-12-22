@@ -108,41 +108,63 @@ export function libraryFiles(family: LibraryFamily, weight: FontWeight, italic: 
   }));
 }
 
-export function libraryCssName(family: LibraryFamily): string {
-  return `UF ${family.name}`;
+export function libraryCssName(family: LibraryFamily, scale = 1): string {
+  return scale === 1 ? `UF ${family.name}` : `UF ${family.name} ${Math.round(scale * 100)}`;
 }
 
 const faces = new Map<string, FontFace[]>();
+let registered = false;
+
+/** The browser's faces for one style, `scale` times their normal size. */
+function facesFor(family: LibraryFamily, weight: FontWeight, italic: boolean, scale = 1): FontFace[] {
+  const style = availableStyle(family, weight, italic);
+  const key = `${family.id}:${style.weight}${style.italic ? "i" : ""}:${scale}`;
+  let list = faces.get(key);
+  if (!list) {
+    list = libraryFiles(family, style.weight, style.italic).map(({ subset, url }) => {
+      const face = new FontFace(libraryCssName(family, scale), `url(${url}) format("woff")`, {
+        weight: String(style.weight),
+        style: style.italic ? "italic" : "normal",
+        unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE,
+        ...(scale === 1 ? {} : { sizeAdjust: `${Math.round(scale * 100)}%` }),
+      });
+      document.fonts.add(face);
+      return face;
+    });
+    faces.set(key, list);
+  }
+  return list;
+}
 
 /**
  * Tell the browser about every library face. Nothing is downloaded until text
  * actually uses one.
  */
 export function registerLibraryFaces(): void {
-  if (faces.size > 0 || typeof document === "undefined" || typeof FontFace === "undefined") return;
+  if (registered || typeof document === "undefined" || typeof FontFace === "undefined") return;
+  registered = true;
   for (const family of LIBRARY) {
     for (const style of family.styles) {
-      const weight = (style.startsWith("7") ? 700 : 400) as FontWeight;
-      const italic = style.endsWith("i");
-      const list = libraryFiles(family, weight, italic).map(({ subset, url }) => {
-        const face = new FontFace(libraryCssName(family), `url(${url}) format("woff")`, {
-          weight: String(weight),
-          style: italic ? "italic" : "normal",
-          unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE,
-        });
-        document.fonts.add(face);
-        return face;
-      });
-      faces.set(`${family.id}:${style}`, list);
+      facesFor(family, style.startsWith("7") ? 700 : 400, style.endsWith("i"));
     }
   }
 }
 
+/** A face at another size, for filling in another font's missing letters. */
+export function registerScaledFace(family: LibraryFamily, weight: FontWeight, italic: boolean, scale: number): void {
+  if (typeof document !== "undefined" && typeof FontFace !== "undefined") facesFor(family, weight, italic, scale);
+}
+
 /** Canvas text doesn't trigger downloads, so load a face before drawing with it. */
-export async function loadLibraryFace(family: LibraryFamily, weight: FontWeight, italic: boolean, text = ""): Promise<void> {
+export async function loadLibraryFace(
+  family: LibraryFamily,
+  weight: FontWeight,
+  italic: boolean,
+  text = "",
+  scale = 1,
+): Promise<void> {
   registerLibraryFaces();
-  const style = availableStyle(family, weight, italic);
-  const list = faces.get(`${family.id}:${style.weight}${style.italic ? "i" : ""}`) ?? [];
+  const list = facesFor(family, weight, italic, scale);
   const needsExt = /[\u0100-\u024f\u1e00-\u1eff\u20a0-\u20c0]/.test(text);
   await Promise.all(list.slice(0, needsExt ? list.length : 1).map((face) => face.load()));
 }

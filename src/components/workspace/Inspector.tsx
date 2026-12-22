@@ -71,6 +71,11 @@ export type InspectorProps = {
   projectId: string | null;
   selectedBlock: TextBlock | null;
   fonts: DocumentFont[];
+  /**
+   * The block is set in the picture's own lettering; these characters aren't in
+   * the picture and were drawn to match.
+   */
+  drawnLetters?: string[];
   overflowWarning: boolean;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
@@ -131,6 +136,7 @@ export function Inspector({
   projectId,
   selectedBlock,
   fonts,
+  drawnLetters,
   overflowWarning,
   aiStatus,
   aiBusy,
@@ -175,6 +181,13 @@ export function Inspector({
 
   const families = documentFamilies(fonts);
   const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
+  const fontNote = drawnLetters
+    ? drawnLetters.length === 0
+      ? "Set in this picture’s own letters."
+      : `Set in this picture’s own letters. ${drawnLetters.slice(0, 8).join(" ")} ${
+          drawnLetters.length === 1 ? "isn’t in it in this style, so it’s" : "aren’t in it in this style, so they’re"
+        } drawn to match.`
+    : activeFont?.note;
   const ownFont = families.find(
     (family) => family.family === fonts.find((font) => font.key === selectedBlock?.docFont)?.family,
   );
@@ -323,7 +336,7 @@ export function Inspector({
               <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
                 <span className="font-semibold text-ink">{activeFont.label}</span>
                 {". "}
-                {activeFont.note}
+                {fontNote}
               </p>
             ) : null}
 

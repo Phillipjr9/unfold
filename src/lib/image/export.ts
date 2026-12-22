@@ -82,16 +82,17 @@ export async function renderPicture(
   }
 
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  let composed = new Map<string, unknown>();
   if (page.sourcePageIndex !== null) {
     coverChangedBlocks(context, page);
-    await composePicture(context, page, input.fonts ?? []);
+    composed = await composePicture(context, page, input.fonts ?? []);
   }
   context.scale(canvas.width / page.width, canvas.height / page.height);
 
   let simplified = 0;
   for (const block of page.blocks) {
-    // Text read from a picture has been redrawn already.
-    if (!block.isNew && (!block.edited || (block.ocr && page.sourcePageIndex !== null))) continue;
+    // Text read from a picture, and text set in its lettering, is drawn already.
+    if (composed.has(block.id) || (!block.isNew && !block.edited)) continue;
     simplified += await drawBlock(context, block, page, input);
   }
 

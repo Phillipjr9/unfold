@@ -18,6 +18,8 @@ export type PageCanvasProps = {
   addTextMode: boolean;
   onSelectBlock: (blockId: string | null) => void;
   onPlaceText: (x: number, y: number) => void;
+  /** How the changed text of a picture was last drawn. */
+  onComposed?: (composed: Map<string, Composed>) => void;
 };
 
 /** A block read from a picture whose words or style have changed. */
@@ -25,13 +27,20 @@ const isRedrawn = (block: TextBlock) => Boolean(block.ocr && block.edited && !bl
 
 /**
  * While such blocks exist, draw the picture the way it will be saved: the same
- * code takes out the old words and sets the new ones.
+ * code takes out the old words and sets the new ones, added text included.
  */
-function useRedrawnPicture(page: PageState, imageUrl: string | undefined, fonts: DocumentFont[]) {
+function useRedrawnPicture(
+  page: PageState,
+  imageUrl: string | undefined,
+  fonts: DocumentFont[],
+  onComposed?: (composed: Map<string, Composed>) => void,
+) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const base = useRef<{ url: string; image: HTMLImageElement } | null>(null);
   const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
-  const needed = Boolean(imageUrl) && page.blocks.some(isRedrawn);
+  const needed =
+    Boolean(imageUrl) &&
+    (page.blocks.some(isRedrawn) || (page.blocks.some((block) => block.ocr) && page.blocks.some((block) => block.isNew)));
 
   useEffect(() => {
     if (!needed || !imageUrl) return;
@@ -39,7 +48,9 @@ function useRedrawnPicture(page: PageState, imageUrl: string | undefined, fonts:
     void (async () => {
       if (base.current?.url !== imageUrl) base.current = { url: imageUrl, image: await loadImage(imageUrl) };
       const work = canvasFrom(base.current.image);
-      const result = await composePicture(work.getContext("2d", { willReadFrequently: true })!, page, fonts);
+      const result = await composePicture(work.getContext("2d", { willReadFrequently: true })!, page, fonts, {
+        picture: base.current.image,
+      });
       const target = canvas.current;
       if (cancelled || !target) return;
       // Swapped in all at once, so typing doesn't flicker.
@@ -47,11 +58,12 @@ function useRedrawnPicture(page: PageState, imageUrl: string | undefined, fonts:
       target.height = work.height;
       target.getContext("2d")!.drawImage(work, 0, 0);
       setComposed(result);
+      onComposed?.(result);
     })();
     return () => {
       cancelled = true;
     };
-  }, [needed, imageUrl, page, fonts]);
+  }, [needed, imageUrl, page, fonts, onComposed]);
 
   return { canvas, needed, composed };
 }
@@ -127,8 +139,9 @@ export function PageCanvas({
   addTextMode,
   onSelectBlock,
   onPlaceText,
+  onComposed,
 }: PageCanvasProps) {
-  const { canvas: drawing, needed: redraws, composed } = useRedrawnPicture(page, imageUrl, fonts);
+  const { canvas: drawing, needed: redraws, composed } = useRedrawnPicture(page, imageUrl, fonts, onComposed);
   const fontLoads = useFontLoads();
 
   const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -209,7 +222,7 @@ export function PageCanvas({
           const selected = block.id === selectedBlockId;
           const visible = block.isNew || block.edited;
           // Typeset here, rather than already drawn on the picture.
-          const typed = visible && !(isRedrawn(block) && imageUrl);
+          const typed = visible && !(imageUrl && (isRedrawn(block) || (redraws && composed?.has(block.id))));
           const label = labelFor(block, index);
           let style: CSSProperties;
 

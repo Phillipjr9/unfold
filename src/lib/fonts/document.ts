@@ -3,8 +3,10 @@
  * its glyphs on private code points; `remapFont` puts them back on the letters
  * they draw, so new text can be typed in the document's own font.
  */
+import { unicodeOfGlyphName } from "./encoding";
 import { familyNameOf, styleOfName } from "./library";
-import { remapFont } from "./sfnt";
+import { remapFont, unicodeGlyphs } from "./sfnt";
+import { standInScale } from "./standin";
 
 export type StandardFontName = "Helvetica" | "Times" | "Courier";
 
@@ -23,6 +25,8 @@ export type DocumentFont = {
   /** Code points the copy can draw. */
   chars: Set<number>;
   cssName: string;
+  /** Scales letters borrowed from another font to the height of this one's. */
+  standScale?: number;
 };
 
 type PdfFontObject = {
@@ -35,6 +39,13 @@ type PdfFontObject = {
   isMonospace?: boolean;
   isSerifFont?: boolean;
   isType3Font?: boolean;
+  type?: string;
+  composite?: boolean;
+  isSymbolicFont?: boolean;
+  /** Character code → the private code point pdf.js filed its glyph under. */
+  toFontChar?: Map<number, number>;
+  differences?: Map<number, string>;
+  defaultEncoding?: string[];
 };
 
 type PdfPageWithFonts = {
@@ -42,14 +53,46 @@ type PdfPageWithFonts = {
   commonObjs: { get(id: string, callback: (value: unknown) => void): unknown };
 };
 
-type Glyph = { unicode?: string; fontChar?: string; width?: number } | number | null;
+type Glyph = { unicode?: string; fontChar?: string; width?: number; originalCharCode?: number } | number | null;
 
 type Draft = {
   key: string;
   object: PdfFontObject;
   glyphs: Map<number, number>;
+  /** Character codes pages showed, and the letters they stood for. */
+  codes: Map<number, number>;
   spaceWidth?: number;
 };
+
+/** A no-break space and a soft hyphen are spelled like their plain forms. */
+const plain = (code: number) => (code === 0xa0 ? 0x20 : code === 0xad ? 0x2d : code);
+
+/**
+ * Letters a single-byte TrueType font carries that no page showed, told by the
+ * glyph names of its encoding: letter → private code point.
+ */
+function namedLetters({ object, codes }: Draft): Map<number, number> {
+  const letters = new Map<number, number>();
+  const { toFontChar, differences, defaultEncoding, composite, isSymbolicFont, type } = object;
+  // Other kinds of font file file missing letters under a blank "not defined".
+  if (composite || type !== "TrueType" || !toFontChar?.size) return letters;
+  // Windows and Mac encodings. A made-up numbering would mislead.
+  const standard = !isSymbolicFont && (defaultEncoding?.[0x80] === "Euro" || defaultEncoding?.[0x8a] === "adieresis");
+  const meaning = (code: number) => {
+    const name = differences?.get(code) ?? (standard ? defaultEncoding?.[code] : undefined);
+    return name ? unicodeOfGlyphName(name) : null;
+  };
+  // What pages showed says whether the names can be believed.
+  for (const [code, unicode] of codes) {
+    const named = meaning(code);
+    if (named !== null && plain(named) !== plain(unicode)) return letters;
+  }
+  for (const [code, fontChar] of toFontChar) {
+    const unicode = meaning(code);
+    if (unicode !== null && !letters.has(unicode)) letters.set(unicode, fontChar);
+  }
+  return letters;
+}
 
 let cssCounter = 0;
 
@@ -100,6 +143,7 @@ export class FontCollector {
         const [unicode, extra] = [...glyph.unicode];
         if (unicode === undefined || extra !== undefined) continue; // ligatures have no single letter
         const code = unicode.codePointAt(0)!;
+        if (glyph.originalCharCode !== undefined) draft.codes.set(glyph.originalCharCode, code);
         if (code === 0x20 && glyph.width) draft.spaceWidth ??= glyph.width;
         if (!draft.glyphs.has(code)) draft.glyphs.set(code, glyph.fontChar.codePointAt(0)!);
       }
@@ -113,7 +157,7 @@ export class FontCollector {
       const key = n === 1 ? name : `${name}#${n}`;
       const existing = this.drafts.get(key);
       if (!existing) {
-        const draft: Draft = { key, object, glyphs: new Map() };
+        const draft: Draft = { key, object, glyphs: new Map(), codes: new Map() };
         this.drafts.set(key, draft);
         return draft;
       }
@@ -140,16 +184,42 @@ export class FontCollector {
     };
   }
 
-  finish(): DocumentFont[] {
+  private isMissing(object: PdfFontObject): boolean {
+    return Boolean(object.missingFile || (this.carried !== null && !this.carried.has(object.name ?? "")));
+  }
+
+  /**
+   * Multi-byte fonts holding glyphs that no page showed. Only their own file
+   * can say which letters those are.
+   */
+  unnamed(): Set<string> {
+    const names = new Set<string>();
+    for (const { object, codes } of this.drafts.values()) {
+      if (object.composite && !this.isMissing(object) && (object.toFontChar?.size ?? 0) > codes.size + 2) {
+        names.add(object.name ?? "");
+      }
+    }
+    return names;
+  }
+
+  /** `programs` holds the font files of `unnamed` fonts, by name. */
+  finish(programs: Map<string, Uint8Array> = new Map()): DocumentFont[] {
     return [...this.drafts.values()].map((draft) => {
       const { object, key } = draft;
       const name = object.name ?? "";
       const details = this.info(key)!;
       let copy: ReturnType<typeof remapFont> = null;
-      const missing = object.missingFile || (this.carried !== null && !this.carried.has(name));
+      const missing = this.isMissing(object);
       if (!missing && !object.isType3Font && object.data?.length && draft.glyphs.size > 0) {
         try {
-          copy = remapFont(object.data, draft.glyphs, draft.spaceWidth);
+          const program = object.composite ? programs.get(name) : undefined;
+          let named: Map<number, number> | undefined;
+          try {
+            named = program && unicodeGlyphs(program);
+          } catch {
+            // A font file we can't read; the letters pages showed still work.
+          }
+          copy = remapFont(object.data, new Map([...namedLetters(draft), ...draft.glyphs]), draft.spaceWidth, named);
         } catch {
           copy = null; // an unusual font; the library stands in for it
         }
@@ -187,7 +257,7 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
         await face.load();
         document.fonts.add(face);
         registered.set(font.cssName, face);
-        return font;
+        return { ...font, standScale: await standInScale(font) };
       } catch {
         // The browser refused the file.
         return { ...font, embedded: false, bytes: null, chars: new Set<number>() };

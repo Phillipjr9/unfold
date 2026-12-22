@@ -14,10 +14,11 @@ import {
   type FontWeight,
   type LibraryFamily,
 } from "./library";
+import { standInFor } from "./standin";
 
 export type Face =
   | { type: "document"; font: DocumentFont }
-  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean }
+  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean; scale?: number }
   | { type: "standard"; name: StandardFontName };
 
 export type ResolvedFont = {
@@ -85,10 +86,16 @@ function wantedCodes(text: string): number[] {
   return [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char)).map((char) => char.codePointAt(0)!))];
 }
 
+/** The first few characters, as the side panel lists them. */
+function spelled(codes: number[]): string {
+  const listed = codes.slice(0, 8).map((code) => String.fromCodePoint(code)).join(" ");
+  return codes.length > 8 ? `${listed} …` : listed;
+}
+
 function fromDocument(choice: FontChoice, text: string, font: DocumentFont, fonts: DocumentFont[]): ResolvedFont {
   const weight: FontWeight = choice.bold ? 700 : 400;
   const twin = matchLibraryFamily(font.family);
-  const stand = twin ?? closestFamily(font.category);
+  const stand = standInFor(font);
   const sameFace = (other: DocumentFont) =>
     other.family === font.family && other.bold === choice.bold && other.italic === choice.italic;
   // The block's own font first, then other subsets of the same face.
@@ -96,27 +103,21 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
   const embedded = faces.filter((other) => other.embedded);
 
   if (embedded.length > 0) {
-    const complete = wantedCodes(text).every((code) => embedded.some((other) => other.chars.has(code)));
-    if (!complete && twin) {
-      return libraryResult(
-        twin,
-        choice.bold,
-        choice.italic,
-        twin.name === font.family
-          ? `Your PDF carries only some letters of ${font.family}, so this block uses Unfold's full copy.`
-          : `Your PDF carries only some letters of ${font.family}, so this block uses ${twin.name}, which has matching letter widths.`,
-      );
-    }
-    const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic) };
+    // Letter by letter: only the ones the PDF's font lacks come from elsewhere.
+    const lacking = wantedCodes(text).filter((code) => !embedded.some((other) => other.chars.has(code)));
+    const scale = embedded[0].standScale ?? 1;
+    const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
+    const source = twin?.name === font.family ? "Unfold's copy of it" : stand.name;
     return {
       faces: [...embedded.map((other): Face => ({ type: "document", font: other })), fallback],
-      css: [...embedded.map((other) => `"${other.cssName}"`), `"${libraryCssName(stand)}"`, GENERIC[font.category]].join(", "),
+      css: [...embedded.map((other) => `"${other.cssName}"`), `"${libraryCssName(stand, scale)}"`, GENERIC[font.category]].join(", "),
       weight,
       italic: choice.italic,
       label: `${font.family}${suffix(weight, choice.italic)}`,
-      note: complete
-        ? "The font embedded in your PDF."
-        : `Letters the embedded ${font.family} doesn't include are shown in ${stand.name}.`,
+      note:
+        lacking.length === 0
+          ? "The font embedded in your PDF."
+          : `The font embedded in your PDF. Characters it doesn't have come from ${source}: ${spelled(lacking)}`,
       origin: "embedded",
     };
   }
@@ -152,7 +153,7 @@ export function resolveFont(choice: FontChoice, text: string, fonts: DocumentFon
     const wanted = getFontLabel(choice.fontFamily, choice.fontName);
     const matched = choice.ocr && (!choice.original || choice.original.fontFamily === choice.fontFamily);
     const note = matched
-      ? "Matched from the picture: the closest font Unfold has."
+      ? "The closest match to the picture. New words are built from the picture’s own letters."
       : family.id === choice.fontFamily || wanted === family.name
         ? "Included with Unfold, so exports match."
         : `Uses ${family.name}, which has the same letter widths as ${wanted}.`;

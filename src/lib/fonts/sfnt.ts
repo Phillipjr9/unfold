@@ -70,10 +70,14 @@ export function writeSfnt({ flavor, tables }: Sfnt): Uint8Array {
 }
 
 /** A lookup from code point to glyph id for the usual cmap formats. */
-export function readCmap(cmap: Uint8Array): (codePoint: number) => number {
+export function readCmap(cmap: Uint8Array, { unicodeOnly = false } = {}): (codePoint: number) => number {
   const data = view(cmap);
   const subtables: number[] = [];
   for (let i = 0; i < data.getUint16(2); i += 1) {
+    const platform = data.getUint16(4 + i * 8);
+    const encoding = data.getUint16(4 + i * 8 + 2);
+    // Others number letters their own way.
+    if (unicodeOnly && !(platform === 0 || (platform === 3 && (encoding === 1 || encoding === 10)))) continue;
     subtables.push(data.getUint32(4 + i * 8 + 4));
   }
   // Prefer the widest coverage first.
@@ -240,6 +244,41 @@ function addBlankGlyph({ tables }: Sfnt, advance: number): number | null {
   return count;
 }
 
+/** Ranges a person might type: Latin, Greek, Cyrillic, punctuation and symbols. */
+const TYPEABLE = [
+  [0x20, 0x7e],
+  [0xa0, 0x52f],
+  [0x1e00, 0x1fff],
+  [0x2000, 0x27bf],
+  [0xfb00, 0xfb06],
+];
+
+/**
+ * Every letter a font file's own character map can name, with its glyph id.
+ * Empty for fonts without a Unicode map or without TrueType outlines, and
+ * glyphs emptied by subsetting are left out.
+ */
+export function unicodeGlyphs(font: Uint8Array): Map<number, number> {
+  const found = new Map<number, number>();
+  const { tables } = readSfnt(font);
+  const [cmap, glyf, head, loca, maxp] = ["cmap", "glyf", "head", "loca", "maxp"].map((tag) => tables.get(tag));
+  if (!cmap || !glyf || !head || !loca || !maxp) return found;
+  const lookup = readCmap(cmap, { unicodeOnly: true });
+  const count = view(maxp).getUint16(4);
+  const long = view(head).getInt16(50) === 1;
+  const at = (glyph: number) => (long ? view(loca).getUint32(glyph * 4) : view(loca).getUint16(glyph * 2) * 2);
+  for (const [first, last] of TYPEABLE) {
+    for (let code = first; code <= last; code += 1) {
+      const glyph = lookup(code);
+      if (!glyph || glyph >= count) continue;
+      // Trimmed fonts may keep a letter listed but with nothing drawn for it.
+      const drawn = at(glyph + 1) > at(glyph) && view(glyf).getInt16(at(glyph)) !== 0;
+      if (drawn || /\s/.test(String.fromCodePoint(code))) found.set(code, glyph);
+    }
+  }
+  return found;
+}
+
 /**
  * pdf.js converts embedded fonts to OpenType but addresses glyphs by private
  * code points. Re-point the character map at real Unicode so ordinary text can
@@ -250,6 +289,8 @@ export function remapFont(
   unicodeToPrivate: Map<number, number>,
   /** The PDF's width for a space, in thousandths of an em. */
   spaceWidth?: number,
+  /** More letters, by glyph id: ones the file's own map names. */
+  named?: Map<number, number>,
 ): { bytes: Uint8Array; chars: number[] } | null {
   const sfnt = readSfnt(font);
   const cmap = sfnt.tables.get("cmap");
@@ -261,6 +302,8 @@ export function remapFont(
     if (glyph) mapping.set(unicode, glyph);
   }
   if (mapping.size === 0) return null;
+  // Glyph ids survive the conversion of TrueType fonts. What pages showed wins.
+  for (const [unicode, glyph] of named ?? []) if (!mapping.has(unicode)) mapping.set(unicode, glyph);
   // pdf.js leaves blank glyphs out of the map, so the space needs its own.
   if (!mapping.has(0x20) && spaceWidth) {
     const space = addBlankGlyph(sfnt, spaceWidth);

@@ -14,7 +14,8 @@ paragraphs that sit exactly where they were:
 - **In-place editing** — click any paragraph or line and type a change. Only
   edited blocks are repainted; everything else keeps its original layout.
 - **The document's own fonts** — a PDF's embedded fonts are reused on screen
-  and in exports. Pictures and scans are matched to a font by their look.
+  and in exports. New words in pictures and scans are built from the letters
+  printed there.
 - **AI edits that land in the document** — choose the whole document or one
   block, describe the change, and get back changed blocks (not a chat
   transcript to copy from).
@@ -34,14 +35,20 @@ paragraphs that sit exactly where they were:
 
 ## Fonts
 
-- **Embedded in the PDF**: the editor and the exports use that font. PDFs often
-  carry only the letters they use; if you type a missing one, the block switches
-  to Unfold's full copy of the family, or borrows the letter from a similar font.
+- **Embedded in the PDF**: the editor and the exports use that font, letter by
+  letter, including letters the pages never showed when the file carries them.
+  Most PDFs carry only the letters they use. Only the characters the file
+  really lacks come from somewhere else (Unfold's copy of the family, or a
+  similar font scaled to the same letter height), and the panel lists them.
+  Finding unshown letters needs a TrueType font that names them; for other
+  kinds, only the letters the pages show are reused.
 - **Named but not embedded**: replaced by a font with the same letter widths
   where there is one (Arimo for Arial, Carlito for Calibri, and so on).
-- **Pictures and scans** carry no font information. Each block is matched to
-  one of the library's families by appearance. Treat it as a close estimate and
-  change it in the panel if needed.
+- **Pictures and scans** carry no font information. Letters for new words are
+  cut from the picture's own text of the same style. A letter the picture never
+  shows is drawn with the closest library family, adjusted to the printed
+  weight, size, and sharpness. When there is nothing usable to cut (very small
+  print, for instance), new words are set in the library family.
 
 The panel on the right says which of these applies to the selected block. The
 library is 39 open-licence families in Latin scripts, served by the app itself.
@@ -72,7 +79,7 @@ replacement much longer than the original can extend past its box; the editor
 measures this and warns you while the block is selected.
 
 In pictures and scans, the words you didn't change keep their original pixels
-and only new words are typeset, so a line that mixes styles keeps them on the
+and only new words are set, so a line that mixes styles keeps them on the
 untouched words. Old words are filled in from the colours and grain around them.
 That is clean on plain, gradient, and paper backgrounds and can leave a soft
 patch on busy photos. Shadows and outlines around lettering aren't recreated on
@@ -151,7 +158,7 @@ src/
   lib/
     ai/                      local engine, provider adapters, orchestration
     pdf/                     PDF import, export, sample document
-    image/                   text recognition, font matching, picture export
+    image/                   text recognition, font matching, lettering, export
     fonts/                   font library, embedded fonts, line layout
     schemas.ts               zod validation for every write path
     types.ts                 shared document model

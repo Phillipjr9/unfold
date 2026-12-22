@@ -115,6 +115,8 @@ async function pageImage(
   }
   const changed = changedBlocks(page);
   const picture = input.sourceType !== undefined && input.sourceType !== "application/pdf";
+  // Text added to a scan is set in the scan's lettering too.
+  const added = page.blocks.some((block) => block.ocr) && page.blocks.some((block) => block.isNew);
 
   let canvas: HTMLCanvasElement | null = null;
   if (picture && input.source) {
@@ -122,11 +124,11 @@ async function pageImage(
     const bitmap = await decodePicture(input.source, input.sourceType as string);
     canvas = drawBitmap(bitmap, 1);
     bitmap.close();
-  } else if (input.source && changed.some((block) => block.ocr)) {
+  } else if (input.source && (added || changed.some((block) => block.ocr))) {
     // Scans are only previewed at screen resolution.
     canvas = await renderScanPage(input.source, page.sourcePageIndex as number);
   }
-  if (!canvas && changed.length === 0) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
+  if (!canvas && changed.length === 0 && !added) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
 
   canvas ??= canvasFrom(await loadImage(rendered));
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
@@ -149,8 +151,8 @@ async function drawComposedText(
   const spacing = (block.letterSpacing ?? 0) * size;
   let simplified = 0;
   for (const piece of placed) {
-    // Words still shown by the picture only need to be findable.
-    if (!piece.typeset && !selectable) continue;
+    // Words shown by the picture only need to be findable, and new ones always.
+    if (!piece.typeset && !piece.fresh && !selectable) continue;
     const prepared = prepare(piece.text, faces);
     const natural = measureRuns(prepared.runs, size, spacing);
     if (piece.typeset) simplified += prepared.simplified;

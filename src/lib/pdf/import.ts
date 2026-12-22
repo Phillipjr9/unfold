@@ -161,6 +161,36 @@ async function carriedFonts(data: ArrayBuffer): Promise<Set<string> | null> {
   }
 }
 
+/**
+ * The font files of some fonts, as the PDF holds them: pdf.js rewrites them
+ * and drops their own character maps.
+ */
+async function fontPrograms(data: ArrayBuffer, names: Set<string>): Promise<Map<string, Uint8Array>> {
+  const programs = new Map<string, Uint8Array>();
+  if (names.size === 0) return programs;
+  try {
+    const { decodePDFRawStream, PDFDict, PDFDocument, PDFName, PDFRawStream } = await import("pdf-lib");
+    const pdf = await PDFDocument.load(data.slice(0), { ignoreEncryption: true, updateMetadata: false });
+    const text = (name: unknown) => (name instanceof PDFName ? name.decodeText() : "");
+    for (const [, object] of pdf.context.enumerateIndirectObjects()) {
+      if (!(object instanceof PDFDict)) continue;
+      const descriptor = object.lookup(PDFName.of("FontDescriptor"));
+      if (!(descriptor instanceof PDFDict)) continue;
+      const known = [text(object.lookup(PDFName.of("BaseFont"))), text(descriptor.lookup(PDFName.of("FontName")))];
+      const wanted = known.filter((name) => names.has(name));
+      if (wanted.length === 0) continue;
+      // TrueType outlines, or OpenType; both keep their character map.
+      const file = descriptor.lookup(PDFName.of("FontFile2")) ?? descriptor.lookup(PDFName.of("FontFile3"));
+      if (!(file instanceof PDFRawStream)) continue;
+      const bytes = decodePDFRawStream(file).decode();
+      for (const name of wanted) programs.set(name, bytes);
+    }
+  } catch {
+    // A file pdf-lib can't parse; the letters pages showed still work.
+  }
+  return programs;
+}
+
 async function openDocument(
   pdfjs: PdfJs,
   data: ArrayBuffer,
@@ -757,7 +787,7 @@ export async function analyzePdf(
     }
 
     onProgress?.(96, "Preparing the fonts…");
-    const fonts = await registerDocumentFonts(collector.finish());
+    const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
     await measureSpacing(pages, printed, fonts);
 
     onProgress?.(100, "Wrapping this into your workspace…");
@@ -812,7 +842,7 @@ export async function renderPdfPages(
       await yieldToBrowser();
     }
 
-    const fonts = await registerDocumentFonts(collector.finish());
+    const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
     onProgress?.(100, "Ready");
     return { images, fonts };
   } finally {

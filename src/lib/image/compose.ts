@@ -2,8 +2,10 @@
 
 /**
  * Redraw the changed text of a picture. Words that stay as they were keep
- * their own pixels, moved along if they have to be; only new words are typeset.
- * The editor's preview and every export share this, so they agree.
+ * their own pixels, moved along if they have to be. New words are set in the
+ * picture's own lettering where it has any in that style, and typeset in the
+ * matched font where it doesn't. The editor's preview and every export share
+ * this, so they agree.
  */
 import type { DocumentFont } from "@/lib/fonts/document";
 import { placeLines, textBox } from "@/lib/fonts/layout";
@@ -12,6 +14,7 @@ import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock, TextLine } from "@/lib/types";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
+import { letteringFor, type Lettering } from "./lettering";
 
 /** A stretch of a changed block, in page points. */
 export type Placed = {
@@ -20,17 +23,27 @@ export type Placed = {
   x: number;
   baseline: number;
   width: number;
-  /** True for text still to be typeset; false where the picture's own pixels show it. */
+  /** True for text still to be typeset; false where the picture's pixels show it. */
   typeset: boolean;
+  /** Painted here in the picture's lettering, so only selectable text is still to add. */
+  fresh?: boolean;
 };
 
-export type Composed = { resolved: ResolvedFont; placed: Placed[] };
+export type Composed = {
+  resolved: ResolvedFont;
+  placed: Placed[];
+  /**
+   * Set when new words are in the picture's own lettering: the characters it
+   * didn't have, which were drawn to match.
+   */
+  drawn?: string[];
+};
 
 /** Canvas text doesn't wait for fonts, so load them before drawing. */
 export async function loadFonts(resolved: ResolvedFont, text: string): Promise<void> {
   await Promise.all(
     resolved.faces.map(async (face) => {
-      if (face.type === "library") await loadLibraryFace(face.family, face.weight, face.italic, text);
+      if (face.type === "library") await loadLibraryFace(face.family, face.weight, face.italic, text, face.scale);
       else if (face.type === "document") {
         await document.fonts.load(`${resolved.italic ? "italic " : ""}${resolved.weight} 40px "${face.font.cssName}"`, text);
       }
@@ -184,7 +197,7 @@ function rowsOf(printed: Word[], lines: number, words: string[]): Token[][] {
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1];
 
 /** How a changed block that keeps its style is put back together. */
-function replan(block: TextBlock, page: PageState, measure: Measure): Plan {
+function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?: number): Plan {
   const lines = block.lines!;
   const size = block.fontSize;
   const slope = slopeOf(block);
@@ -197,13 +210,28 @@ function replan(block: TextBlock, page: PageState, measure: Measure): Plan {
     .slice(1)
     .flatMap((word, i) => (word.line === printed[i].line ? [word.x - printed[i].x - printed[i].width] : []))
     .filter((space) => space > 0);
-  const space = median(spaces) ?? measure(" ").advance;
+  const space = median(spaces) ?? wordSpace ?? measure(" ").advance;
+  /** Space a letter leaves beside its ink, on the side facing the neighbouring word. */
+  const beside = (word: string, side: "before" | "after") => {
+    const letters = [...word];
+    const extent = measure(side === "before" ? letters[0] : letters[letters.length - 1]);
+    return side === "before" ? -extent.left : extent.advance - extent.right;
+  };
   // The printed space after one word or before the next, so layout is unchanged where the words are.
   const gap = (a: Token, b: Token) => {
+    /** A printed gap between ink, allowing for different letters now facing each other. */
+    const reused = (left: Word, right: Word) =>
+      right.x -
+      left.x -
+      left.width +
+      beside(a.text, "after") +
+      beside(b.text, "before") -
+      beside(left.text, "after") -
+      beside(right.text, "before");
     const after = a.old && printed[a.old.index + 1];
-    if (a.old && after && after.line === a.old.line) return after.x - a.old.x - a.old.width;
+    if (a.old && after && after.line === a.old.line) return reused(a.old, after);
     const before = b.old && printed[b.old.index - 1];
-    if (b.old && before && before.line === b.old.line) return b.old.x - before.x - before.width;
+    if (b.old && before && before.line === b.old.line) return reused(before, b.old);
     return space;
   };
   const inkWidth = (token: Token) => {
@@ -399,33 +427,67 @@ function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
 /** Ignore differences this small between a word and its background: grain. */
 const GRAIN = 14;
 
+/** A lettering's measurements in page points, rather than picture pixels. */
+function inPoints(lettering: Lettering, sx: number): Measure {
+  return (text) => {
+    const { advance, left, right } = lettering.measure(text);
+    return { advance: advance / sx, left: left / sx, right: right / sx };
+  };
+}
+
+/** Text added to a picture, placed where the editor would type it. */
+function added(block: TextBlock, page: PageState, resolved: ResolvedFont, measure: Measure): Plan {
+  const context = document.createElement("canvas").getContext("2d")!;
+  context.font = canvasFont(resolved, 100);
+  const probe = context.measureText("Hg");
+  const metrics = {
+    ascent: (probe.fontBoundingBoxAscent ?? 90) / 100,
+    descent: (probe.fontBoundingBoxDescent ?? 23) / 100,
+  };
+  const lines = placeLines(block, page, block.text.trim(), (text) => measure(text).advance, metrics);
+  return { erase: [], moves: [], placed: lines.map((line) => ({ ...line, typeset: true })) };
+}
+
 /**
- * Apply every changed block read from a picture to a canvas holding that
- * picture, at any resolution. With `typeset` off, new text is left for the
- * caller to draw and only the picture's own pixels are changed.
+ * Apply every changed block to a canvas holding the picture it was read from,
+ * at any resolution. With `typeset` off, text to be typeset is left for the
+ * caller to draw and only the picture itself is changed. The canvas must hold
+ * the picture as it was; `picture` identifies it between calls.
  */
 export async function composePicture(
   context: CanvasRenderingContext2D,
   page: PageState,
   fonts: DocumentFont[],
-  { typeset = true }: { typeset?: boolean } = {},
+  { typeset = true, picture = context.canvas }: { typeset?: boolean; picture?: object } = {},
 ): Promise<Map<string, Composed>> {
-  const changed = page.blocks.filter((block) => block.edited && !block.isNew && block.ocr);
+  const scanned = page.blocks.some((block) => block.ocr);
+  const changed = page.blocks.filter((block) =>
+    block.isNew ? scanned && Boolean(block.text.trim()) : Boolean(block.edited && block.ocr),
+  );
   const composed = new Map<string, Composed>();
-  const plans: Array<{ block: TextBlock; plan: Plan; resolved: ResolvedFont }> = [];
+  const plans: Array<{ block: TextBlock; plan: Plan; resolved: ResolvedFont; lettering: Lettering | null }> = [];
+  const canvas = context.canvas;
+  const sx = canvas.width / page.width;
+  const sy = canvas.height / page.height;
+
+  // Every letter is cut out before anything is painted over.
   for (const block of changed) {
     const value = block.text.trim();
     const resolved = resolveFont(block, value, fonts);
     await loadFonts(resolved, value || " ");
-    const measure = measurer(block, resolved);
-    const plan = asPrinted(block) ? replan(block, page, measure) : reset(block, page, measure);
-    plans.push({ block, plan, resolved });
-    composed.set(block.id, { resolved, placed: plan.placed });
+    const lettering = value ? await letteringFor(context, picture, page, block) : null;
+    // Added text the picture has no lettering for is typed like any other.
+    if (block.isNew && !lettering) continue;
+    const measure = lettering ? inPoints(lettering, sx) : measurer(block, resolved);
+    const plan = block.isNew
+      ? added(block, page, resolved, measure)
+      : asPrinted(block)
+        ? replan(block, page, measure, lettering ? lettering.space / sx : undefined)
+        : reset(block, page, measure);
+    plans.push({ block, plan, resolved, lettering });
+    const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text);
+    composed.set(block.id, { resolved, placed: plan.placed, drawn: lettering?.missing(words.join(" ")) });
   }
-
-  const canvas = context.canvas;
-  const sx = canvas.width / page.width;
-  const sy = canvas.height / page.height;
 
   // Lift the words that move before anything is painted over.
   const lifted = plans.flatMap(({ block, plan }) =>
@@ -467,6 +529,16 @@ export async function composePicture(
     }
     context.putImageData(target, x, y);
   });
+
+  for (const { block, plan, lettering } of plans) {
+    if (!lettering) continue;
+    for (const piece of plan.placed) {
+      if (!piece.typeset) continue;
+      lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0);
+      piece.typeset = false;
+      piece.fresh = true;
+    }
+  }
 
   if (typeset) {
     context.save();
