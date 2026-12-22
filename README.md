@@ -1,17 +1,20 @@
 # Unfold
 
-Unfold is a PDF workspace for editing documents that were meant to stay flat.
-Upload a text-based PDF, edit its paragraphs in place, direct changes in plain
-English, and export to PDF, Word, Markdown, or plain text.
+Unfold is a workspace for editing documents that were meant to stay flat.
+Upload a PDF, a scan, or a JPEG or PNG picture, edit its paragraphs in place in
+the fonts they were printed in (or the closest match), direct changes in plain
+English, and export to PDF, the original picture format, Word, Markdown, or
+plain text.
 
 ## What makes it different
 
-Most converters stop at "download". Unfold turns the PDF's text layer into
-editable paragraphs that sit exactly where they are on the page:
+Most converters stop at "download". Unfold turns a page into editable
+paragraphs that sit exactly where they were:
 
-- **In-place editing** — click any paragraph or line, type a change. Only edited
-  blocks are repainted over the original page image; everything else stays
-  crisp in its original layout.
+- **In-place editing** — click any paragraph or line and type a change. Only
+  edited blocks are repainted; everything else keeps its original layout.
+- **The document's own fonts** — a PDF's embedded fonts are reused on screen
+  and in exports. Pictures and scans are matched to a font by their look.
 - **AI edits that land in the document** — choose the whole document or one
   block, describe the change, and get back changed blocks (not a chat
   transcript to copy from).
@@ -23,10 +26,25 @@ editable paragraphs that sit exactly where they are on the page:
 
 ## Supported input
 
-- Text-based PDFs up to **40 pages** and **12 MB**
-- Scanned/image-only PDFs have no text layer to edit yet (OCR is not included);
-  Unfold says so clearly and still lets you add text blocks and export
+- PDFs up to **40 pages** and **12 MB**
+- JPEG and PNG pictures up to **12 MB**
+- Scanned pages and pictures are read with text recognition in the browser
+  (**English only**; up to 20 scanned pages per PDF)
 - Password-protected PDFs must be unlocked before import
+
+## Fonts
+
+- **Embedded in the PDF**: the editor and the exports use that font. PDFs often
+  carry only the letters they use; if you type a missing one, the block switches
+  to Unfold's full copy of the family, or borrows the letter from a similar font.
+- **Named but not embedded**: replaced by a font with the same letter widths
+  where there is one (Arimo for Arial, Carlito for Calibri, and so on).
+- **Pictures and scans** carry no font information. Each block is matched to
+  one of the library's families by appearance. Treat it as a close estimate and
+  change it in the panel if needed.
+
+The panel on the right says which of these applies to the selected block. The
+library is 39 open-licence families in Latin scripts, served by the app itself.
 
 ## AI providers
 
@@ -49,18 +67,43 @@ engine picks up the request and the response says which engine ran.
 
 ## Layout limits
 
-Edits are painted inside the block they came from, so the page keeps its
-layout. A replacement that is much longer than the original can extend past its
-box; the editor measures this and warns you before export.
+Edits are set inside the block they came from, so the page keeps its layout. A
+replacement much longer than the original can extend past its box; the editor
+measures this and warns you while the block is selected.
+
+In pictures and scans, the old words are filled in from the colours around
+them. That is clean on plain and gradient backgrounds and can leave a soft
+patch on photos or textures. A line that mixes styles, such as a bold lead-in,
+becomes one style when edited.
+
+## PDF export
+
+- A page you haven't changed is copied from the imported file, so its text,
+  fonts, and web links stay as they were. Links to other pages are dropped.
+- A changed page is saved as the original page image, with the replaced or
+  deleted words painted out of the image itself. New text is written as real PDF
+  text in the block's font, and invisible text over the rest keeps it selectable
+  and searchable.
+- Some files can't be copied safely (encrypted, hidden layers, form fields or
+  comments); those pages are rebuilt the same way as changed ones.
+- Characters that none of a block's fonts contain are simplified or written as
+  `?`, and the editor tells you when that happens.
+
+## Picture export
+
+A JPEG or PNG can be saved back in the same format at its original size, with
+only the edited areas repainted. More than one page downloads as a zip.
 
 ## Stack
 
 Next.js (App Router) · React 19 · TypeScript · Tailwind CSS v4 · PostgreSQL with
-Drizzle ORM · PDF.js 6 (import and rendering) · jsPDF (PDF export) · docx (Word
-export).
+Drizzle ORM · PDF.js 6 (import and rendering) · pdf-lib with fontkit (PDF
+export) · Tesseract.js (text recognition) · Fontsource (font library) · docx
+(Word export) · jsPDF (sample document and tools).
 
-PDF previews and all exports are produced in the browser. The server stores the
-document's page state, the original PDF, and version history per workspace.
+Page previews, text recognition, and all exports run in the browser. The server
+stores the document's page state, the original file, and version history per
+workspace.
 
 ## Local development
 
@@ -70,9 +113,12 @@ npx drizzle-kit push   # create projects, project_files, revisions tables
 npm run dev            # http://localhost:3000
 ```
 
+`predev` and `prebuild` copy the font library, the recognition engine, and
+PDF.js assets from `node_modules` into `public/vendor`.
+
 `DATABASE_URL` must point at a PostgreSQL instance. No seeding is needed: open
 `/workspace?sample=1` to load a generated two-page sample brief, or upload a
-PDF.
+file.
 
 ## Project map
 
@@ -94,11 +140,14 @@ src/
   lib/
     ai/                      local engine, provider adapters, orchestration
     pdf/                     PDF import, export, sample document
+    image/                   text recognition, font matching, picture export
+    fonts/                   font library, embedded fonts, line layout
     schemas.ts               zod validation for every write path
     types.ts                 shared document model
   db/                        Drizzle schema and client
 public/
   pdf.worker.min.mjs         PDF.js worker
+  vendor/                    generated by scripts/vendor-assets.mjs
 ```
 
 ## Privacy
@@ -106,4 +155,4 @@ public/
 Documents live in a workspace namespace keyed by a random id in the browser's
 local storage — there is no account. Page previews and exports are rendered on
 the client. If a model is connected, only the text of the blocks in scope is
-sent to that provider for the edit, never the raw PDF.
+sent to that provider for the edit, never the file itself.

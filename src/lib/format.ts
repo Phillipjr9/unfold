@@ -10,6 +10,26 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** "1 page", "3 pages". */
+export function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * How far past a block's box the page colour is painted when original text is
+ * covered, in PDF points. The box is measured from baselines and advance
+ * widths, so descenders and the edges of some glyphs fall just outside it.
+ */
+export function coverBleed(block: { fontSize: number; original: { fontSize: number } | null }) {
+  const size = block.original?.fontSize ?? block.fontSize;
+  return {
+    x: Math.max(1.5, size * 0.18),
+    top: Math.max(0.75, size * 0.05),
+    // Descenders in faces such as Lora reach just past a quarter of the size.
+    bottom: Math.max(2, size * 0.33),
+  };
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -49,7 +69,7 @@ export function newId(prefix: string): string {
 }
 
 export function fileStem(name: string): string {
-  return name.replace(/\.pdf$/i, "").trim() || "unfold-document";
+  return name.replace(/\.(pdf|jpe?g|png)$/i, "").trim() || "unfold-document";
 }
 
 // ---------------------------------------------------------------------------

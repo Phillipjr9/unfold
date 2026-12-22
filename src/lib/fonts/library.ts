@@ -1,0 +1,148 @@
+/**
+ * The fonts Unfold ships with. They are real files served by the app, so text
+ * looks the same on screen, in an exported PDF, and in an exported image.
+ * `scripts/vendor-assets.mjs` copies the files listed in library.json into
+ * public/vendor/fonts.
+ */
+import families from "./library.json";
+
+export type FontCategory = "sans" | "serif" | "mono" | "display" | "script";
+export type FontWeight = 400 | 700;
+
+export type LibraryFamily = {
+  id: string;
+  name: string;
+  category: FontCategory;
+  /** "400", "400i", "700", "700i" */
+  styles: string[];
+  latinExt: boolean;
+  /** Fonts this one can replace, normalised: the same design or the same widths. */
+  standsFor: string[];
+};
+
+export const LIBRARY = families as LibraryFamily[];
+const BY_ID = new Map(LIBRARY.map((family) => [family.id, family]));
+
+export const LATIN_RANGE =
+  "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
+export const LATIN_EXT_RANGE =
+  "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF";
+
+const STYLE_WORD =
+  /^(regular|bold|italic|oblique|light|medium|semibold|demibold|demi|extrabold|ultrabold|black|heavy|thin|extralight|ultralight|book|roman|normal|it|bolditalic|boldoblique|boldit|semibolditalic|mediumitalic|lightitalic|identity|h|v)(mt|ps)?$/i;
+
+/** "BCDEFG+TimesNewRomanPS-BoldItalicMT" → "Times New Roman" */
+export function familyNameOf(pdfName: string): string {
+  const tokens = pdfName
+    .trim()
+    .replace(/^[A-Z]{6}\+/, "")
+    .split(/[-,_\s]+/)
+    .filter(Boolean);
+  while (tokens.length > 1 && (STYLE_WORD.test(tokens[tokens.length - 1]) || /^(mt|ps|psmt)$/i.test(tokens[tokens.length - 1]))) {
+    tokens.pop();
+  }
+  return tokens
+    .join(" ")
+    .replace(/(PSMT|PS|MT)$/, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/\b(Source Sans) (3|Pro)\b/, "$1 $2")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function styleOfName(pdfName: string): { bold: boolean; italic: boolean } {
+  const name = pdfName.replace(/^[A-Z]{6}\+/, "");
+  return {
+    bold: /bold|black|heavy|demi(?!.*condensed)|(?<![a-z])bd(?![a-z])/i.test(name),
+    italic: /italic|oblique|(?<=[a-z])It(MT)?$|[-,]It(MT)?$|BoldIt/.test(name) || /italic|oblique/i.test(name),
+  };
+}
+
+export function fontKeyName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+const MATCHES: Map<string, LibraryFamily> = (() => {
+  const map = new Map<string, LibraryFamily>();
+  for (const family of LIBRARY) {
+    for (const key of [fontKeyName(family.id), fontKeyName(family.name), ...family.standsFor]) {
+      if (!map.has(key)) map.set(key, family);
+    }
+  }
+  return map;
+})();
+
+/** The library family with the same design or widths as a named font, if any. */
+export function matchLibraryFamily(name?: string | null): LibraryFamily | null {
+  if (!name) return null;
+  const direct = MATCHES.get(fontKeyName(name));
+  if (direct) return direct;
+  const family = familyNameOf(name);
+  return MATCHES.get(fontKeyName(family)) ?? MATCHES.get(fontKeyName(family.replace(/\b(Pro|Std|Com)\b/g, ""))) ?? null;
+}
+
+export function libraryFamily(id: string): LibraryFamily | null {
+  return BY_ID.get(id) ?? null;
+}
+
+export function closestFamily(category: FontCategory): LibraryFamily {
+  return BY_ID.get(category === "serif" ? "tinos" : category === "mono" ? "cousine" : "arimo")!;
+}
+
+/** The nearest weight and slant the family actually has. */
+export function availableStyle(family: LibraryFamily, weight: FontWeight, italic: boolean) {
+  const wanted = `${weight}${italic ? "i" : ""}`;
+  const order = [wanted, `${weight}`, `400${italic ? "i" : ""}`, "400"];
+  const style = order.find((candidate) => family.styles.includes(candidate)) ?? family.styles[0];
+  return { weight: (style.startsWith("7") ? 700 : 400) as FontWeight, italic: style.endsWith("i") };
+}
+
+export function libraryFiles(family: LibraryFamily, weight: FontWeight, italic: boolean) {
+  const style = availableStyle(family, weight, italic);
+  const slant = style.italic ? "italic" : "normal";
+  const subsets = family.latinExt ? (["latin", "latin-ext"] as const) : (["latin"] as const);
+  return subsets.map((subset) => ({
+    subset,
+    url: `/vendor/fonts/${family.id}-${subset}-${style.weight}-${slant}.woff`,
+  }));
+}
+
+export function libraryCssName(family: LibraryFamily): string {
+  return `UF ${family.name}`;
+}
+
+const faces = new Map<string, FontFace[]>();
+
+/**
+ * Tell the browser about every library face. Nothing is downloaded until text
+ * actually uses one.
+ */
+export function registerLibraryFaces(): void {
+  if (faces.size > 0 || typeof document === "undefined" || typeof FontFace === "undefined") return;
+  for (const family of LIBRARY) {
+    for (const style of family.styles) {
+      const weight = (style.startsWith("7") ? 700 : 400) as FontWeight;
+      const italic = style.endsWith("i");
+      const list = libraryFiles(family, weight, italic).map(({ subset, url }) => {
+        const face = new FontFace(libraryCssName(family), `url(${url}) format("woff")`, {
+          weight: String(weight),
+          style: italic ? "italic" : "normal",
+          unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE,
+        });
+        document.fonts.add(face);
+        return face;
+      });
+      faces.set(`${family.id}:${style}`, list);
+    }
+  }
+}
+
+/** Canvas text doesn't trigger downloads, so load a face before drawing with it. */
+export async function loadLibraryFace(family: LibraryFamily, weight: FontWeight, italic: boolean, text = ""): Promise<void> {
+  registerLibraryFaces();
+  const style = availableStyle(family, weight, italic);
+  const list = faces.get(`${family.id}:${style.weight}${style.italic ? "i" : ""}`) ?? [];
+  const needsExt = /[\u0100-\u024f\u1e00-\u1eff\u20a0-\u20c0]/.test(text);
+  await Promise.all(list.slice(0, needsExt ? list.length : 1).map((face) => face.load()));
+}

@@ -1,0 +1,217 @@
+/* Styles that only the homepage uses. Class names are prefixed "hp-". */
+
+/* Declare Tailwind's layer order up front so utilities still win over these. */
+@layer theme, base, components, utilities;
+
+@layer components {
+  .hp {
+    --font-sans: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
+    --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo,
+      Consolas, monospace;
+    font-family: var(--font-sans);
+  }
+
+  .hp-display {
+    font-family: var(--font-instrument), "Iowan Old Style", Georgia, serif;
+    font-weight: 400;
+    letter-spacing: -0.015em;
+  }
+
+  .hp-grid {
+    background-image:
+      linear-gradient(to right, rgb(22 33 28 / 0.06) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(22 33 28 / 0.06) 1px, transparent 1px);
+    background-size: 56px 56px;
+    mask-image: radial-gradient(
+      ellipse 70% 55% at 50% 22%,
+      #000 20%,
+      transparent 72%
+    );
+  }
+
+  /* Card highlight that follows the pointer (see Spotlight.tsx). */
+  .hp-spot {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .hp-spot::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: radial-gradient(
+      360px circle at var(--mx, 50%) var(--my, 0%),
+      var(--spot, rgb(200 71 31 / 0.11)),
+      transparent 68%
+    );
+    opacity: 0;
+    transition: opacity 220ms ease;
+    pointer-events: none;
+  }
+
+  @media (hover: hover) {
+    .hp-spot:hover::before {
+      opacity: 1;
+    }
+  }
+
+  .hp-rise {
+    animation: hp-rise 0.9s cubic-bezier(0.2, 0.75, 0.2, 1) both;
+    animation-delay: var(--delay, 0s);
+  }
+
+  /* Hand-drawn underline; the path uses pathLength="1". */
+  .hp-stroke {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: hp-draw 1s cubic-bezier(0.6, 0, 0.2, 1) 0.75s forwards;
+  }
+
+  .hp-added {
+    background: linear-gradient(
+        rgb(241 216 121 / 0.8),
+        rgb(241 216 121 / 0.8)
+      )
+      left / 100% 100% no-repeat;
+    box-decoration-break: clone;
+    animation: hp-sweep 0.65s ease-out both;
+  }
+
+  .hp-caret {
+    animation: hp-blink 1.05s steps(1) infinite;
+  }
+
+  .hp-type {
+    display: inline-block;
+    overflow: hidden;
+    width: 21ch;
+    white-space: nowrap;
+    vertical-align: bottom;
+    border-right: 2px solid var(--color-flame);
+    animation: hp-type 7s steps(21) infinite;
+  }
+
+  .hp-pulse {
+    animation: hp-pulse 2.2s ease-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hp-rise,
+    .hp-added,
+    .hp-caret,
+    .hp-type,
+    .hp-pulse,
+    .hp .animate-float,
+    .hp .animate-float-slow {
+      animation: none;
+    }
+
+    .hp-stroke {
+      animation: none;
+      stroke-dashoffset: 0;
+    }
+  }
+
+  /* Scroll-driven effects. Browsers without support just show the content. */
+  @media (prefers-reduced-motion: no-preference) {
+    @supports (animation-timeline: view()) {
+      .hp-reveal {
+        animation: hp-reveal linear both;
+        animation-timeline: view();
+        animation-range: entry 0% entry 42%;
+      }
+
+      .hp-fill {
+        transform-origin: left;
+        animation: hp-fill linear both;
+        animation-timeline: view();
+        animation-range: entry 40% cover 48%;
+      }
+    }
+  }
+
+  @supports (animation-timeline: scroll()) {
+    .hp-header-bar {
+      animation: hp-header linear both;
+      animation-timeline: scroll(root);
+      animation-range: 0 110px;
+    }
+  }
+}
+
+@keyframes hp-rise {
+  from {
+    opacity: 0;
+    transform: translateY(0.45em);
+    filter: blur(6px);
+  }
+}
+
+@keyframes hp-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes hp-sweep {
+  from {
+    background-size: 0% 100%;
+  }
+}
+
+@keyframes hp-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes hp-type {
+  0%,
+  8% {
+    width: 0;
+  }
+  42%,
+  86% {
+    width: 21ch;
+  }
+  97%,
+  100% {
+    width: 0;
+  }
+}
+
+@keyframes hp-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgb(241 216 121 / 0.55);
+  }
+  70%,
+  100% {
+    box-shadow: 0 0 0 9px rgb(241 216 121 / 0);
+  }
+}
+
+@keyframes hp-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(34px) scale(0.985);
+  }
+}
+
+@keyframes hp-fill {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes hp-header {
+  from {
+    background-color: rgb(250 247 241 / 0.45);
+    box-shadow: 0 0 0 rgb(22 33 28 / 0);
+  }
+  to {
+    background-color: rgb(250 247 241 / 0.9);
+    box-shadow: 0 14px 34px -22px rgb(22 33 28 / 0.55);
+  }
+}

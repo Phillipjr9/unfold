@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -10,8 +11,9 @@ import {
   Upload,
 } from "lucide-react";
 import { Brand } from "@/components/Brand";
-import { cn, fileStem } from "@/lib/format";
+import { cn, fileStem, plural } from "@/lib/format";
 import { exportDocument } from "@/lib/pdf/export";
+import { createOcrWorker } from "@/lib/image/ocr";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import {
   addImageToPdf,
@@ -35,51 +37,8 @@ import {
   signPdf,
   splitPdf,
 } from "@/lib/tools/helpers";
+import { isToolId, TOOLS, type ToolId } from "@/lib/tools/catalog";
 import { apiJson } from "@/lib/workspace-client";
-
-type ToolId =
-  | "merge" | "split" | "extract" | "remove" | "rearrange" | "rotate"
-  | "resize" | "compress" | "pagenumbers" | "watermark" | "removewatermark"
-  | "protect" | "annotate" | "addimage" | "table" | "esign" | "fillform"
-  | "ocr" | "pdf2word" | "pdf2txt" | "pdf2md" | "pdf2csv" | "pdf2ppt"
-  | "pdf2jpg" | "pdf2png" | "word2pdf" | "ppt2pdf" | "excel2pdf"
-  | "jpg2pdf" | "png2pdf" | "share";
-
-type ToolDef = { id: ToolId; title: string; blurb: string; category: string };
-
-const TOOLS: ToolDef[] = [
-  { id: "merge", title: "Merge PDF", blurb: "Combine several PDFs into one.", category: "Organize" },
-  { id: "split", title: "Split PDF", blurb: "Split into one PDF per page.", category: "Organize" },
-  { id: "extract", title: "Extract Pages", blurb: "Keep only the pages you choose.", category: "Organize" },
-  { id: "remove", title: "Remove Pages", blurb: "Delete pages from a PDF.", category: "Organize" },
-  { id: "rearrange", title: "Rearrange Pages", blurb: "Reorder pages by number.", category: "Organize" },
-  { id: "rotate", title: "Rotate PDF", blurb: "Rotate every page.", category: "Organize" },
-  { id: "resize", title: "Resize Pages", blurb: "Change page size to A4 or Letter.", category: "Organize" },
-  { id: "compress", title: "Compress PDF", blurb: "Re-render pages at a smaller size.", category: "Optimize" },
-  { id: "protect", title: "Protect PDF", blurb: "Flatten pages so text can’t be selected.", category: "Optimize" },
-  { id: "pagenumbers", title: "Add Page Numbers", blurb: "Stamp numbers on every page.", category: "Annotate" },
-  { id: "watermark", title: "Add Watermark", blurb: "Add a diagonal text watermark.", category: "Annotate" },
-  { id: "removewatermark", title: "Remove Watermark", blurb: "Cover common watermark areas.", category: "Annotate" },
-  { id: "annotate", title: "Annotate PDF", blurb: "Add a note box to each page.", category: "Annotate" },
-  { id: "addimage", title: "Add Image to PDF", blurb: "Place an image on the first page.", category: "Annotate" },
-  { id: "table", title: "Insert Table", blurb: "Add a simple table to the PDF.", category: "Annotate" },
-  { id: "esign", title: "eSign PDF", blurb: "Draw a signature and place it.", category: "Sign" },
-  { id: "fillform", title: "Fill Out PDF Form", blurb: "Fill AcroForm fields.", category: "Sign" },
-  { id: "ocr", title: "OCR PDF", blurb: "Recognize text in scanned pages.", category: "Convert" },
-  { id: "pdf2word", title: "PDF to Word", blurb: "Export a clean DOCX.", category: "Convert" },
-  { id: "pdf2txt", title: "PDF to TXT", blurb: "Export plain text.", category: "Convert" },
-  { id: "pdf2md", title: "PDF to Markdown", blurb: "Export Markdown.", category: "Convert" },
-  { id: "pdf2csv", title: "PDF to CSV", blurb: "Export blocks as CSV rows.", category: "Convert" },
-  { id: "pdf2ppt", title: "PDF to PPT", blurb: "Turn pages into slides.", category: "Convert" },
-  { id: "pdf2jpg", title: "PDF to JPG", blurb: "Download pages as JPGs.", category: "Convert" },
-  { id: "pdf2png", title: "PDF to PNG", blurb: "Download pages as PNGs.", category: "Convert" },
-  { id: "word2pdf", title: "Word to PDF", blurb: "Convert DOCX to PDF.", category: "Convert" },
-  { id: "ppt2pdf", title: "PPT to PDF", blurb: "Convert PPTX to PDF.", category: "Convert" },
-  { id: "excel2pdf", title: "Excel to PDF", blurb: "Convert XLSX to PDF.", category: "Convert" },
-  { id: "jpg2pdf", title: "JPG to PDF", blurb: "Make a PDF from JPGs.", category: "Convert" },
-  { id: "png2pdf", title: "PNG to PDF", blurb: "Make a PDF from PNGs.", category: "Convert" },
-  { id: "share", title: "Share PDF", blurb: "Save and copy a workspace link.", category: "Share" },
-];
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
@@ -101,6 +60,21 @@ function ToolButton({ active, onClick, children }: { active: boolean; onClick: (
   );
 }
 
+/** Lets links such as /tools?tool=compress open a specific tool. */
+function ToolFromUrl({ onTool }: { onTool: (id: ToolId) => void }) {
+  const tool = useSearchParams().get("tool");
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    // Development runs effects twice, which would drop a handed-over file.
+    if (tool === handled.current) return;
+    handled.current = tool;
+    if (isToolId(tool)) onTool(tool);
+    // Only react to the URL changing, not to the parent re-rendering.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tool]);
+  return null;
+}
+
 export function ToolsHub() {
   const [activeTool, setActiveTool] = useState<ToolId>("merge");
   const [files, setFiles] = useState<File[]>([]);
@@ -108,11 +82,13 @@ export function ToolsHub() {
   const [option, setOption] = useState("");
   const [option2, setOption2] = useState("");
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ kind: "success" | "error" | "info"; text: string } | null>(null);
+  const [message, setMessage] = useState<{ kind: "success" | "error" | "info"; text: string; dismissed?: boolean } | null>(null);
   const [formFields, setFormFields] = useState<Array<{ name: string; type: string }>>([]);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const signatureRef = useRef<HTMLCanvasElement | null>(null);
-  const drawingRef = useRef(false);
+  const strokeRef = useRef<{ id: number; x: number; y: number } | null>(null);
+  const signedRef = useRef(false);
+  const panelRef = useRef<HTMLElement | null>(null);
 
   const activeDef = useMemo(() => TOOLS.find((t) => t.id === activeTool) ?? TOOLS[0], [activeTool]);
   const categories = useMemo(() => [...new Set(TOOLS.map((t) => t.category))], []);
@@ -126,6 +102,48 @@ export function ToolsHub() {
     setMessage(null);
     setFormFields([]);
     setFormValues({});
+    signedRef.current = false;
+  };
+
+  const openFromUrl = (id: ToolId) => {
+    resetTool(id);
+    // The panel sits below the full tool grid, so bring it into view.
+    requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start" }));
+  };
+
+  const signaturePoint = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = event.currentTarget;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      id: event.pointerId,
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    };
+  };
+
+  // Joins successive points, so a quick stroke stays a line instead of a row of dots.
+  const inkTo = (canvas: HTMLCanvasElement, from: { x: number; y: number }, to: { x: number; y: number }) => {
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.strokeStyle = "#16211c";
+    context.lineWidth = 4;
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.beginPath();
+    context.moveTo(from.x, from.y);
+    context.lineTo(to.x, to.y);
+    context.stroke();
+    signedRef.current = true;
+  };
+
+  const endStroke = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (strokeRef.current?.id === event.pointerId) strokeRef.current = null;
+  };
+
+  const clearSignature = () => {
+    const canvas = signatureRef.current;
+    canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    signedRef.current = false;
   };
 
   const pickFiles = (list: FileList | null, setter: (f: File[]) => void) => {
@@ -146,7 +164,7 @@ export function ToolsHub() {
           if (files.length < 2) throw new Error("Choose at least two PDFs to merge.");
           const bytes = await mergePdfs(files);
           downloadBytes(bytes, "merged.pdf");
-          setMessage({ kind: "success", text: `Merged ${files.length} PDFs.` });
+          setMessage({ kind: "success", text: `Merged ${plural(files.length, "PDF")}.` });
           break;
         }
         case "split": {
@@ -157,7 +175,7 @@ export function ToolsHub() {
           for (const part of parts) zip.file(part.name, part.bytes);
           const blob = await zip.generateAsync({ type: "uint8array" });
           downloadBytes(blob, `${name}-split.zip`, "application/zip");
-          setMessage({ kind: "success", text: `Split into ${parts.length} PDFs.` });
+          setMessage({ kind: "success", text: `Split into ${plural(parts.length, "PDF")}.` });
           break;
         }
         case "extract": {
@@ -168,7 +186,7 @@ export function ToolsHub() {
           if (keep.length === 0) throw new Error("No valid pages in that list.");
           const bytes = await extractPages(buffer, keep);
           downloadBytes(bytes, `${name}-extracted.pdf`);
-          setMessage({ kind: "success", text: `Extracted ${keep.length} pages.` });
+          setMessage({ kind: "success", text: `Extracted ${plural(keep.length, "page")}.` });
           break;
         }
         case "remove": {
@@ -178,7 +196,7 @@ export function ToolsHub() {
           const remove = parsePageNumbers(option || "1", src.getPageCount());
           const bytes = await removePages(buffer, remove);
           downloadBytes(bytes, `${name}-removed.pdf`);
-          setMessage({ kind: "success", text: `Removed ${remove.length} pages.` });
+          setMessage({ kind: "success", text: `Removed ${plural(remove.length, "page")}.` });
           break;
         }
         case "rearrange": {
@@ -211,13 +229,13 @@ export function ToolsHub() {
         case "compress":
         case "protect": {
           if (!buffer) throw new Error("Choose a PDF first.");
-          const analyzed = await analyzePdf(buffer);
+          const analyzed = await analyzePdf(buffer, undefined, { readScans: false });
           const images: Record<number, string> = {};
           for (const [index, page] of analyzed.pages.entries()) {
             if (page.sourcePageIndex !== null) images[page.sourcePageIndex] = "";
           }
           const rendered = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
-          Object.assign(images, rendered);
+          Object.assign(images, rendered.images);
           await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" });
           setMessage({ kind: "success", text: activeTool === "protect" ? "Flattened PDF downloaded — text is no longer selectable." : "Compressed PDF downloaded." });
           break;
@@ -268,7 +286,7 @@ export function ToolsHub() {
         case "esign": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const canvas = signatureRef.current;
-          if (!canvas) throw new Error("Draw your signature first.");
+          if (!canvas || !signedRef.current) throw new Error("Draw your signature first.");
           const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
           if (!blob) throw new Error("Couldn’t capture the signature.");
           const sigBuffer = await blob.arrayBuffer();
@@ -282,7 +300,7 @@ export function ToolsHub() {
           if (formFields.length === 0) {
             const fields = await listFormFields(buffer);
             setFormFields(fields);
-            setMessage({ kind: "info", text: fields.length > 0 ? `Found ${fields.length} form fields. Fill them and run again.` : "No AcroForm fields were found in this PDF. You can still add text in the workspace editor." });
+            setMessage({ kind: "info", text: fields.length > 0 ? `Found ${plural(fields.length, "form field")}. Fill ${fields.length === 1 ? "it" : "them"} and run again.` : "No AcroForm fields were found in this PDF. You can still add text in the workspace editor." });
             break;
           }
           const bytes = await fillForm(buffer, formValues);
@@ -292,9 +310,8 @@ export function ToolsHub() {
         }
         case "ocr": {
           if (!buffer) throw new Error("Choose a PDF first.");
-          const { createWorker } = await import("tesseract.js");
-          const worker = await createWorker("eng");
-          const images = await renderPdfPages(buffer, Array.from({ length: 10 }, (_, i) => i));
+          const worker = await createOcrWorker();
+          const { images } = await renderPdfPages(buffer, Array.from({ length: 10 }, (_, i) => i));
           const texts: string[] = [];
           for (const [index, url] of Object.entries(images)) {
             const { data } = await worker.recognize(url);
@@ -302,7 +319,7 @@ export function ToolsHub() {
           }
           await worker.terminate();
           downloadText(texts.join("\n\n"), `${name}-ocr.txt`);
-          setMessage({ kind: "success", text: `OCR complete for ${texts.length} pages. Text downloaded.` });
+          setMessage({ kind: "success", text: `OCR complete for ${plural(texts.length, "page")}. Text downloaded.` });
           break;
         }
         case "pdf2word":
@@ -310,7 +327,7 @@ export function ToolsHub() {
         case "pdf2md": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const analyzed = await analyzePdf(buffer);
-          const images = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
+          const { images } = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
           const format = activeTool === "pdf2word" ? "docx" : activeTool === "pdf2md" ? "md" : "txt";
           await exportDocument({ pages: analyzed.pages, images, title: name, format });
           setMessage({ kind: "success", text: "Conversion downloaded." });
@@ -349,7 +366,7 @@ export function ToolsHub() {
           if (!buffer) throw new Error("Choose a PDF first.");
           const { PDFDocument } = await import("pdf-lib");
           const src = await PDFDocument.load(buffer, { ignoreEncryption: true });
-          const images = await renderPdfPages(buffer, src.getPageIndices());
+          const { images } = await renderPdfPages(buffer, src.getPageIndices());
           const { default: JSZip } = await import("jszip");
           const zip = new JSZip();
           for (const [index, url] of Object.entries(images)) {
@@ -417,7 +434,7 @@ export function ToolsHub() {
             }
           });
           downloadBytes(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`);
-          setMessage({ kind: "success", text: `Converted ${texts.length} slides to PDF.` });
+          setMessage({ kind: "success", text: `Converted ${plural(texts.length, "slide")} to PDF.` });
           break;
         }
         case "excel2pdf": {
@@ -494,6 +511,9 @@ export function ToolsHub() {
 
   return (
     <div className="min-h-screen bg-paper">
+      <Suspense fallback={null}>
+        <ToolFromUrl onTool={openFromUrl} />
+      </Suspense>
       <header className="sticky top-0 z-40 border-b border-ink/10 bg-paper/85 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-5 sm:px-8">
           <Brand />
@@ -534,7 +554,7 @@ export function ToolsHub() {
           ))}
         </div>
 
-        <section className="card-shadow mt-10 rounded-[28px] border border-ink/10 bg-paper-3 p-5 sm:p-7" aria-label={`${activeDef.title} panel`}>
+        <section ref={panelRef} id="tool-panel" className="card-shadow mt-10 scroll-mt-20 rounded-[28px] border border-ink/10 bg-paper-3 p-5 sm:p-7" aria-label={`${activeDef.title} panel`}>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-flame">{activeDef.category}</p>
@@ -550,6 +570,8 @@ export function ToolsHub() {
               <span className="mt-2 block text-sm font-medium text-ink">{multiFile ? "Choose files" : "Choose file"}</span>
               <span className="mt-1 block text-xs text-soft">{files.length > 0 ? files.map((f) => f.name).join(", ") : "PDF, DOCX, PPTX, XLSX, JPG, or PNG depending on the tool"}</span>
               <input
+                // A new field per tool, so it can't keep showing a cleared file.
+                key={activeTool}
                 type="file"
                 multiple={multiFile}
                 accept={activeTool === "word2pdf" ? ".docx" : activeTool === "ppt2pdf" ? ".pptx" : activeTool === "excel2pdf" ? ".xlsx,.xls" : activeTool === "jpg2pdf" ? ".jpg,.jpeg" : activeTool === "png2pdf" ? ".png" : ".pdf"}
@@ -563,7 +585,7 @@ export function ToolsHub() {
                 <Upload className="mx-auto h-5 w-5 text-flame" aria-hidden="true" />
                 <span className="mt-2 block text-sm font-medium text-ink">Choose image</span>
                 <span className="mt-1 block text-xs text-soft">{secondFiles.length > 0 ? secondFiles[0].name : "JPG or PNG"}</span>
-                <input type="file" accept="image/png,image/jpeg" className="mt-3 block w-full text-xs text-soft" onChange={(event) => pickFiles(event.target.files, setSecondFiles)} />
+                <input key={activeTool} type="file" accept="image/png,image/jpeg" className="mt-3 block w-full text-xs text-soft" onChange={(event) => pickFiles(event.target.files, setSecondFiles)} />
               </label>
             ) : (
               <div className="rounded-2xl border border-ink/10 bg-paper/60 p-5">
@@ -605,25 +627,32 @@ export function ToolsHub() {
               <canvas
                 ref={signatureRef}
                 width={640}
-                height={180}
-                className="mt-3 h-36 w-full cursor-crosshair rounded-xl border border-ink/10 bg-white"
-                onMouseDown={() => { drawingRef.current = true; }}
-                onMouseUp={() => { drawingRef.current = false; }}
-                onMouseLeave={() => { drawingRef.current = false; }}
-                onMouseMove={(event) => {
-                  if (!drawingRef.current || !signatureRef.current) return;
-                  const rect = signatureRef.current.getBoundingClientRect();
-                  const x = ((event.clientX - rect.left) / rect.width) * signatureRef.current.width;
-                  const y = ((event.clientY - rect.top) / rect.height) * signatureRef.current.height;
-                  const ctx = signatureRef.current.getContext("2d");
-                  if (!ctx) return;
-                  ctx.fillStyle = "#16211c";
-                  ctx.beginPath();
-                  ctx.arc(x, y, 2, 0, Math.PI * 2);
-                  ctx.fill();
+                height={240}
+                aria-label="Signature pad. Draw with a mouse, finger, or pen."
+                // The CSS shape matches the bitmap, so strokes aren't stretched.
+                // touch-none keeps a finger from scrolling the page instead.
+                className="mt-3 aspect-[8/3] w-full max-w-xl cursor-crosshair touch-none select-none rounded-xl border border-ink/10 bg-white"
+                onPointerDown={(event) => {
+                  if (!event.isPrimary || event.button !== 0) return;
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  // Hidden, not removed: a shorter page would shift the pad mid-stroke.
+                  setMessage((current) => (current?.kind === "error" ? { ...current, dismissed: true } : current));
+                  const point = signaturePoint(event);
+                  strokeRef.current = point;
+                  inkTo(event.currentTarget, point, { x: point.x + 0.01, y: point.y });
                 }}
+                onPointerMove={(event) => {
+                  const last = strokeRef.current;
+                  if (!last || last.id !== event.pointerId) return;
+                  const point = signaturePoint(event);
+                  inkTo(event.currentTarget, last, point);
+                  strokeRef.current = point;
+                }}
+                onPointerUp={endStroke}
+                onPointerCancel={endStroke}
+                onLostPointerCapture={endStroke}
               />
-              <button type="button" onClick={() => signatureRef.current?.getContext("2d")?.clearRect(0, 0, 640, 180)} className="mt-2 text-xs font-medium text-soft hover:text-ink">Clear signature</button>
+              <button type="button" onClick={clearSignature} className="mt-2 block text-xs font-medium text-soft hover:text-ink">Clear signature</button>
             </div>
           ) : null}
 
@@ -644,7 +673,7 @@ export function ToolsHub() {
               {busy ? "Working…" : "Run tool"}
             </button>
             {message ? (
-              <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink")}>
+              <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink", message.dismissed && "invisible")}>
                 {message.kind === "error" ? <AlertTriangle className="mt-1 h-4 w-4 text-flame" aria-hidden="true" /> : <Check className="mt-1 h-4 w-4 text-moss" aria-hidden="true" />}
                 {message.text}
               </p>

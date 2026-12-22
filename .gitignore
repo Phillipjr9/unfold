@@ -20,3 +20,6 @@ next-env.d.ts
 # OS/editor files
 .DS_Store
 .vscode/
+
+# fonts and OCR engine copied from node_modules by scripts/vendor-assets.mjs
+/public/vendor

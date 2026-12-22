@@ -62,14 +62,14 @@ export function ProjectSidebar({
             className="inline-flex h-8 items-center gap-1.5 rounded-full bg-ink px-3 text-[11.5px] font-semibold text-paper transition-colors hover:bg-flame disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            New PDF
+            New file
           </button>
         </div>
 
         {projects.length === 0 ? (
           <p className="mt-4 rounded-xl border border-dashed border-ink/15 px-3 py-4 text-xs leading-5 text-soft">
-            No files yet. Import a PDF and it will appear here, ready to reopen
-            later.
+            No files yet. Open a PDF or picture and it will appear here, ready
+            to reopen later.
           </p>
         ) : (
           <ul className="mt-3 space-y-1.5">

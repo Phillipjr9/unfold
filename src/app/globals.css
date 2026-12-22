@@ -43,6 +43,13 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
+  /* Jump instead of gliding for anyone who asks for less motion. */
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
   body {
     background-color: var(--color-paper);
     color: var(--color-ink);
@@ -144,6 +151,9 @@ body::after {
   white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: break-word;
+  /* Match the exports: kerned, and no ligatures. */
+  font-kerning: normal;
+  font-variant-ligatures: none;
   cursor: text;
   outline: 1px dashed transparent;
   outline-offset: 2px;
@@ -151,6 +161,13 @@ body::after {
     outline-color 140ms ease,
     box-shadow 140ms ease,
     background-color 140ms ease;
+}
+
+/* Buttons centre their content; changed text has to start at the top. */
+.pdf-block[data-edited="true"] {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
 }
 
 .pdf-block:hover {

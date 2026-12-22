@@ -1,5 +1,8 @@
 export const MAX_PAGES = 40;
 export const MAX_FILE_BYTES = 12 * 1024 * 1024;
+/** The kinds of file the editor opens. */
+export const SOURCE_TYPES = ["application/pdf", "image/jpeg", "image/png"] as const;
+export type SourceType = (typeof SOURCE_TYPES)[number];
 
 /**
  * A font catalog key. Legacy keys ("sans", "serif", "mono") remain valid, and
@@ -12,8 +15,12 @@ export type BlockAlign = "left" | "center" | "right";
 export type BlockStyle = {
   fontSize: number;
   fontFamily: FontKey;
-  /** Original font name reported by the PDF, when it is not a catalog font. */
+  /** The font's own family name, as the imported file calls it. */
   fontName?: string;
+  /** The imported PDF's font for this text, by its name inside the file. */
+  docFont?: string;
+  /** Extra space between letters, in em, when the original was tracked. */
+  letterSpacing?: number;
   bold: boolean;
   italic: boolean;
   color: string;
@@ -35,6 +42,13 @@ export type TextBlock = BlockStyle & {
   isNew: boolean;
   edited: boolean;
   original: BlockStyle | null;
+  /** The text was read from a picture, so changing it repaints the picture. */
+  ocr?: boolean;
+  /**
+   * The text as printed, line by line, for placing selectable text on export.
+   * `top` and `height` bound the ink of a line read from a picture.
+   */
+  lines?: Array<{ text: string; x: number; baseline: number; width: number; top?: number; height?: number }>;
 };
 
 export type PageState = {
@@ -80,6 +94,9 @@ export type AiBlockInput = {
   fontSize?: number;
   fontFamily?: string;
   fontName?: string;
+  docFont?: string;
+  /** What the block is drawn in, for example "Lora Bold". */
+  font?: string;
   bold?: boolean;
   italic?: boolean;
   color?: string;

@@ -13,6 +13,15 @@ import { MAX_FILE_BYTES } from "@/lib/types";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
+const SIGNATURES = {
+  "image/jpeg": [0xff, 0xd8, 0xff],
+  "image/png": [0x89, 0x50, 0x4e, 0x47],
+};
+
+function startsWith(bytes: Buffer, signature: number[]): boolean {
+  return signature.every((value, index) => bytes[index] === value);
+}
+
 export async function GET(request: Request) {
   const workspaceId = getWorkspaceId(request);
   try {
@@ -47,8 +56,8 @@ export async function POST(request: Request) {
     );
     return jsonError(
       tooBig
-        ? "That PDF is larger than the 12 MB limit."
-        : "That file didn’t import cleanly. Try the PDF again.",
+        ? "That file is larger than the 12 MB limit."
+        : "That file didn’t import cleanly. Try it again.",
       tooBig ? 413 : 400,
     );
   }
@@ -59,7 +68,11 @@ export async function POST(request: Request) {
     return jsonError("The uploaded file was empty.", 400);
   }
   if (fileBytes.byteLength > MAX_FILE_BYTES) {
-    return jsonError("That PDF is larger than the 12 MB limit.", 413);
+    return jsonError("That file is larger than the 12 MB limit.", 413);
+  }
+  // Pictures are served back with their type, so check they are what they say.
+  if (data.mimeType !== "application/pdf" && !startsWith(fileBytes, SIGNATURES[data.mimeType])) {
+    return jsonError("That file doesn’t look like a picture Unfold can open.", 400);
   }
 
   try {
@@ -86,13 +99,13 @@ export async function POST(request: Request) {
 
       await tx.insert(projectFiles).values({
         projectId: project.id,
-        mimeType: "application/pdf",
+        mimeType: data.mimeType,
         data: data.fileBase64,
       });
 
       await tx.insert(revisions).values({
         projectId: project.id,
-        label: "Imported from PDF",
+        label: data.mimeType === "application/pdf" ? "Imported from PDF" : "Imported from a picture",
         pages: data.pages,
       });
 

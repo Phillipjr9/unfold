@@ -25,13 +25,7 @@ export async function POST(request: Request) {
   }
 
   const blocks = pages
-    .flatMap((page) =>
-      page.blocks.map((block) => ({
-        id: block.id,
-        text: block.text,
-        fontSize: block.fontSize,
-      })),
-    )
+    .flatMap((page) => page.blocks)
     .filter((block) => block.text.trim().length > 0)
     .filter((block) => scope === "document" || selected.has(block.id));
 

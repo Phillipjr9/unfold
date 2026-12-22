@@ -19,27 +19,22 @@ import {
   FONT_GROUPS,
   FONT_LABELS,
   getFontLabel,
+  resolveFontRequest,
   timeAgo,
 } from "@/lib/format";
+import type { DocumentFont } from "@/lib/fonts/document";
+import { LIBRARY, libraryFamily } from "@/lib/fonts/library";
+import { resolveFont } from "@/lib/fonts/resolve";
 import type {
   AiScope,
   AiStatus,
   BlockAlign,
-  FontKey,
   RevisionSummary,
   TextBlock,
 } from "@/lib/types";
 import { AiAvatar } from "@/components/AiAvatar";
+import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import type { AiMessage, BlockStylePatch } from "./types";
-
-const QUICK_ACTIONS = [
-  { label: "Polish", instruction: "Polish this text and fix any grammar mistakes." },
-  { label: "Shorten", instruction: "Make this shorter and tighter without losing key facts." },
-  { label: "Simplify", instruction: "Simplify this in plain language." },
-  { label: "Formal", instruction: "Make this more formal and professional." },
-  { label: "Friendly", instruction: "Make this friendlier and more conversational." },
-  { label: "Bullets", instruction: "Turn this into bullet points." },
-];
 
 const DOCUMENT_PROMPTS = [
   "Make this more concise.",
@@ -55,9 +50,27 @@ const SELECTION_PROMPTS = [
   "Use a friendlier tone.",
 ];
 
+/** The catalog's other names: fonts Unfold doesn't ship itself. */
+const DEVICE_GROUPS = FONT_GROUPS.map((group) => ({
+  ...group,
+  fonts: group.fonts.filter((entry) => !libraryFamily(entry.key)),
+})).filter((group) => group.fonts.length > 0);
+
+/** One entry per family in the imported PDF, preferring a regular face. */
+function documentFamilies(fonts: DocumentFont[]): DocumentFont[] {
+  const families = new Map<string, DocumentFont>();
+  const rank = (font: DocumentFont) => (font.embedded ? 4 : 0) + (font.bold ? 0 : 2) + (font.italic ? 0 : 1);
+  for (const font of fonts) {
+    const current = families.get(font.family);
+    if (!current || rank(font) > rank(current)) families.set(font.family, font);
+  }
+  return [...families.values()].sort((a, b) => a.family.localeCompare(b.family));
+}
+
 export type InspectorProps = {
   projectId: string | null;
   selectedBlock: TextBlock | null;
+  fonts: DocumentFont[];
   overflowWarning: boolean;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
@@ -117,6 +130,7 @@ function ToggleButton({
 export function Inspector({
   projectId,
   selectedBlock,
+  fonts,
   overflowWarning,
   aiStatus,
   aiBusy,
@@ -158,6 +172,29 @@ export function Inspector({
         ? "Edited"
         : "Original"
     : null;
+
+  const families = documentFamilies(fonts);
+  const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
+  const ownFont = families.find(
+    (family) => family.family === fonts.find((font) => font.key === selectedBlock?.docFont)?.family,
+  );
+  const fontValue = ownFont ? `doc:${ownFont.key}` : (selectedBlock?.fontFamily ?? "");
+  const listed =
+    fontValue.startsWith("doc:") || libraryFamily(fontValue) !== null || Boolean(FONT_LABELS[fontValue]);
+
+  const chooseFont = (value: string) => {
+    if (value.startsWith("doc:")) {
+      const font = fonts.find((entry) => entry.key === value.slice(4));
+      if (!font) return;
+      onUpdateStyle({
+        fontFamily: resolveFontRequest(font.family).fontFamily,
+        fontName: font.family,
+        docFont: font.key,
+      });
+      return;
+    }
+    onUpdateStyle({ fontFamily: value, fontName: libraryFamily(value)?.name });
+  };
 
   return (
     <aside
@@ -227,21 +264,33 @@ export function Inspector({
               <label className="block">
                 <span className="sr-only">Font family</span>
                 <select
-                  value={selectedBlock.fontFamily}
-                  onChange={(event) =>
-                    onUpdateStyle({
-                      fontFamily: event.target.value as FontKey,
-                    })
-                  }
+                  value={fontValue}
+                  onChange={(event) => chooseFont(event.target.value)}
                   className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
                 >
-                  {!FONT_LABELS[selectedBlock.fontFamily] ? (
-                    <option value={selectedBlock.fontFamily}>
+                  {!listed ? (
+                    <option value={fontValue}>
                       {getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)}
                     </option>
                   ) : null}
-                  {FONT_GROUPS.map((group) => (
-                    <optgroup key={group.category} label={group.category}>
+                  {families.length > 0 ? (
+                    <optgroup label="In this document">
+                      {families.map((font) => (
+                        <option key={font.key} value={`doc:${font.key}`}>
+                          {font.family}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  <optgroup label="Included with Unfold">
+                    {LIBRARY.map((family) => (
+                      <option key={family.id} value={family.id}>
+                        {family.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {DEVICE_GROUPS.map((group) => (
+                    <optgroup key={group.category} label={`${group.category} (this device)`}>
                       {group.fonts.map((entry) => (
                         <option key={entry.key} value={entry.key}>
                           {entry.label}
@@ -269,6 +318,14 @@ export function Inspector({
                 />
               </label>
             </div>
+
+            {activeFont ? (
+              <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
+                <span className="font-semibold text-ink">{activeFont.label}</span>
+                {". "}
+                {activeFont.note}
+              </p>
+            ) : null}
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <ToggleButton
