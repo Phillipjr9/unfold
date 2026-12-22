@@ -120,7 +120,8 @@ npm run dev            # http://localhost:3000
 `predev` and `prebuild` copy the font library, the recognition engine, and
 PDF.js assets from `node_modules` into `public/vendor`.
 
-`DATABASE_URL` must point at a PostgreSQL instance. No seeding is needed: open
+`DATABASE_URL` must point at a PostgreSQL instance (`POSTGRES_URL`, which
+Vercel's Supabase connection sets, works too). No seeding is needed: open
 `/workspace?sample=1` to load a generated two-page sample brief, or upload a
 file.
 

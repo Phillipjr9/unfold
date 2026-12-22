@@ -9,15 +9,25 @@ type Database = ReturnType<typeof drizzle>;
 
 let database: Database | undefined;
 
-export function getDb(): Database {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
-    throw new Error("DATABASE_URL is required");
+/**
+ * DATABASE_URL, or the POSTGRES_URL that Vercel's Supabase connection provides.
+ * pg reads sslmode=require as "verify the certificate", which Supabase's pooler
+ * fails; the flag restores the usual Postgres meaning, "encrypt".
+ */
+function connectionString(): string {
+  const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  if (!url) {
+    throw new Error("DATABASE_URL or POSTGRES_URL is required");
   }
+  return url.includes("sslmode=require") && !url.includes("uselibpqcompat")
+    ? `${url}&uselibpqcompat=true`
+    : url;
+}
 
+export function getDb(): Database {
   if (!globalForDb.__arenaNextJsPostgresqlPool) {
     globalForDb.__arenaNextJsPostgresqlPool = new Pool({
-      connectionString: databaseUrl,
+      connectionString: connectionString(),
     });
   }
 
