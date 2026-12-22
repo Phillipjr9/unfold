@@ -681,6 +681,8 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
 // ---------------------------------------------------------------------------
 
 const harvested = new WeakMap<object, Map<string, Promise<Source | null>>>();
+/** Fitting the library font to a picture's letters is slow, and typing asks for it again and again. */
+const fits = new WeakMap<object, Map<string, Fit>>();
 
 type Placing = { letter: Letter; x: number; top: number; scale: number };
 
@@ -782,8 +784,16 @@ export async function letteringFor(
     .filter((letter) => /[\p{L}\p{N}]/u.test(letter.char))
     .sort((a, b) => worth(b) - worth(a))
     .slice(0, 12);
-  let fit: Fit | null = null;
-  const fitted = (): Fit => (fit ??= fitTo(type, references));
+  let fit: Fit | undefined;
+  const fitted = (): Fit => {
+    if (fit) return fit;
+    let done = fits.get(picture);
+    if (!done) fits.set(picture, (done = new Map()));
+    const key = [type.family.id, type.weight, type.italic, ...references.map((l) => `${l.char}${l.block}${l.size}`)].join("|");
+    fit = done.get(key) ?? fitTo(type, references);
+    done.set(key, fit);
+    return fit;
+  };
 
   const drawn = new Map<string, Letter>();
   const draw = (char: string): Letter => {

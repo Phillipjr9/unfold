@@ -45,7 +45,7 @@ function useRedrawnPicture(
   useEffect(() => {
     if (!needed || !imageUrl) return;
     let cancelled = false;
-    void (async () => {
+    const draw = async () => {
       if (base.current?.url !== imageUrl) base.current = { url: imageUrl, image: await loadImage(imageUrl) };
       const work = canvasFrom(base.current.image);
       const result = await composePicture(work.getContext("2d", { willReadFrequently: true })!, page, fonts, {
@@ -59,9 +59,12 @@ function useRedrawnPicture(
       target.getContext("2d")!.drawImage(work, 0, 0);
       setComposed(result);
       onComposed?.(result);
-    })();
+    };
+    // Redrawing takes a moment, so it waits for a pause rather than slow typing down.
+    const timer = window.setTimeout(() => void draw(), base.current?.url === imageUrl ? 120 : 0);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [needed, imageUrl, page, fonts, onComposed]);
 
