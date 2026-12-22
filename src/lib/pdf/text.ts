@@ -109,6 +109,8 @@ export type TextStyle = {
   spacing: number;
   /** Horizontal stretch; 1 is natural. */
   squeeze?: number;
+  /** Degrees the line runs clockwise from level, for text on a tilted photo. */
+  angle?: number;
   invisible?: boolean;
 };
 
@@ -218,7 +220,10 @@ export class PdfTextWriter {
   async draw(page: PDFPage, runs: Run[], x: number, baseline: number, style: TextStyle): Promise<void> {
     const lib = this.pdfLib;
     const squeeze = style.squeeze ?? 1;
-    let cursor = x;
+    const turn = ((style.angle ?? 0) * Math.PI) / 180;
+    const cos = Math.cos(turn);
+    const sin = Math.sin(turn);
+    let cursor = 0;
     for (const run of runs) {
       const font = await run.face.embed();
       // Thousandths of the font size added to each letter. Set apart from the
@@ -244,7 +249,7 @@ export class PdfTextWriter {
         lib.setCharacterSpacing(extra ? 0 : style.spacing),
         lib.setCharacterSqueeze(squeeze * 100),
         lib.setTextRenderingMode(style.invisible ? lib.TextRenderingMode.Invisible : lib.TextRenderingMode.Fill),
-        lib.setTextMatrix(1, 0, 0, 1, cursor, page.getHeight() - baseline),
+        lib.setTextMatrix(cos, -sin, sin, cos, x + cursor * cos, page.getHeight() - baseline - cursor * sin),
         this.show(run, font),
         lib.endText(),
         lib.popGraphicsState(),

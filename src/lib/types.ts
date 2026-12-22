@@ -50,11 +50,27 @@ export type TextBlock = BlockStyle & {
   original: BlockStyle | null;
   /** The text was read from a picture, so changing it repaints the picture. */
   ocr?: boolean;
+  /** How far a line read from a picture is tilted, in degrees clockwise. */
+  angle?: number;
   /**
    * The text as printed, line by line, for placing selectable text on export.
-   * `top` and `height` bound the ink of a line read from a picture.
    */
-  lines?: Array<{ text: string; x: number; baseline: number; width: number; top?: number; height?: number }>;
+  lines?: TextLine[];
+};
+
+export type TextLine = {
+  text: string;
+  x: number;
+  /** The baseline at `x`. */
+  baseline: number;
+  width: number;
+  /** For a line read from a picture: the bounds of its ink, */
+  top?: number;
+  height?: number;
+  /** where each word's ink is, so unchanged words can keep their own pixels, */
+  words?: Array<{ text: string; x: number; width: number }>;
+  /** and where a row of dot leaders beside it starts and ends. */
+  leader?: [number, number];
 };
 
 export type PageState = {

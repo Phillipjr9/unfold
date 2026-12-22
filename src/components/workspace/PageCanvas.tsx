@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
 import { firstBaseline, textBox } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn, coverBleed } from "@/lib/format";
-import { canvasFrom, changedBlocks, eraseChangedBlocks, loadImage } from "@/lib/image/cleanup";
+import { canvasFrom, loadImage } from "@/lib/image/cleanup";
+import { composePicture, type Composed } from "@/lib/image/compose";
 import type { PageState, TextBlock } from "@/lib/types";
 
 export type PageCanvasProps = {
@@ -19,36 +20,56 @@ export type PageCanvasProps = {
   onPlaceText: (x: number, y: number) => void;
 };
 
+/** A block read from a picture whose words or style have changed. */
+const isRedrawn = (block: TextBlock) => Boolean(block.ocr && block.edited && !block.isNew);
+
 /**
- * A picture's background can't be covered with a flat colour, so while blocks
- * read from it are changed, show a copy with their words painted out.
+ * While such blocks exist, draw the picture the way it will be saved: the same
+ * code takes out the old words and sets the new ones.
  */
-function useCleanedImage(page: PageState, imageUrl?: string): string | undefined {
-  const erased = useMemo(() => changedBlocks(page).filter((block) => block.ocr), [page]);
-  const key = imageUrl && erased.length > 0 ? `${page.id}:${erased.map((block) => block.id).join()}` : "";
-  const [cleaned, setCleaned] = useState<{ key: string; url: string; from: string } | null>(null);
+function useRedrawnPicture(page: PageState, imageUrl: string | undefined, fonts: DocumentFont[]) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const base = useRef<{ url: string; image: HTMLImageElement } | null>(null);
+  const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
+  const needed = Boolean(imageUrl) && page.blocks.some(isRedrawn);
 
   useEffect(() => {
-    if (!key || !imageUrl) return;
+    if (!needed || !imageUrl) return;
     let cancelled = false;
     void (async () => {
-      const canvas = canvasFrom(await loadImage(imageUrl));
-      eraseChangedBlocks(canvas.getContext("2d", { willReadFrequently: true })!, {
-        ...page,
-        blocks: erased,
-      });
-      if (!cancelled) setCleaned({ key, from: imageUrl, url: canvas.toDataURL("image/jpeg", 0.92) });
+      if (base.current?.url !== imageUrl) base.current = { url: imageUrl, image: await loadImage(imageUrl) };
+      const work = canvasFrom(base.current.image);
+      const result = await composePicture(work.getContext("2d", { willReadFrequently: true })!, page, fonts);
+      const target = canvas.current;
+      if (cancelled || !target) return;
+      // Swapped in all at once, so typing doesn't flicker.
+      target.width = work.width;
+      target.height = work.height;
+      target.getContext("2d")!.drawImage(work, 0, 0);
+      setComposed(result);
     })();
     return () => {
       cancelled = true;
     };
-    // Typing doesn't change what is erased, so the key stands in for the page.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, imageUrl]);
+  }, [needed, imageUrl, page, fonts]);
 
-  // Until the new copy is ready, keep the last one rather than flash the words.
-  if (!key) return imageUrl;
-  return cleaned && cleaned.from === imageUrl && cleaned.key.startsWith(`${page.id}:`) ? cleaned.url : imageUrl;
+  return { canvas, needed, composed };
+}
+
+/** The box around a redrawn block's words as they are now. */
+function boundsOf(block: TextBlock, composed: Composed | undefined) {
+  const placed = composed?.placed;
+  if (!placed?.length) return block;
+  const size = block.fontSize;
+  const slope = Math.tan(((block.angle ?? 0) * Math.PI) / 180);
+  const x = Math.min(...placed.map((piece) => piece.x));
+  const y = Math.min(...placed.map((piece) => piece.baseline + Math.min(0, slope * piece.width) - size * 0.9));
+  return {
+    x,
+    y,
+    width: Math.max(...placed.map((piece) => piece.x + piece.width)) - x,
+    height: Math.max(...placed.map((piece) => piece.baseline + Math.max(0, slope * piece.width) + size * 0.25)) - y,
+  };
 }
 
 type FontMetrics = { ascent: number; descent: number };
@@ -107,7 +128,7 @@ export function PageCanvas({
   onSelectBlock,
   onPlaceText,
 }: PageCanvasProps) {
-  const shownImage = useCleanedImage(page, imageUrl);
+  const { canvas: drawing, needed: redraws, composed } = useRedrawnPicture(page, imageUrl, fonts);
   const fontLoads = useFontLoads();
 
   const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -135,13 +156,22 @@ export function PageCanvas({
       data-page-surface="true"
       onClick={handleSurfaceClick}
     >
-      {shownImage ? (
+      {imageUrl ? (
         /* eslint-disable-next-line @next/next/no-img-element */
         <img
-          src={shownImage}
+          src={imageUrl}
           alt=""
           draggable={false}
           className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
+        />
+      ) : null}
+      {redraws ? (
+        <canvas
+          // A new one for each picture, so another page's drawing never shows.
+          key={`${page.id}:${imageUrl}`}
+          ref={drawing}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full"
         />
       ) : null}
 
@@ -178,15 +208,18 @@ export function PageCanvas({
         {page.blocks.map((block, index) => {
           const selected = block.id === selectedBlockId;
           const visible = block.isNew || block.edited;
+          // Typeset here, rather than already drawn on the picture.
+          const typed = visible && !(isRedrawn(block) && imageUrl);
           const label = labelFor(block, index);
           let style: CSSProperties;
 
-          if (!visible) {
+          if (!typed) {
+            const area = visible ? boundsOf(block, composed?.get(block.id)) : block;
             style = {
-              left: block.x * scale,
-              top: block.y * scale,
-              width: Math.max(8, block.width * scale),
-              height: Math.max(4, block.height * scale),
+              left: area.x * scale,
+              top: area.y * scale,
+              width: Math.max(8, area.width * scale),
+              height: Math.max(4, area.height * scale),
               overflow: "hidden",
               color: "transparent",
             };
@@ -243,7 +276,7 @@ export function PageCanvas({
                 onSelectBlock(block.id);
               }}
             >
-              {visible ? (
+              {typed ? (
                 block.text.length > 0 ? (
                   // A block of its own, so the button doesn't centre it.
                   <span className="block">{block.text}</span>

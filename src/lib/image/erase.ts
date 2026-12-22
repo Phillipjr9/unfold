@@ -14,6 +14,11 @@ export type EraseRegion = {
   /** Text and background colours, so stray ink at an edge isn't smeared in. */
   ink: Rgb;
   paper: Rgb;
+  /**
+   * The box cuts a row of dot leaders: widen it to the gaps between dots, and
+   * blend from above and below only.
+   */
+  dotted?: boolean;
 };
 
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -30,13 +35,35 @@ function smooth(edge: Rgb[], radius: number): Rgb[] {
   });
 }
 
+/** Move an edge of `region` outwards until no dot crosses it. */
+function toGap(context: CanvasRenderingContext2D, x: number, y: number, height: number, step: -1 | 1, paper: Rgb): number {
+  const reach = Math.ceil(height / 4);
+  const from = step > 0 ? x : x - reach;
+  if (from < 0 || from + reach >= context.canvas.width) return x;
+  const strip = context.getImageData(from, y, reach + 1, height).data;
+  for (let moved = 0; moved < reach; moved += 1) {
+    const column = x + step * moved - from;
+    let marked = false;
+    for (let j = 0; j < height && !marked; j += 1) {
+      const i = (j * (reach + 1) + column) * 4;
+      marked = distance([strip[i], strip[i + 1], strip[i + 2]], paper) > 30;
+    }
+    if (!marked) return x + step * moved;
+  }
+  return x;
+}
+
 export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRegion[]): void {
   const canvas = context.canvas;
   for (const region of regions) {
-    const x0 = Math.max(0, Math.floor(region.x));
+    let x0 = Math.max(0, Math.floor(region.x));
     const y0 = Math.max(0, Math.floor(region.y));
-    const x1 = Math.min(canvas.width, Math.ceil(region.x + region.width));
+    let x1 = Math.min(canvas.width, Math.ceil(region.x + region.width));
     const y1 = Math.min(canvas.height, Math.ceil(region.y + region.height));
+    if (region.dotted && x1 > x0 && y1 > y0) {
+      x0 = toGap(context, x0, y0, y1 - y0, -1, region.paper);
+      x1 = toGap(context, x1 - 1, y0, y1 - y0, 1, region.paper) + 1;
+    }
     const width = x1 - x0;
     const height = y1 - y0;
     if (width < 1 || height < 1) continue;
@@ -49,7 +76,6 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       return [image.data[i], image.data[i + 1], image.data[i + 2]];
     };
 
-    const noise: number[] = [];
     // The middle value of three pixels stepping away from the box.
     const sample = (x: number, y: number, dx: number, dy: number): Rgb => {
       const found: Rgb[] = [];
@@ -61,7 +87,6 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       if (found.length === 0) return region.paper;
       const middle = [0, 1, 2].map((c) => found.map((p) => p[c]).sort((a, b) => a - b)[found.length >> 1]) as Rgb;
       if (distance(middle, region.ink) < distance(middle, region.paper)) return region.paper;
-      noise.push(distance(found[0], middle) / 3);
       return middle;
     };
     const radius = Math.max(2, Math.round(Math.min(width, height) * 0.12));
@@ -70,9 +95,23 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
     const before = smooth(Array.from({ length: height }, (_, j) => sample(x0, y0 + j, -1, 0)), radius);
     const after = smooth(Array.from({ length: height }, (_, j) => sample(x1 - 1, y0 + j, 1, 0)), radius);
 
-    // Match the grain of the surroundings so the patch doesn't look flat.
-    noise.sort((a, b) => a - b);
-    const grain = Math.min(6, noise[noise.length >> 1] ?? 0);
+    // Match the grain of the surroundings so the patch doesn't look flat. The
+    // usual step between near pixels around the box gauges it; edges are few.
+    const light = (x: number, y: number) => {
+      const [r, g, b] = pixel(x, y);
+      return 0.299 * r + 0.587 * g + 0.114 * b;
+    };
+    const steps: number[] = [];
+    for (const y of [y0 - 2, y1 + 1]) {
+      if (y < 0 || y >= canvas.height) continue;
+      for (let x = x0; x + 2 < x1; x += 1) steps.push(Math.abs(light(x + 2, y) - light(x, y)));
+    }
+    for (const x of [x0 - 2, x1 + 1]) {
+      if (x < 0 || x >= canvas.width) continue;
+      for (let y = y0; y + 2 < y1; y += 1) steps.push(Math.abs(light(x, y + 2) - light(x, y)));
+    }
+    steps.sort((a, b) => a - b);
+    const grain = Math.min(8, steps[steps.length >> 1] ?? 0);
     let seed = 2463534242;
     const random = () => {
       seed ^= seed << 13;
@@ -85,10 +124,10 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       for (let i = 0; i < width; i += 1) {
         const wt = 1 / (j + 1) ** 2;
         const wb = 1 / (height - j) ** 2;
-        const wl = 1 / (i + 1) ** 2;
-        const wr = 1 / (width - i) ** 2;
+        const wl = region.dotted ? 0 : 1 / (i + 1) ** 2;
+        const wr = region.dotted ? 0 : 1 / (width - i) ** 2;
         const total = wt + wb + wl + wr;
-        const jitter = random() * grain * 2;
+        const jitter = (random() + random()) * grain * 2.5;
         const at = ((y0 + j - top) * image.width + (x0 + i - left)) * 4;
         for (let c = 0; c < 3; c += 1) {
           image.data[at + c] = (above[i][c] * wt + below[i][c] * wb + before[j][c] * wl + after[j][c] * wr) / total + jitter;

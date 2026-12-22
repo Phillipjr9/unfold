@@ -71,10 +71,16 @@ Edits are set inside the block they came from, so the page keeps its layout. A
 replacement much longer than the original can extend past its box; the editor
 measures this and warns you while the block is selected.
 
-In pictures and scans, the old words are filled in from the colours around
-them. That is clean on plain and gradient backgrounds and can leave a soft
-patch on photos or textures. A line that mixes styles, such as a bold lead-in,
-becomes one style when edited.
+In pictures and scans, the words you didn't change keep their original pixels
+and only new words are typeset, so a line that mixes styles keeps them on the
+untouched words. Old words are filled in from the colours and grain around them.
+That is clean on plain, gradient, and paper backgrounds and can leave a soft
+patch on busy photos. Shadows and outlines around lettering aren't recreated on
+new words.
+
+Photos tilted by up to about 10° are read level, and edits follow the tilt.
+Pictures with small print are enlarged for reading. Perspective (a page
+photographed at an angle) isn't corrected.
 
 ## PDF export
 

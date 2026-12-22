@@ -34,6 +34,8 @@ export type FaceMatch = {
   originX: number;
   baseline: number;
   letterSpacing: number;
+  /** Where each word sits, for measuring how far a line is tilted. */
+  points: Array<{ x: number; baseline: number }>;
 };
 
 const SHAPE_HEIGHT = 40;
@@ -97,11 +99,27 @@ const median = (values: number[]) => {
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 };
 
+/** The median when each value counts as many times as its weight. */
+export function weightedMedian(entries: Array<[value: number, weight: number]>): number {
+  const sorted = [...entries].sort((a, b) => a[0] - b[0]);
+  let remaining = sorted.reduce((sum, [, weight]) => sum + weight, 0) / 2;
+  for (const [value, weight] of sorted) {
+    remaining -= weight;
+    if (remaining <= 0) return value;
+  }
+  return sorted[sorted.length - 1]?.[0] ?? 0;
+}
+
+/** Lettering this short on the picture is compared as the picture would show it. */
+const SMALL = 48;
+
 class Matcher {
   private context: CanvasRenderingContext2D;
   private shapes = new Map<InkWord, Shape>();
+  private small = document.createElement("canvas");
+  private large = document.createElement("canvas");
 
-  constructor() {
+  constructor(private enlarged: number) {
     const canvas = document.createElement("canvas");
     canvas.width = MAX_SHAPE_WIDTH;
     canvas.height = SHAPE_HEIGHT;
@@ -118,18 +136,60 @@ class Matcher {
     return shape;
   }
 
+  /**
+   * A word drawn at the picture's own size and enlarged as the picture was, so
+   * that it softens and thickens the way the printed one did.
+   */
+  private sketch(font: string, text: string, size: number): InkWord | null {
+    const context = this.small.getContext("2d")!;
+    context.font = font.replace("100px", `${size}px`);
+    const metrics = context.measureText(text);
+    this.small.width = Math.ceil(metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight) + 4;
+    this.small.height = Math.ceil(metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent) + 4;
+    context.font = font.replace("100px", `${size}px`);
+    context.fillText(text, metrics.actualBoundingBoxLeft + 2, metrics.actualBoundingBoxAscent + 2);
+    this.large.width = Math.round(this.small.width * this.enlarged);
+    this.large.height = Math.round(this.small.height * this.enlarged);
+    const view = this.large.getContext("2d", { willReadFrequently: true })!;
+    view.drawImage(this.small, 0, 0, this.large.width, this.large.height);
+    const { width, height } = this.large;
+    const pixels = view.getImageData(0, 0, width, height).data;
+    let strongest = 0;
+    for (let i = 3; i < pixels.length; i += 4) strongest = Math.max(strongest, pixels[i]);
+    if (strongest === 0) return null;
+
+    let left = width;
+    let right = -1;
+    let top = height;
+    let bottom = -1;
+    const value = (x: number, y: number) =>
+      Math.min(1, Math.max(0, (pixels[(y * width + x) * 4 + 3] / strongest - 0.15) / 0.7));
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (value(x, y) <= 0.5) continue;
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+      }
+    }
+    if (right < left) return null;
+    const mask = new Float32Array((right - left + 1) * (bottom - top + 1));
+    for (let y = top, i = 0; y <= bottom; y += 1) for (let x = left; x <= right; x += 1) mask[i++] = value(x, y);
+    return { text, mask, width: right - left + 1, height: bottom - top + 1, left: 0, top: 0 };
+  }
+
   async score(family: LibraryFamily, weight: FontWeight, italic: boolean, words: InkWord[]): Promise<FaceMatch | null> {
     await loadLibraryFace(family, weight, italic, words.map((word) => word.text).join(""));
     const context = this.context;
     const font = `${italic ? "italic " : ""}${weight} 100px "${libraryCssName(family)}"`;
     let total = 0;
     let weights = 0;
-    const sizes: number[] = [];
-    const origins: number[] = [];
-    const baselines: number[] = [];
-    const spacings: number[] = [];
+    const heights: Array<[number, number]> = [];
+    const widths: Array<[number, number]> = [];
+    const fitted: Array<{ word: InkWord; inkWidth: number; left: number; ascent: number }> = [];
 
-    for (const [index, word] of words.entries()) {
+    for (const word of words) {
       context.setTransform(1, 0, 0, 1, 0, 0);
       context.font = font;
       const metrics = context.measureText(word.text);
@@ -138,13 +198,21 @@ class Matcher {
       if (inkWidth <= 0 || inkHeight <= 0) continue;
 
       const shape = this.shapeOf(word);
-      context.clearRect(0, 0, MAX_SHAPE_WIDTH, SHAPE_HEIGHT);
-      context.setTransform(shape.width / inkWidth, 0, 0, SHAPE_HEIGHT / inkHeight, 0, 0);
-      context.font = font;
-      context.fillText(word.text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent);
-      const pixels = context.getImageData(0, 0, shape.width, SHAPE_HEIGHT).data;
-      const drawn = new Float32Array(shape.width * SHAPE_HEIGHT);
-      for (let i = 0; i < drawn.length; i += 1) drawn[i] = pixels[i * 4 + 3] / 255;
+      const native = word.height / this.enlarged;
+      let drawn: Float32Array;
+      if (native < SMALL) {
+        const printed = this.sketch(font, word.text, (native / inkHeight) * 100);
+        if (!printed) continue;
+        drawn = resample(printed, shape.width, SHAPE_HEIGHT);
+      } else {
+        context.clearRect(0, 0, MAX_SHAPE_WIDTH, SHAPE_HEIGHT);
+        context.setTransform(shape.width / inkWidth, 0, 0, SHAPE_HEIGHT / inkHeight, 0, 0);
+        context.font = font;
+        context.fillText(word.text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent);
+        const pixels = context.getImageData(0, 0, shape.width, SHAPE_HEIGHT).data;
+        drawn = new Float32Array(shape.width * SHAPE_HEIGHT);
+        for (let i = 0; i < drawn.length; i += 1) drawn[i] = pixels[i * 4 + 3] / 255;
+      }
 
       // Stretching to fit hides proportions, so weigh those separately.
       const ratio = Math.abs(Math.log(inkWidth / inkHeight / (word.width / word.height)));
@@ -152,25 +220,76 @@ class Matcher {
       total += value * word.text.length;
       weights += word.text.length;
 
-      const size = (word.height / inkHeight) * 100;
-      sizes.push(size);
-      baselines.push(word.top + (metrics.actualBoundingBoxAscent * size) / 100);
-      if (index === 0) origins.push(word.left + (metrics.actualBoundingBoxLeft * size) / 100);
-      if (word.text.length >= 3) {
-        spacings.push((word.width - (inkWidth * size) / 100) / (word.text.length - 1) / size);
-      }
+      heights.push([(word.height / inkHeight) * 100, word.text.length]);
+      if (word.text.length >= 2) widths.push([(word.width / inkWidth) * 100, word.text.length]);
+      fitted.push({ word, inkWidth, left: metrics.actualBoundingBoxLeft, ascent: metrics.actualBoundingBoxAscent });
     }
     if (weights === 0) return null;
+
+    const tall = weightedMedian(heights);
+    const wide = widths.length > 0 ? weightedMedian(widths) : tall;
+    // Letters set apart show as words much wider than their height explains,
+    // by about the same amount per letter in each.
+    const extra = fitted
+      .filter(({ word }) => word.text.length >= 3)
+      .map(({ word, inkWidth }) => (word.width - (inkWidth * tall) / 100) / (word.text.length - 1) / tall);
+    const spacing = median(extra);
+    const tracked =
+      Math.abs(spacing) >= 0.055 && extra.filter((value) => Math.abs(value - spacing) < 0.05).length * 2 > extra.length;
+    // Untracked, the width is the longer and so the finer measure of size.
+    const fontSize = !tracked && Math.abs(wide / tall - 1) <= 0.12 ? Math.sqrt(wide * tall) : tall;
+    const baselineOf = ({ word, ascent }: (typeof fitted)[number]) => word.top + (ascent * fontSize) / 100;
+
     return {
       family,
       weight,
       italic,
       score: total / weights,
-      fontSize: median(sizes),
-      originX: origins[0] ?? words[0].left,
-      baseline: median(baselines),
-      letterSpacing: spacings.length > 0 ? median(spacings) : 0,
+      fontSize,
+      originX: words[0].left + (fitted[0].word === words[0] ? (fitted[0].left * fontSize) / 100 : 0),
+      baseline: median(fitted.map(baselineOf)),
+      letterSpacing: tracked ? spacing : 0,
+      points: fitted.map((entry) => ({ x: entry.word.left + entry.word.width / 2, baseline: baselineOf(entry) })),
     };
+  }
+
+  /**
+   * How close to full strength this face comes when set at the picture's own
+   * size and enlarged as the picture was. Thin strokes never quite get there.
+   */
+  strength(match: FaceMatch, words: InkWord[], enlarged: number): number {
+    const size = match.fontSize / enlarged;
+    const small = document.createElement("canvas");
+    small.width = Math.ceil(words.reduce((sum, word) => sum + word.width / enlarged + size, size));
+    small.height = Math.ceil(size * 1.8);
+    const context = small.getContext("2d")!;
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, small.width, small.height);
+    context.fillStyle = "#000000";
+    context.font = `${match.italic ? "italic " : ""}${match.weight} ${size}px "${libraryCssName(match.family)}"`;
+    let cursor = size / 2;
+    for (const word of words) {
+      for (const part of match.letterSpacing ? [...word.text] : [word.text]) {
+        context.fillText(part, cursor, size * 1.25);
+        cursor += context.measureText(part).width + match.letterSpacing * size;
+      }
+      cursor += size * 0.3;
+    }
+
+    const large = document.createElement("canvas");
+    large.width = Math.round(small.width * enlarged);
+    large.height = Math.round(small.height * enlarged);
+    const view = large.getContext("2d", { willReadFrequently: true })!;
+    view.drawImage(small, 0, 0, large.width, large.height);
+    const pixels = view.getImageData(0, 0, large.width, large.height).data;
+    const inked: number[] = [];
+    for (let i = 0; i < pixels.length; i += 4) if (pixels[i] < 235) inked.push(1 - pixels[i] / 255);
+    if (inked.length === 0) return 1;
+    // Judged as the picture's own ink is: the strongest pixels and those near them.
+    inked.sort((a, b) => b - a);
+    const strongest = inked[Math.floor(inked.length * 0.02)];
+    const solid = inked.filter((value) => value >= strongest * 0.85);
+    return solid.reduce((sum, value) => sum + value, 0) / solid.length;
   }
 
   /** The best faces for one line, most alike first. Words are in reading order. */
@@ -206,6 +325,7 @@ class Matcher {
   }
 }
 
-export function createMatcher() {
-  return new Matcher();
+/** `enlarged` is how many times larger the picture being read is than the original. */
+export function createMatcher(enlarged = 1) {
+  return new Matcher(enlarged);
 }

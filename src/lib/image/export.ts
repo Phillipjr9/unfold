@@ -2,31 +2,15 @@
 
 /**
  * Save an edited page as a picture: the original at full size, changed words
- * painted out, and the new text drawn in the matched font.
+ * replaced, and everything else left as it was.
  */
 import { placeLines } from "@/lib/fonts/layout";
-import { loadLibraryFace } from "@/lib/fonts/library";
-import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
+import { resolveFont } from "@/lib/fonts/resolve";
 import type { ExportInput } from "@/lib/pdf/export";
 import type { PageState, TextBlock } from "@/lib/types";
-import { canvasFrom, eraseChangedBlocks, loadImage } from "./cleanup";
+import { canvasFrom, coverChangedBlocks, loadImage } from "./cleanup";
+import { canvasFont, composePicture, loadFonts } from "./compose";
 import { decodePicture, drawBitmap } from "./import";
-
-/** Canvas text doesn't wait for fonts, so load them before drawing. */
-export async function loadFonts(resolved: ResolvedFont, text: string): Promise<void> {
-  await Promise.all(
-    resolved.faces.map(async (face) => {
-      if (face.type === "library") await loadLibraryFace(face.family, face.weight, face.italic, text);
-      else if (face.type === "document") {
-        await document.fonts.load(`${resolved.italic ? "italic " : ""}${resolved.weight} 40px "${face.font.cssName}"`, text);
-      }
-    }),
-  );
-}
-
-export function canvasFont(resolved: ResolvedFont, size: number): string {
-  return `${resolved.italic ? "italic " : ""}${resolved.weight} ${size}px ${resolved.css}`;
-}
 
 async function drawBlock(
   context: CanvasRenderingContext2D,
@@ -98,12 +82,16 @@ export async function renderPicture(
   }
 
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  if (page.sourcePageIndex !== null) eraseChangedBlocks(context, page);
+  if (page.sourcePageIndex !== null) {
+    coverChangedBlocks(context, page);
+    await composePicture(context, page, input.fonts ?? []);
+  }
   context.scale(canvas.width / page.width, canvas.height / page.height);
 
   let simplified = 0;
   for (const block of page.blocks) {
-    if (!block.isNew && !block.edited) continue;
+    // Text read from a picture has been redrawn already.
+    if (!block.isNew && (!block.edited || (block.ocr && page.sourcePageIndex !== null))) continue;
     simplified += await drawBlock(context, block, page, input);
   }
 

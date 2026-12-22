@@ -6,7 +6,8 @@ import type { DocumentFont } from "@/lib/fonts/document";
 import { placeLines } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
-import { canvasFrom, changedBlocks, eraseChangedBlocks, loadImage } from "@/lib/image/cleanup";
+import { canvasFrom, changedBlocks, coverChangedBlocks, loadImage } from "@/lib/image/cleanup";
+import { composePicture, type Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
 import { decodePicture, drawBitmap } from "@/lib/image/import";
 import { renderScanPage } from "@/lib/pdf/import";
@@ -99,8 +100,15 @@ async function dataUrlBytes(url: string): Promise<ArrayBuffer> {
   return (await fetch(url)).arrayBuffer();
 }
 
-/** The page image to put behind a rebuilt page, with changed words removed. */
-async function pageImage(input: ExportInput, page: PageState, index: number): Promise<ArrayBuffer> {
+/**
+ * The page image to put behind a rebuilt page, with changed words removed, and
+ * where the new text of blocks read from a picture goes.
+ */
+async function pageImage(
+  input: ExportInput,
+  page: PageState,
+  index: number,
+): Promise<{ bytes: ArrayBuffer; composed: Map<string, Composed> }> {
   const rendered = input.images[page.sourcePageIndex as number];
   if (!rendered) {
     throw new Error(`The background for page ${index + 1} isn’t ready yet. Give it a second and try again.`);
@@ -118,12 +126,44 @@ async function pageImage(input: ExportInput, page: PageState, index: number): Pr
     // Scans are only previewed at screen resolution.
     canvas = await renderScanPage(input.source, page.sourcePageIndex as number);
   }
-  if (!canvas && changed.length === 0) return dataUrlBytes(rendered);
+  if (!canvas && changed.length === 0) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
 
   canvas ??= canvasFrom(await loadImage(rendered));
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  eraseChangedBlocks(context, page);
-  return dataUrlBytes(canvas.toDataURL("image/jpeg", 0.95));
+  coverChangedBlocks(context, page);
+  // Words that stay are in the image; new ones are set as PDF text on top.
+  const composed = await composePicture(context, page, input.fonts ?? [], { typeset: false });
+  return { bytes: await dataUrlBytes(canvas.toDataURL("image/jpeg", 0.95)), composed };
+}
+
+/** Set the new words of a block read from a picture, where the picture has them. */
+async function drawComposedText(
+  writer: PdfTextWriter,
+  pdfPage: PDFPage,
+  block: TextBlock,
+  { resolved, placed }: Composed,
+  selectable: boolean,
+): Promise<number> {
+  const faces = await writer.chain(resolved);
+  const size = clamp(block.fontSize, 4, 300);
+  const spacing = (block.letterSpacing ?? 0) * size;
+  let simplified = 0;
+  for (const piece of placed) {
+    // Words still shown by the picture only need to be findable.
+    if (!piece.typeset && !selectable) continue;
+    const prepared = prepare(piece.text, faces);
+    const natural = measureRuns(prepared.runs, size, spacing);
+    if (piece.typeset) simplified += prepared.simplified;
+    await writer.draw(pdfPage, prepared.runs, piece.x, piece.baseline, {
+      size,
+      spacing,
+      angle: block.angle,
+      color: unit(block.color),
+      squeeze: !piece.typeset && natural > 0 ? clamp(piece.width / natural, 0.2, 5) : 1,
+      invisible: !piece.typeset,
+    });
+  }
+  return simplified;
 }
 
 /** Unseen text over the page image, so copying and searching still work. */
@@ -148,6 +188,7 @@ async function drawHiddenText(
       size: block.fontSize,
       spacing,
       color: [0, 0, 0],
+      angle: block.angle,
       // Stretch to the printed width so selection highlights land on the words.
       squeeze: natural > 0 ? clamp(line.width / natural, 0.2, 5) : 1,
       invisible: true,
@@ -246,16 +287,22 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
     const pdfPage = output.addPage([page.width, page.height]);
     const fill = (x: number, y: number, width: number, height: number, color: string) =>
       pdfPage.drawRectangle({ x, y: page.height - y - height, width, height, color: pdfLib.rgb(...unit(color)) });
+    let composed = new Map<string, Composed>();
     if (page.sourcePageIndex === null) {
       fill(0, 0, page.width, page.height, page.background);
     } else {
-      const image = await output.embedJpg(await pageImage(input, page, index));
+      const background = await pageImage(input, page, index);
+      composed = background.composed;
+      const image = await output.embedJpg(background.bytes);
       pdfPage.drawImage(image, { x: 0, y: 0, width: page.width, height: page.height });
     }
 
     // In reading order, so copied text comes out in the right sequence.
     for (const block of page.blocks) {
-      if (block.isNew || block.edited) {
+      const redrawn = composed.get(block.id);
+      if (redrawn) {
+        simplified += await drawComposedText(writer, pdfPage, block, redrawn, Boolean(input.selectableText));
+      } else if (block.isNew || block.edited) {
         simplified += await drawChangedText(writer, pdfPage, block, page, fonts, fill);
       } else if (input.selectableText) {
         await drawHiddenText(writer, pdfPage, block, page, fonts);

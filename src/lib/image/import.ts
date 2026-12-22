@@ -6,21 +6,30 @@
  */
 import type { Worker } from "tesseract.js";
 import { clamp, newId } from "@/lib/format";
-import { groupParagraphs, joinParagraphLines, weightedMedianSize, type RawLine } from "@/lib/pdf/paragraphs";
+import {
+  canJoinParagraph,
+  joinParagraphLines,
+  weightedMedianSize,
+  type ParagraphDraft,
+  type RawLine,
+} from "@/lib/pdf/paragraphs";
 import type { BlockAlign, BlockStyle, PageState, SourceType, TextBlock } from "@/lib/types";
 import type { Rgb } from "./erase";
-import { createMatcher, faceKey, type FaceMatch, type InkWord } from "./match";
+import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
+import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
 import { createOcrWorker, recognizeLines, type OcrBox, type OcrLine } from "./ocr";
+import { wordBoxes } from "./words";
 
 /** Font matching is the slow part; other lines copy their nearest neighbour. */
 const MAX_MATCHED_LINES = 48;
-
-type Pixels = { data: Uint8ClampedArray; width: number; height: number };
 
 type ReadLine = {
   ocr: OcrLine;
   ink: Rgb;
   paper: Rgb;
+  /** Every word and where its ink is. */
+  places: Array<{ text: string; box: OcrBox }>;
+  /** The words with enough ink to compare fonts by. */
   words: InkWord[];
   /** Ink bounds in pixels. */
   box: OcrBox;
@@ -80,18 +89,23 @@ function colorsOf(pixels: Pixels, box: OcrBox): { ink: Rgb; paper: Rgb } {
   return { ink, paper };
 }
 
+/** How far a pixel is from the paper towards the ink: 0 paper, 1 ink. */
+function inkiness(color: Rgb, ink: Rgb, paper: Rgb): number {
+  const axis: Rgb = [ink[0] - paper[0], ink[1] - paper[1], ink[2] - paper[2]];
+  const length = axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2 || 1;
+  return ((color[0] - paper[0]) * axis[0] + (color[1] - paper[1]) * axis[1] + (color[2] - paper[2]) * axis[2]) / length;
+}
+
 /** How inked each pixel of a word is, cropped to the ink. */
-function inkWord(pixels: Pixels, text: string, box: OcrBox, ink: Rgb, paper: Rgb): InkWord | null {
-  const x0 = Math.max(0, box.x0 - 2);
-  const y0 = Math.max(0, box.y0 - 2);
-  const x1 = Math.min(pixels.width, box.x1 + 2);
-  const y1 = Math.min(pixels.height, box.y1 + 2);
+function inkWord(pixels: Pixels, text: string, box: OcrBox, ink: Rgb, paper: Rgb, pad: number): InkWord | null {
+  const x0 = Math.max(0, box.x0 - pad);
+  const y0 = Math.max(0, box.y0 - pad);
+  const x1 = Math.min(pixels.width, box.x1 + pad);
+  const y1 = Math.min(pixels.height, box.y1 + pad);
   const width = x1 - x0;
   const height = y1 - y0;
   if (width < 2 || height < 4) return null;
 
-  const axis: Rgb = [ink[0] - paper[0], ink[1] - paper[1], ink[2] - paper[2]];
-  const length = axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2 || 1;
   const mask = new Float32Array(width * height);
   let left = width;
   let right = -1;
@@ -99,10 +113,7 @@ function inkWord(pixels: Pixels, text: string, box: OcrBox, ink: Rgb, paper: Rgb
   let bottom = -1;
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
-      const color = pixelAt(pixels, x0 + x, y0 + y);
-      const t =
-        ((color[0] - paper[0]) * axis[0] + (color[1] - paper[1]) * axis[1] + (color[2] - paper[2]) * axis[2]) / length;
-      const value = clamp((t - 0.15) / 0.7, 0, 1);
+      const value = clamp((inkiness(pixelAt(pixels, x0 + x, y0 + y), ink, paper) - 0.15) / 0.7, 0, 1);
       mask[y * width + x] = value;
       if (value > 0.5) {
         left = Math.min(left, x);
@@ -151,23 +162,183 @@ function settleFonts(lines: ReadLine[]): void {
     const shared = [...totals].sort((a, b) => b[1] - a[1])[0]?.[0];
     for (const line of group) {
       const agreed = line.ranked.find((match) => faceKey(match) === shared);
-      line.match = agreed && line.ranked[0].score - agreed.score < 0.05 ? agreed : line.ranked[0];
+      // The shorter the line, the less its own shape says.
+      const margin = 0.04 + 0.4 / Math.max(4, line.ocr.text.length);
+      line.match = agreed && line.ranked[0].score - agreed.score < margin ? agreed : line.ranked[0];
+    }
+  }
+
+  const used = new Map<string, number>();
+  for (const line of ranked) used.set(line.match!.family.id, (used.get(line.match!.family.id) ?? 0) + line.ocr.text.length);
+  const main = new Set([...used].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([id]) => id));
+  for (const line of ranked) {
+    if (main.has(line.match!.family.id)) continue;
+    // Small lettering is easy to mistake, so a near tie goes to a family the page already uses.
+    const near = line.ranked.find((match) => main.has(match.family.id) && line.ranked[0].score - match.score < 0.035);
+    if (near) line.match = near;
+  }
+
+  for (const group of groups) {
+    // Lines of one style are one size; measured alone, each wobbles a little.
+    for (const face of new Set(group.map((line) => faceKey(line.match!)))) {
+      const alike = group.filter((line) => faceKey(line.match!) === face);
+      const common = weightedMedian(alike.map((line) => [line.match!.fontSize, line.ocr.text.length]));
+      for (const line of alike) {
+        if (Math.abs(line.match!.fontSize / common - 1) < 0.05) line.match = { ...line.match!, fontSize: common };
+      }
     }
   }
 }
 
-function alignmentOf(lines: RawLine[], pageWidth: number): BlockAlign {
-  if (lines.length > 1) {
-    const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
-    const size = lines[0].fontSize;
-    const lefts = spread(lines.map((line) => line.x));
-    if (lefts > size * 0.8) {
-      if (spread(lines.map((line) => (line.x + line.endX) / 2)) < size * 0.8) return "center";
-      if (spread(lines.map((line) => line.endX)) < size * 0.6) return "right";
+/** The true ink colour, given that a sample only reaches `strength` of the way to it. */
+function trueInk({ ink, paper }: ReadLine, strength: number): Rgb {
+  const by = 1 / clamp(strength, 0.7, 1);
+  return ink.map((value, c) => clamp(paper[c] + (value - paper[c]) * by, 0, 255)) as Rgb;
+}
+
+const brightness = ([r, g, b]: Rgb) => 0.299 * r + 0.587 * g + 0.114 * b;
+
+/**
+ * JPEG keeps colour at half the detail of brightness, so thin coloured strokes
+ * look washed out. The colour is only smeared, not lost: for every step in
+ * brightness, the total across the line is still the ink's own.
+ */
+function trueHue(pixels: Pixels, box: OcrBox, ink: Rgb, paper: Rgb, smear: number): Rgb {
+  const light = brightness(ink);
+  const base = brightness(paper);
+  const now = ink.map((value) => value - light);
+  const strength = Math.max(...now.map(Math.abs));
+  // Only plainly coloured lettering: a tint is as likely to be noise or shadow.
+  if (strength < 32) return ink;
+
+  let contrast = 0;
+  const total: Rgb = [0, 0, 0];
+  for (let y = Math.max(0, box.y0 - smear); y < Math.min(pixels.height, box.y1 + smear); y += 1) {
+    for (let x = Math.max(0, box.x0 - smear); x < Math.min(pixels.width, box.x1 + smear); x += 1) {
+      const color = pixelAt(pixels, x, y);
+      const step = brightness(color) - base;
+      contrast += step;
+      for (let c = 0; c < 3; c += 1) total[c] += color[c] - paper[c] - step;
     }
-    return "left";
   }
-  return lines[0].align;
+  if (contrast * (light - base) <= 0 || Math.abs(contrast) < 500) return ink;
+
+  const hue = total.map((sum, c) => paper[c] - base + (sum / contrast) * (light - base));
+  const restored = Math.max(...hue.map(Math.abs));
+  // Only ever richer, never another colour: other things may be inside the box.
+  const alike = hue.reduce((sum, value, c) => sum + value * now[c], 0) / (Math.hypot(...hue) * Math.hypot(...now));
+  if (restored <= strength || alike < 0.97) return ink;
+  const limit = Math.min(1, (strength * 2) / restored);
+  return hue.map((value) => clamp(light + value * limit, 0, 255)) as Rgb;
+}
+
+/**
+ * A picture turned to read level, and the way back: photos of paper are rarely
+ * quite straight, which would spoil every measurement.
+ */
+function levelled(canvas: HTMLCanvasElement) {
+  const pixels = canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
+  const angle = skewOf(inkMap(pixels));
+  if (angle === 0) return { image: canvas, angle, back: (x: number, y: number) => [x, y] as const };
+
+  const turn = (angle * Math.PI) / 180;
+  const cos = Math.cos(turn);
+  const sin = Math.sin(turn);
+  const image = document.createElement("canvas");
+  image.width = Math.ceil(canvas.width * cos + canvas.height * Math.abs(sin));
+  image.height = Math.ceil(canvas.height * cos + canvas.width * Math.abs(sin));
+  const context = image.getContext("2d", { willReadFrequently: true })!;
+  // The corners turning leaves bare take the colour of the picture's own corner.
+  context.fillStyle = `rgb(${pixels.data[0]}, ${pixels.data[1]}, ${pixels.data[2]})`;
+  context.fillRect(0, 0, image.width, image.height);
+  context.translate(image.width / 2, image.height / 2);
+  context.rotate(-turn);
+  context.drawImage(canvas, -canvas.width / 2, -canvas.height / 2);
+  return {
+    image,
+    angle,
+    back: (x: number, y: number) =>
+      [
+        canvas.width / 2 + (x - image.width / 2) * cos - (y - image.height / 2) * sin,
+        canvas.height / 2 + (x - image.width / 2) * sin + (y - image.height / 2) * cos,
+      ] as const,
+  };
+}
+
+/** How far the background runs from a line before something else starts. */
+function clearance(pixels: Pixels, box: OcrBox, side: -1 | 1): number {
+  let least = Infinity;
+  for (const at of [0.3, 0.5, 0.7]) {
+    const y = clamp(Math.round(box.y0 + (box.y1 - box.y0) * at), 0, pixels.height - 1);
+    const edge = side < 0 ? box.x0 : box.x1 - 1;
+    let x = edge + side * Math.max(6, Math.round((box.y1 - box.y0) * 0.2));
+    let changes = 0;
+    while (x + side >= 0 && x + side < pixels.width && changes < 2) {
+      x += side;
+      // Compared with just behind, so a gradient doesn't count as an edge.
+      changes = distance(pixelAt(pixels, x, y), pixelAt(pixels, x - side * 3, y)) > 36 ? changes + 1 : 0;
+    }
+    least = Math.min(least, Math.abs(x - edge));
+  }
+  return least;
+}
+
+/**
+ * Which edge a block keeps when its words change, judged from what it lines up
+ * with: other lines on the page first, then the box it sits in.
+ */
+function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): BlockAlign {
+  const edges = (box: OcrBox) => ({ left: box.x0, center: (box.x0 + box.x1) / 2, right: box.x1 });
+  const box: OcrBox = {
+    x0: Math.min(...own.map((line) => line.box.x0)),
+    y0: Math.min(...own.map((line) => line.box.y0)),
+    x1: Math.max(...own.map((line) => line.box.x1)),
+    y1: Math.max(...own.map((line) => line.box.y1)),
+  };
+  const height = weightedMedian(own.map((line) => [line.box.y1 - line.box.y0, 1]));
+
+  if (own.length > 1) {
+    const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
+    const all = own.map((line) => edges(line.box));
+    const lefts = spread(all.map((line) => line.left));
+    const centers = spread(all.map((line) => line.center));
+    const rights = spread(all.map((line) => line.right));
+    if (lefts > height * 0.6) {
+      if (centers <= height * 0.8) return "center";
+      return rights <= height * 0.6 ? "right" : "left";
+    }
+    if (centers > height * 0.4 || rights > height) return "left";
+    // Lines of about one width say nothing, so judge the block as a whole.
+  }
+
+  const before = clearance(pixels, box, -1);
+  const after = clearance(pixels, box, 1);
+  // A label in a button sits in the middle of it.
+  if (before < height * 3 && after < height * 3 && Math.abs(before - after) <= height * 0.3 + (before + after) * 0.15) {
+    return "center";
+  }
+
+  const mine = edges(box);
+  const balanced = Math.abs(before - after) <= height * 0.3 + (before + after) * 0.1;
+  const votes = { left: 0, center: 0, right: 0 };
+  let loose = 0;
+  for (const other of others) {
+    const theirs = edges(other.box);
+    const off = (["left", "center", "right"] as const)
+      .map((edge) => [edge, Math.abs(theirs[edge] - mine[edge])] as const)
+      .sort((a, b) => a[1] - b[1]);
+    // Only an edge that matches clearly better than the others tells anything.
+    if (off[0][1] > height * 0.35 || off[1][1] <= off[0][1] + height * 0.15) continue;
+    // Centres agree by chance far more often than edges do, so unless this line
+    // sits centred itself, it takes two exact ones to say so.
+    if (off[0][0] !== "center" || balanced) votes[off[0][0]] += 1;
+    else if (off[0][1] <= height * 0.15) loose += 1;
+  }
+  if (loose >= 2) votes.center += loose;
+  const most = Math.max(votes.left, votes.center, votes.right);
+  if (most > 0) return votes.left === most ? "left" : votes.center === most ? "center" : "right";
+  if (balanced) return "center";
+  return after < before * 0.5 && after < height * 2 ? "right" : "left";
 }
 
 export type ReadProgress = (fraction: number, label: string) => void;
@@ -178,22 +349,28 @@ export async function readPicture(
   canvas: HTMLCanvasElement,
   pointsPerPixel: number,
   onProgress?: ReadProgress,
+  /** How many times larger `canvas` is than the picture itself. */
+  enlarged = 1,
 ): Promise<TextBlock[]> {
   onProgress?.(0, "Reading the words…");
-  const found = await recognizeLines(worker, canvas);
+  const level = levelled(canvas);
+  const { lines: found, leaders } = await recognizeLines(worker, level.image);
   if (found.length === 0) return [];
-  const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  const pixels: Pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  const context = level.image.getContext("2d", { willReadFrequently: true })!;
+  const pixels: Pixels = context.getImageData(0, 0, level.image.width, level.image.height);
 
   const lines: ReadLine[] = [];
   for (const line of found) {
     const { ink, paper } = colorsOf(pixels, line.box);
-    const words = line.words.flatMap((word) => inkWord(pixels, word.text, word.box, ink, paper) ?? []);
+    const boxes = wordBoxes(pixels, line.words, line.box, ink, paper);
+    const places = line.words.map((word, index) => ({ text: word.text, box: boxes?.[index] ?? word.box }));
+    const words = places.flatMap((word) => inkWord(pixels, word.text, word.box, ink, paper, boxes ? 0 : 2) ?? []);
     if (words.length === 0) continue;
     lines.push({
       ocr: line,
       ink,
       paper,
+      places,
       words,
       box: {
         x0: Math.min(...words.map((word) => word.left)),
@@ -206,7 +383,7 @@ export async function readPicture(
     });
   }
 
-  const matcher = createMatcher();
+  const matcher = createMatcher(enlarged);
   const toMatch = [...lines].sort((a, b) => b.ocr.text.length - a.ocr.text.length).slice(0, MAX_MATCHED_LINES);
   for (const [index, line] of toMatch.entries()) {
     onProgress?.(0.4 + (index / toMatch.length) * 0.6, `Matching fonts, line ${index + 1} of ${toMatch.length}…`);
@@ -229,28 +406,26 @@ export async function readPicture(
     line.match = match;
   }
 
-  const pageWidth = canvas.width * pointsPerPixel;
-  // A scan is rarely quite straight; long lines show by how much.
-  const slopes = lines
-    .filter((line) => line.box.x1 - line.box.x0 > (line.box.y1 - line.box.y0) * 8)
-    .map((line) => line.ocr.slope)
-    .sort((a, b) => a - b);
-  const tilt = clamp(slopes[slopes.length >> 1] ?? 0, -0.05, 0.05);
+  for (const line of lines) {
+    if (line.match) line.ink = trueInk(line, matcher.strength(line.match, line.words, enlarged));
+    line.ink = trueHue(pixels, line.box, line.ink, line.paper, Math.ceil(2 * enlarged));
+  }
+
   const byRaw = new Map<RawLine, ReadLine>();
   const raw = lines.flatMap((line): RawLine[] => {
     const { match } = line;
     if (!match) return [];
+    // All in the levelled picture, in points.
     const fontSize = match.fontSize * pointsPerPixel;
     const x = match.originX * pointsPerPixel;
     const endX = line.box.x1 * pointsPerPixel;
     const y = match.baseline * pointsPerPixel - fontSize;
-    const center = (x + endX) / 2;
     const entry: RawLine = {
       raw: line.ocr.text,
       x,
       y,
       endX,
-      level: y - tilt * center,
+      level: y,
       height: fontSize,
       fontSize,
       cy: y + fontSize / 2,
@@ -258,24 +433,41 @@ export async function readPicture(
       fontName: match.family.name,
       bold: match.weight === 700,
       italic: match.italic,
-      align:
-        Math.abs(center - pageWidth / 2) < pageWidth * 0.03 && endX - x < pageWidth * 0.8 && x > pageWidth * 0.1
-          ? "center"
-          : "left",
+      // Settled block by block once the lines are grouped.
+      align: "left",
     };
     byRaw.set(entry, line);
     return [entry];
   });
 
-  return groupParagraphs(raw, weightedMedianSize(raw)).flatMap((draft): TextBlock[] => {
+  const bodySize = weightedMedianSize(raw);
+  const drafts: ParagraphDraft[] = [];
+  for (const line of raw) {
+    // Any paragraph so far may be the one this carries on: columns interleave.
+    const fits = (draft: ParagraphDraft, align: BlockAlign) =>
+      canJoinParagraph({ align, lines: [{ ...draft.lines[draft.lines.length - 1], align }] }, { ...line, align }, bodySize);
+    const home = drafts.findLast((draft) => fits(draft, "left") || fits(draft, "center"));
+    if (home) home.lines.push(line);
+    else drafts.push({ lines: [line], align: line.align });
+  }
+
+  // Back to the picture as it is, still in points.
+  const place = (x: number, y: number) => {
+    const [px, py] = level.back(x / pointsPerPixel, y / pointsPerPixel);
+    return { x: px * pointsPerPixel, y: py * pointsPerPixel };
+  };
+
+  return drafts.flatMap((draft): TextBlock[] => {
     const text = joinParagraphLines(draft.lines);
     if (!text) return [];
     const read = draft.lines.map((line) => byRaw.get(line)!);
     const [first] = draft.lines;
     const last = draft.lines[draft.lines.length - 1];
     const fontSize = first.fontSize;
-    const x = Math.min(...draft.lines.map((line) => line.x));
-    const right = Math.max(...draft.lines.map((line) => line.endX));
+    const starts = draft.lines.map((line) => place(line.x, line.y + line.height));
+    const x = Math.min(...starts.map((start) => start.x));
+    const right = Math.max(...draft.lines.map((line, index) => starts[index].x + line.endX - line.x));
+    const y = starts[0].y - fontSize;
     const lineHeight =
       draft.lines.length > 1 ? clamp((last.y - first.y) / ((draft.lines.length - 1) * fontSize), 0.9, 2.25) : 1.2;
     const spacings = read.map((line) => line.match!.letterSpacing).sort((a, b) => a - b);
@@ -289,7 +481,7 @@ export async function readPicture(
       bold: first.bold,
       italic: first.italic,
       color: toHex(read[0].ink),
-      align: alignmentOf(draft.lines, pageWidth),
+      align: alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
       lineHeight: round(lineHeight),
     };
     return [
@@ -299,23 +491,43 @@ export async function readPicture(
         text,
         originalText: text,
         x: round(x),
-        y: round(first.y),
+        y: round(y),
         width: round(Math.max(4, right - x)),
-        height: round(Math.max(4, last.y + fontSize * 1.25 - first.y)),
+        height: round(Math.max(4, starts[starts.length - 1].y + fontSize * 0.25 - y)),
         background: toHex(read[0].paper),
         isNew: false,
         edited: false,
         ocr: true,
         original: { ...style },
+        angle: level.angle || undefined,
         lines: draft.lines.map((line, index) => {
-          const { box } = read[index];
+          const { box, places } = read[index];
+          const height = (box.y1 - box.y0) * pointsPerPixel;
+          const baseline = line.y + line.height;
+          const start = starts[index];
+          // Positions along the line, from where it starts.
+          const along = (at: number) => place(at * pointsPerPixel, baseline).x;
+          // Dots leading away from the line, on its row and close by.
+          const leader = leaders.find(
+            (dots) =>
+              dots.y1 > box.y0 &&
+              dots.y0 < box.y1 &&
+              ((dots.x0 >= box.x1 - 4 && dots.x0 - box.x1 <= (box.y1 - box.y0) * 2) ||
+                (dots.x1 <= box.x0 + 4 && box.x0 - dots.x1 <= (box.y1 - box.y0) * 2)),
+          );
           return {
             text: line.raw,
-            x: round(line.x),
-            baseline: round(line.y + line.height),
+            x: round(start.x),
+            baseline: round(start.y),
             width: round(line.endX - line.x),
-            top: round(box.y0 * pointsPerPixel),
-            height: round((box.y1 - box.y0) * pointsPerPixel),
+            top: round(start.y - (baseline - box.y0 * pointsPerPixel)),
+            height: round(height),
+            words: places.map((word) => ({
+              text: word.text,
+              x: round(along(word.box.x0)),
+              width: round((word.box.x1 - word.box.x0) * pointsPerPixel),
+            })),
+            leader: leader ? ([round(along(leader.x0)), round(along(leader.x1))] as [number, number]) : undefined,
           };
         }),
       },
@@ -340,6 +552,8 @@ export function drawBitmap(bitmap: ImageBitmap, scale: number, background = "#ff
   if (!context) throw new Error("Your browser couldn’t create a canvas for this picture.");
   context.fillStyle = background;
   context.fillRect(0, 0, canvas.width, canvas.height);
+  // The browser's quick default blurs enlarged lettering enough to lose words.
+  context.imageSmoothingQuality = "high";
   context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   return canvas;
 }
@@ -352,6 +566,12 @@ function pointsPerImagePixel(width: number, height: number): number {
 /** The picture shown in the editor: full quality, but kept to a sensible size. */
 export function displayImage(bitmap: ImageBitmap): string {
   return drawBitmap(bitmap, Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height))).toDataURL("image/jpeg", 0.92);
+}
+
+function smallPrint(canvas: HTMLCanvasElement) {
+  const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  const height = letterHeight(inkMap(context.getImageData(0, 0, canvas.width, canvas.height)));
+  return height > 0 && height < 14;
 }
 
 export async function analyzeImage(
@@ -369,16 +589,28 @@ export async function analyzeImage(
 
   // Recognition works best with lettering a few dozen pixels tall.
   const longest = Math.max(bitmap.width, bitmap.height);
-  const scale = longest > 3200 ? 3200 / longest : longest < 1400 ? 2 : 1;
-  const canvas = drawBitmap(bitmap, scale);
+  let scale = longest > 3200 ? 3200 / longest : longest < 1400 ? 2 : 1;
+  let canvas = drawBitmap(bitmap, scale);
+  // Small print in a large picture, as in a desktop screenshot, is read enlarged too.
+  if (scale === 1 && smallPrint(canvas)) {
+    scale = Math.min(2, 3200 / longest);
+    canvas = drawBitmap(bitmap, scale);
+  }
 
   onProgress?.(8, "Starting text recognition…");
+  let read = 12;
   const worker = await createOcrWorker((status, progress) => {
-    if (status === "recognizing text") onProgress?.(12 + Math.round(progress * 30), "Reading the words…");
+    if (status !== "recognizing text") return;
+    read = Math.max(read, 12 + Math.round(progress * 30));
+    onProgress?.(read, "Reading the words…");
   });
   try {
-    const blocks = await readPicture(worker, canvas, width / canvas.width, (fraction, label) =>
-      onProgress?.(12 + Math.round(fraction * 82), label),
+    const blocks = await readPicture(
+      worker,
+      canvas,
+      width / canvas.width,
+      (fraction, label) => onProgress?.(12 + Math.round(fraction * 82), label),
+      Math.max(1, scale),
     );
     const image = displayImage(bitmap);
     return {

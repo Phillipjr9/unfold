@@ -1,0 +1,478 @@
+"use client";
+
+/**
+ * Redraw the changed text of a picture. Words that stay as they were keep
+ * their own pixels, moved along if they have to be; only new words are typeset.
+ * The editor's preview and every export share this, so they agree.
+ */
+import type { DocumentFont } from "@/lib/fonts/document";
+import { placeLines, textBox } from "@/lib/fonts/layout";
+import { loadLibraryFace } from "@/lib/fonts/library";
+import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
+import { normalizeHexColor } from "@/lib/format";
+import type { PageState, TextBlock, TextLine } from "@/lib/types";
+import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
+
+/** A stretch of a changed block, in page points. */
+export type Placed = {
+  text: string;
+  /** Where the pen starts. */
+  x: number;
+  baseline: number;
+  width: number;
+  /** True for text still to be typeset; false where the picture's own pixels show it. */
+  typeset: boolean;
+};
+
+export type Composed = { resolved: ResolvedFont; placed: Placed[] };
+
+/** Canvas text doesn't wait for fonts, so load them before drawing. */
+export async function loadFonts(resolved: ResolvedFont, text: string): Promise<void> {
+  await Promise.all(
+    resolved.faces.map(async (face) => {
+      if (face.type === "library") await loadLibraryFace(face.family, face.weight, face.italic, text);
+      else if (face.type === "document") {
+        await document.fonts.load(`${resolved.italic ? "italic " : ""}${resolved.weight} 40px "${face.font.cssName}"`, text);
+      }
+    }),
+  );
+}
+
+export function canvasFont(resolved: ResolvedFont, size: number): string {
+  return `${resolved.italic ? "italic " : ""}${resolved.weight} ${size}px ${resolved.css}`;
+}
+
+type Extent = { advance: number; left: number; right: number };
+type Measure = (text: string) => Extent;
+
+/** Measurements in page points for a block's font, size and letter spacing. */
+function measurer(block: TextBlock, resolved: ResolvedFont): Measure {
+  const context = document.createElement("canvas").getContext("2d")!;
+  context.font = canvasFont(resolved, 100);
+  const unit = block.fontSize / 100;
+  const spacing = (block.letterSpacing ?? 0) * block.fontSize;
+  return (text) => {
+    const metrics = context.measureText(text);
+    const spaced = spacing * Math.max(0, [...text].length - 1);
+    return {
+      advance: metrics.width * unit + spaced,
+      left: (metrics.actualBoundingBoxLeft ?? 0) * unit,
+      right: (metrics.actualBoundingBoxRight ?? metrics.width) * unit + spaced,
+    };
+  };
+}
+
+const slopeOf = (block: TextBlock) => Math.tan(((block.angle ?? 0) * Math.PI) / 180);
+
+/** Draw typeset text on a canvas whose units are page points. */
+export function drawPlaced(context: CanvasRenderingContext2D, block: TextBlock, resolved: ResolvedFont, placed: Placed[]) {
+  const spacing = (block.letterSpacing ?? 0) * 100;
+  context.save();
+  context.fillStyle = block.color;
+  context.textBaseline = "alphabetic";
+  for (const piece of placed) {
+    if (!piece.typeset) continue;
+    context.save();
+    context.translate(piece.x, piece.baseline);
+    context.rotate(((block.angle ?? 0) * Math.PI) / 180);
+    context.scale(block.fontSize / 100, block.fontSize / 100);
+    context.font = canvasFont(resolved, 100);
+    context.fontKerning = "normal";
+    if (spacing === 0) {
+      context.fillText(piece.text, 0, 0);
+    } else {
+      let cursor = 0;
+      for (const char of piece.text) {
+        context.fillText(char, cursor, 0);
+        cursor += context.measureText(char).width + spacing;
+      }
+    }
+    context.restore();
+  }
+  context.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Planning: what to take out, what to move and what to typeset.
+// ---------------------------------------------------------------------------
+
+type Word = { text: string; x: number; width: number; line: number; index: number };
+type Token = { text: string; old: Word | null };
+type Move = { word: Word; line: TextLine; dx: number; dy: number };
+type Plan = { erase: EraseRegion[]; moves: Move[]; placed: Placed[] };
+
+function rgb(hex: string): Rgb {
+  const value = normalizeHexColor(hex, "#000000").slice(1);
+  return [parseInt(value.slice(0, 2), 16), parseInt(value.slice(2, 4), 16), parseInt(value.slice(4, 6), 16)];
+}
+
+/** Whether the printed words can be reused: same words, set the same way. */
+function asPrinted(block: TextBlock): boolean {
+  const printed = block.original;
+  return Boolean(
+    printed &&
+      !block.text.includes("\n") &&
+      block.lines?.every((line) => line.words?.length) &&
+      block.fontSize === printed.fontSize &&
+      block.fontFamily === printed.fontFamily &&
+      (block.fontName ?? "") === (printed.fontName ?? "") &&
+      (block.docFont ?? "") === (printed.docFont ?? "") &&
+      block.bold === printed.bold &&
+      block.italic === printed.italic &&
+      block.color === printed.color &&
+      block.align === printed.align &&
+      block.lineHeight === printed.lineHeight &&
+      (block.letterSpacing ?? 0) === (printed.letterSpacing ?? 0),
+  );
+}
+
+/** For each new word, the printed word it still is (longest common subsequence). */
+function stillPrinted(before: Word[], after: string[]): Array<Word | null> {
+  const table = Array.from({ length: before.length + 1 }, () => new Uint16Array(after.length + 1));
+  for (let i = before.length - 1; i >= 0; i -= 1) {
+    for (let j = after.length - 1; j >= 0; j -= 1) {
+      table[i][j] = before[i].text === after[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
+    }
+  }
+  const kept = new Array<Word | null>(after.length).fill(null);
+  for (let i = 0, j = 0; i < before.length && j < after.length; ) {
+    if (before[i].text === after[j]) kept[j++] = before[i++];
+    else if (table[i + 1][j] >= table[i][j + 1]) i += 1;
+    else j += 1;
+  }
+  return kept;
+}
+
+/** The block's words, divided again where hyphens broke them across lines. */
+function wordsOf(printed: Word[], text: string): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  for (let i = 0; i + 1 < printed.length; i += 1) {
+    const [head, tail] = [printed[i], printed[i + 1]];
+    if (head.line === tail.line || !/[-‐‑]$/.test(head.text) || !/^[a-zà-ÿ]/.test(tail.text)) continue;
+    const at = words.indexOf(head.text.slice(0, -1) + tail.text);
+    if (at >= 0) words.splice(at, 1, head.text, tail.text);
+  }
+  return words;
+}
+
+/** The new words, shared out among the printed lines. */
+function rowsOf(printed: Word[], lines: number, words: string[]): Token[][] {
+  const kept = stillPrinted(printed, words);
+  const rows: Token[][] = Array.from({ length: lines }, () => []);
+  for (let j = 0; j < words.length; ) {
+    const old = kept[j];
+    if (old) {
+      rows[old.line].push({ text: words[j], old });
+      j += 1;
+      continue;
+    }
+    // A stretch of new words takes over the lines of the ones it replaced.
+    let end = j;
+    while (end < words.length && !kept[end]) end += 1;
+    const after = j > 0 ? kept[j - 1]!.index : -1;
+    const before = end < words.length ? kept[end]!.index : printed.length;
+    const gone = before - after - 1;
+    for (let k = j; k < end; k += 1) {
+      const source = gone > 0 ? printed[after + 1 + Math.floor(((k - j) * gone) / (end - j))] : (printed[after] ?? printed[before]);
+      rows[source?.line ?? 0].push({ text: words[k], old: null });
+    }
+    j = end;
+  }
+  return rows;
+}
+
+const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1];
+
+/** How a changed block that keeps its style is put back together. */
+function replan(block: TextBlock, page: PageState, measure: Measure): Plan {
+  const lines = block.lines!;
+  const size = block.fontSize;
+  const slope = slopeOf(block);
+  const printed: Word[] = [];
+  lines.forEach((line, at) => {
+    for (const word of line.words!) printed.push({ ...word, line: at, index: printed.length });
+  });
+
+  const spaces = printed
+    .slice(1)
+    .flatMap((word, i) => (word.line === printed[i].line ? [word.x - printed[i].x - printed[i].width] : []))
+    .filter((space) => space > 0);
+  const space = median(spaces) ?? measure(" ").advance;
+  // The printed space after one word or before the next, so layout is unchanged where the words are.
+  const gap = (a: Token, b: Token) => {
+    const after = a.old && printed[a.old.index + 1];
+    if (a.old && after && after.line === a.old.line) return after.x - a.old.x - a.old.width;
+    const before = b.old && printed[b.old.index - 1];
+    if (b.old && before && before.line === b.old.line) return b.old.x - before.x - before.width;
+    return space;
+  };
+  const inkWidth = (token: Token) => {
+    if (token.old) return token.old.width;
+    const extent = measure(token.text);
+    return extent.left + extent.right;
+  };
+
+  const box = textBox(block, page);
+  const lineAt = (row: number): TextLine =>
+    lines[row] ?? {
+      text: "",
+      x: block.x,
+      width: block.width,
+      baseline: lines[lines.length - 1].baseline + (row - lines.length + 1) * size * block.lineHeight,
+    };
+  /** Where a row's ink starts and ends on the printed page. */
+  const extent = (row: number) => {
+    const words = lines[row]?.words;
+    return words
+      ? { from: words[0].x, to: words[words.length - 1].x + words[words.length - 1].width }
+      : { from: block.x, to: block.x + block.width };
+  };
+  const untouched = (tokens: Token[], row: number) => {
+    const words = lines[row]?.words;
+    return Boolean(words && tokens.length === words.length && tokens.every((t, i) => t.old?.line === row && t.old.text === words[i].text));
+  };
+  /** A row's words set in turn, against the edge the block keeps. */
+  const layout = (tokens: Token[], row: number) => {
+    // New words next to each other are set as one, with the font's own spacing.
+    const units: Token[] = [];
+    for (const token of tokens) {
+      const last = units[units.length - 1];
+      if (last && !last.old && !token.old) units[units.length - 1] = { text: `${last.text} ${token.text}`, old: null };
+      else units.push(token);
+    }
+    const widths = units.map(inkWidth);
+    const gaps = units.slice(1).map((token, i) => gap(units[i], token));
+    const total = widths.reduce((sum, width) => sum + width, 0) + gaps.reduce((sum, width) => sum + width, 0);
+    const { from, to } = extent(row);
+    const start = block.align === "right" ? to - total : block.align === "center" ? (from + to - total) / 2 : from;
+    return { units, widths, gaps, total, start };
+  };
+  const fits = (tokens: Token[], row: number) => {
+    if (tokens.length === 0 || untouched(tokens, row)) return true;
+    const { start, total } = layout(tokens, row);
+    return start >= box.x - 1 && start + total <= box.x + box.width + 1;
+  };
+
+  const rows = rowsOf(printed, lines.length, wordsOf(printed, block.text));
+  for (let row = 0; row < rows.length && row < 500; row += 1) {
+    while (rows[row].length > 1 && !fits(rows[row], row)) {
+      rows[row + 1] ??= [];
+      rows[row + 1].unshift(rows[row].pop()!);
+    }
+  }
+
+  const placed: Placed[] = [];
+  const moves: Move[] = [];
+  const stays = new Set<Word>();
+  const spans: Array<{ row: number; from: number; to: number }> = [];
+  const close = Math.max(0.75, size * 0.05);
+
+  rows.forEach((tokens, row) => {
+    const line = lineAt(row);
+    const level = (x: number, of: TextLine = line) => of.baseline + slope * (x - of.x);
+    if (untouched(tokens, row)) {
+      for (const token of tokens) stays.add(token.old!);
+      for (const token of tokens) {
+        placed.push({ text: token.text, x: token.old!.x, baseline: level(token.old!.x), width: token.old!.width, typeset: false });
+      }
+      return;
+    }
+    if (tokens.length === 0) return;
+    const { units, widths, gaps, total, start } = layout(tokens, row);
+    let from = start;
+
+    if (tokens.every((token) => !token.old)) {
+      // Nothing to keep, so set the line in one piece with the font's own spacing.
+      const text = tokens.map((token) => token.text).join(" ");
+      const { advance } = measure(text);
+      const printedAt = extent(row);
+      from =
+        block.align === "right"
+          ? printedAt.to - advance
+          : block.align === "center"
+            ? (printedAt.from + printedAt.to - advance) / 2
+            : line.x;
+      placed.push({ text, x: from, baseline: level(from), width: advance, typeset: true });
+    } else {
+      let cursor = start;
+      units.forEach((token, i) => {
+        const { old } = token;
+        if (old && old.line === row && Math.abs(cursor - old.x) <= close) {
+          stays.add(old);
+          cursor = old.x;
+          placed.push({ text: token.text, x: cursor, baseline: level(cursor), width: old.width, typeset: false });
+        } else if (old) {
+          moves.push({ word: old, line: lines[old.line], dx: cursor - old.x, dy: level(cursor) - level(old.x, lines[old.line]) });
+          placed.push({ text: token.text, x: cursor, baseline: level(cursor), width: old.width, typeset: false });
+        } else {
+          const x = cursor + measure(token.text).left;
+          placed.push({ text: token.text, x, baseline: level(x), width: measure(token.text).advance, typeset: true });
+        }
+        cursor += widths[i] + (gaps[i] ?? 0);
+      });
+    }
+    spans.push({ row, from, to: from + total });
+  });
+
+  const erase = erasing(block, stays);
+  // Dot leaders give way where a longer line now reaches into them.
+  for (const span of spans) {
+    const line = lines[span.row];
+    if (!line?.leader) continue;
+    const [first, last] = line.leader;
+    const before = extent(span.row);
+    const reach = size * 0.3;
+    const cover = (from: number, to: number) => erase.push({ ...region(block, line, from, to, 0, 0), dotted: true });
+    if (span.to > before.to && span.to + reach > first && first >= before.to - 1) cover(first - 1, Math.min(last + 1, span.to + reach));
+    if (span.from < before.from && span.from - reach < last && last <= before.from + 1) cover(Math.max(first - 1, span.from - reach), last + 1);
+  }
+  return { erase, moves, placed };
+}
+
+/** The box around part of a printed line, from `from` to `to` along it. */
+function region(block: TextBlock, line: TextLine, from: number, to: number, padLeft: number, padRight: number): EraseRegion {
+  const size = block.original?.fontSize ?? block.fontSize;
+  const pad = Math.max(0.75, size * 0.14);
+  const slope = slopeOf(block);
+  const ascent = line.top === undefined ? size * 0.95 : line.baseline - line.top;
+  const descent = (line.height ?? size * 1.25) - ascent;
+  const levels = [from, to].map((x) => line.baseline + slope * (x - line.x));
+  const top = Math.min(...levels) - ascent - pad;
+  return {
+    x: from - padLeft,
+    y: top,
+    width: to - from + padLeft + padRight,
+    height: Math.max(...levels) + descent + pad - top,
+    ink: rgb(block.original?.color ?? block.color),
+    paper: rgb(block.background),
+  };
+}
+
+/** Everything printed in the block, apart from the words that stay where they are. */
+function erasing(block: TextBlock, stays: Set<{ x: number; line: number }>): EraseRegion[] {
+  const size = block.original?.fontSize ?? block.fontSize;
+  const pad = Math.max(0.75, size * 0.14);
+  const slope = slopeOf(block);
+  const lines: TextLine[] = block.lines ?? [{ text: "", x: block.x, width: block.width, baseline: block.y + size }];
+  const staying = new Set([...stays].map((word) => `${word.line}:${word.x}`));
+  return lines.flatMap((line, row) => {
+    const words = line.words?.length ? line.words : [{ text: line.text, x: line.x, width: line.width }];
+    const regions: EraseRegion[] = [];
+    for (let i = 0; i < words.length; i += 1) {
+      if (staying.has(`${row}:${words[i].x}`)) continue;
+      // One box over neighbouring words, so none of their ink is blended in.
+      let end = i;
+      while (slope === 0 && end + 1 < words.length && !staying.has(`${row}:${words[end + 1].x}`)) end += 1;
+      const from = words[i].x;
+      const to = words[end].x + words[end].width;
+      // Padding stops short of a neighbour that stays.
+      const before = words[i - 1];
+      const after = words[end + 1];
+      const left = before && staying.has(`${row}:${before.x}`) ? Math.min(pad, Math.max(0, from - before.x - before.width) / 2) : pad;
+      const right = after && staying.has(`${row}:${after.x}`) ? Math.min(pad, Math.max(0, after.x - to) / 2) : pad;
+      regions.push(region(block, line, from, to, left, right));
+      i = end;
+    }
+    return regions;
+  });
+}
+
+/** A restyled block is taken out whole and typeset afresh. */
+function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
+  const value = block.text.trim();
+  const lines = value
+    ? placeLines(block, page, value, (text) => measure(text).advance, { ascent: 0.9, descent: 0.23 })
+    : [];
+  const slope = slopeOf(block);
+  const origin = block.lines?.[0]?.x ?? block.x;
+  return {
+    erase: erasing(block, new Set()),
+    moves: [],
+    placed: lines.map((line) => ({ ...line, baseline: line.baseline + slope * (line.x - origin), typeset: true })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Painting.
+// ---------------------------------------------------------------------------
+
+/** Ignore differences this small between a word and its background: grain. */
+const GRAIN = 14;
+
+/**
+ * Apply every changed block read from a picture to a canvas holding that
+ * picture, at any resolution. With `typeset` off, new text is left for the
+ * caller to draw and only the picture's own pixels are changed.
+ */
+export async function composePicture(
+  context: CanvasRenderingContext2D,
+  page: PageState,
+  fonts: DocumentFont[],
+  { typeset = true }: { typeset?: boolean } = {},
+): Promise<Map<string, Composed>> {
+  const changed = page.blocks.filter((block) => block.edited && !block.isNew && block.ocr);
+  const composed = new Map<string, Composed>();
+  const plans: Array<{ block: TextBlock; plan: Plan; resolved: ResolvedFont }> = [];
+  for (const block of changed) {
+    const value = block.text.trim();
+    const resolved = resolveFont(block, value, fonts);
+    await loadFonts(resolved, value || " ");
+    const measure = measurer(block, resolved);
+    const plan = asPrinted(block) ? replan(block, page, measure) : reset(block, page, measure);
+    plans.push({ block, plan, resolved });
+    composed.set(block.id, { resolved, placed: plan.placed });
+  }
+
+  const canvas = context.canvas;
+  const sx = canvas.width / page.width;
+  const sy = canvas.height / page.height;
+
+  // Lift the words that move before anything is painted over.
+  const lifted = plans.flatMap(({ block, plan }) =>
+    plan.moves.flatMap(({ word, line, dx, dy }) => {
+      const area = region(block, line, word.x, word.x + word.width, block.fontSize * 0.08, block.fontSize * 0.08);
+      const x = Math.max(0, Math.floor(area.x * sx));
+      const y = Math.max(0, Math.floor(area.y * sy));
+      const width = Math.min(canvas.width, Math.ceil((area.x + area.width) * sx)) - x;
+      const height = Math.min(canvas.height, Math.ceil((area.y + area.height) * sy)) - y;
+      if (width < 1 || height < 1) return [];
+      return [{ x, y, width, height, dx: Math.round(dx * sx), dy: Math.round(dy * sy), ink: context.getImageData(x, y, width, height) }];
+    }),
+  );
+
+  eraseRegions(
+    context,
+    plans
+      .flatMap(({ plan }) => plan.erase)
+      .map((area) => ({ ...area, x: area.x * sx, y: area.y * sy, width: area.width * sx, height: area.height * sy })),
+  );
+
+  // What each moved word added to its background, taken before any is put down.
+  const marks = lifted.map((word) => {
+    const bare = context.getImageData(word.x, word.y, word.width, word.height).data;
+    const added = new Int16Array(word.width * word.height * 3);
+    for (let i = 0; i < word.width * word.height; i += 1) {
+      const d = [0, 1, 2].map((c) => word.ink.data[i * 4 + c] - bare[i * 4 + c]);
+      if (Math.max(Math.abs(d[0]), Math.abs(d[1]), Math.abs(d[2])) > GRAIN) added.set(d, i * 3);
+    }
+    return added;
+  });
+  lifted.forEach((word, index) => {
+    const x = word.x + word.dx;
+    const y = word.y + word.dy;
+    if (x + word.width <= 0 || y + word.height <= 0 || x >= canvas.width || y >= canvas.height) return;
+    const target = context.getImageData(x, y, word.width, word.height);
+    for (let i = 0; i < word.width * word.height; i += 1) {
+      for (let c = 0; c < 3; c += 1) target.data[i * 4 + c] += marks[index][i * 3 + c];
+    }
+    context.putImageData(target, x, y);
+  });
+
+  if (typeset) {
+    context.save();
+    context.setTransform(sx, 0, 0, sy, 0, 0);
+    for (const { block, plan, resolved } of plans) drawPlaced(context, block, resolved, plan.placed);
+    context.restore();
+  }
+  return composed;
+}

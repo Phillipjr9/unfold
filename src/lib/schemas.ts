@@ -30,6 +30,7 @@ export const textBlockSchema = blockStyleSchema.extend({
   edited: z.boolean(),
   original: blockStyleSchema.nullable(),
   ocr: z.boolean().optional(),
+  angle: z.number().min(-15).max(15).optional(),
   lines: z
     .array(
       z.object({
@@ -39,6 +40,17 @@ export const textBlockSchema = blockStyleSchema.extend({
         width: z.number().min(0).max(20000),
         top: z.number().min(-2000).max(20000).optional(),
         height: z.number().min(0).max(20000).optional(),
+        words: z
+          .array(
+            z.object({
+              text: z.string().max(1000),
+              x: z.number().min(-2000).max(20000),
+              width: z.number().min(0).max(20000),
+            }),
+          )
+          .max(1000)
+          .optional(),
+        leader: z.tuple([z.number().min(-2000).max(20000), z.number().min(-2000).max(20000)]).optional(),
       }),
     )
     .max(5000)

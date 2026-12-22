@@ -46,7 +46,8 @@ export function weightedMedianSize(lines: RawLine[]): number {
   return entries[entries.length - 1].value;
 }
 
-function canJoinParagraph(
+/** Whether `line` carries on the paragraph so far. */
+export function canJoinParagraph(
   draft: ParagraphDraft,
   line: RawLine,
   bodySize: number,
