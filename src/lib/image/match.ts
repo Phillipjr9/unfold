@@ -84,8 +84,8 @@ function resample(word: InkWord, width: number, height: number): Float32Array {
 
 type Shape = { data: Float32Array; width: number };
 
-/** The usual width of a stroke crossed level, in pixels, with soft edges counted by their cover. */
-function strokeWidth(mask: Float32Array, width: number, height: number): number {
+/** The widths of strokes crossed level, in pixels, with soft edges counted by their cover. */
+export function strokeRuns(mask: Float32Array, width: number, height: number): number[] {
   const runs: number[] = [];
   for (let y = 0; y < height; y += 1) {
     let run = 0;
@@ -98,8 +98,13 @@ function strokeWidth(mask: Float32Array, width: number, height: number): number 
       }
     }
   }
-  return runs.sort((a, b) => a - b)[runs.length >> 1] ?? 0;
+  return runs;
 }
+
+const strokeWidth = (mask: Float32Array, width: number, height: number) => {
+  const runs = strokeRuns(mask, width, height).sort((a, b) => a - b);
+  return runs[runs.length >> 1] ?? 0;
+};
 
 function overlap(a: Float32Array, b: Float32Array): number {
   let both = 0;

@@ -11,6 +11,7 @@ import { resolveFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock, TextLine } from "@/lib/types";
 import type { Rgb } from "./erase";
+import { strokeRuns } from "./match";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -35,6 +36,8 @@ type Letter = {
   likeness: number;
   /** Its ink touched no other letter's. */
   whole: boolean;
+  /** The stroke width of the word it was cut from, in ems. */
+  stroke: number;
   block: string;
 };
 
@@ -613,6 +616,7 @@ function cutWord(patch: Patch, text: string, type: Type, size: number): Cut[] {
           paper,
           likeness: alike,
           whole: !cut[index],
+          stroke: 0,
         },
       },
     ];
@@ -653,6 +657,9 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
     const found = words.map((word, index) => {
       const patch = patchOf(region, { x, y }, at(word.x), angle, (word.width * sx) / Math.cos(angle), size);
       const cuts = cutWord(patch, word.text, type, size);
+      // One bold word in a sentence mustn't lend its comma or figures to the rest.
+      const runs = cuts.flatMap((cut) => strokeRuns(cut.letter.alpha, cut.letter.width, cut.letter.height).map((run) => run / cut.letter.res));
+      for (const cut of cuts) cut.letter.stroke = runs.length ? median(runs) / size : 0;
       const next = words[index + 1];
       if (next) source.spaces.push(((next.x - word.x - word.width) * sx) / size - type.spacing);
       return cuts;
@@ -758,11 +765,14 @@ export async function letteringFor(
   for (const source of lenders) {
     for (const letter of source.letters) pool.set(letter.char, [...(pool.get(letter.char) ?? []), letter]);
   }
+  const strokes = [...pool.values()].flat().map((letter) => letter.stroke).filter((stroke) => stroke > 0);
+  const usualStroke = strokes.length ? median(strokes) : 0;
   const worth = (letter: Letter) =>
     letter.likeness +
     (letter.block === block.id ? 0.35 : 0) +
     (letter.whole ? 0.3 : 0) -
-    Math.abs(Math.log(letter.size / size)) * 2;
+    Math.abs(Math.log(letter.size / size)) * 2 -
+    (usualStroke && letter.stroke && Math.abs(Math.log(letter.stroke / usualStroke)) > 0.22 ? 1 : 0);
   for (const letters of pool.values()) letters.sort((a, b) => worth(b) - worth(a));
 
   const printedHere = same.find((source) => source.letters[0]?.block === block.id)?.letters;
@@ -827,6 +837,7 @@ export async function letteringFor(
       paper,
       likeness: 1,
       whole: true,
+      stroke: 0,
       block: block.id,
     };
     drawn.set(char, letter);

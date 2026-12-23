@@ -465,14 +465,14 @@ function fromHex(color: string): Rgb {
 }
 
 /**
- * Sampling a rendered page pales thin strokes. Snap a sample to the colour the
- * page actually fills text with that it came from.
+ * Sampling a rendered page pales thin strokes. The fill colour the sample came
+ * from, if one of `used` is.
  */
-function filledWith(sampled: string, background: string, used: string[]): string {
+function filledWith(sampled: string, background: string, used: Iterable<string>): string | undefined {
   const ground = fromHex(background);
   const from = (color: Rgb) => [color.r - ground.r, color.g - ground.g, color.b - ground.b];
   const seen = from(fromHex(sampled));
-  let best = sampled;
+  let best: string | undefined;
   let least = 30;
   for (const candidate of used) {
     const full = from(fromHex(candidate));
@@ -491,19 +491,44 @@ function filledWith(sampled: string, background: string, used: string[]): string
   return best;
 }
 
-/** The colours the page's text is filled with. */
-function textColors(list: OperatorList, ops: PdfJs["OPS"]): string[] {
+/** The text a page shows, as one run of characters, and the colour each is filled with. */
+type Shown = { run: string; colors: string[]; used: Set<string> };
+
+const bare = (text: string) => text.normalize("NFKC").replace(/[\s\u00ad]+/g, "");
+
+function shownText(list: OperatorList, ops: PdfJs["OPS"]): Shown {
   let color = "#000000";
   const saved: string[] = [];
-  const used = new Set<string>();
+  const shown: Shown = { run: "", colors: [], used: new Set() };
   for (const [index, fn] of list.fnArray.entries()) {
     const args = list.argsArray[index] as unknown[];
     if (fn === ops.save || fn === ops.paintFormXObjectBegin) saved.push(color);
     else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) color = saved.pop() ?? color;
     else if (fn === ops.setFillRGBColor && /^#[0-9a-f]{6}$/i.test(String(args[0]))) color = String(args[0]).toLowerCase();
-    else if (fn === ops.showText) used.add(color);
+    else if (fn === ops.showText) {
+      shown.used.add(color);
+      for (const glyph of args[0] as Array<{ unicode?: string } | number | null>) {
+        if (typeof glyph !== "object" || !glyph?.unicode) continue;
+        const text = bare(glyph.unicode);
+        shown.run += text;
+        for (let i = 0; i < text.length; i += 1) shown.colors.push(color);
+      }
+    }
   }
-  return [...used];
+  return shown;
+}
+
+/** The colours the page draws these words in, wherever it shows them. */
+function coloursOf({ run, colors }: Shown, words: string): Set<string> {
+  const found = new Set<string>();
+  const text = bare(words);
+  if (!text) return found;
+  for (let at = run.indexOf(text); at >= 0; at = run.indexOf(text, at + text.length)) {
+    const tally = new Map<string, number>();
+    for (const color of colors.slice(at, at + text.length)) tally.set(color, (tally.get(color) ?? 0) + 1);
+    found.add([...tally].sort((a, b) => b[1] - a[1])[0][0]);
+  }
+  return found;
 }
 
 function readPixel(
@@ -686,7 +711,7 @@ function blocksFromParagraphs(
   canvasHeight: number,
   renderScale: number,
   printed: PrintedWidths,
-  inks: string[],
+  shown: Shown,
 ): TextBlock[] {
   const blocks: TextBlock[] = [];
   const all = drafts.flatMap((draft) => draft.lines);
@@ -742,7 +767,14 @@ function blocksFromParagraphs(
       { x: left, y: top, width, height },
       renderScale,
     );
-    colors.color = filledWith(colors.color, colors.background, inks);
+    // Near-black and black pale to much the same sample, so ask what these
+    // very words are filled with before looking at every colour on the page.
+    const longest = lines.reduce((a, b) => (b.raw.length > a.raw.length ? b : a));
+    const own = coloursOf(shown, longest.raw);
+    colors.color =
+      filledWith(colors.color, colors.background, own) ??
+      filledWith(colors.color, colors.background, shown.used) ??
+      colors.color;
 
     const id = newId("blk");
     // Justified text spreads its words, so its widths say nothing about tracking.
@@ -904,7 +936,7 @@ async function analyzePage(
     canvas.height,
     renderScale,
     printed,
-    textColors(operators, pdfjs.OPS),
+    shownText(operators, pdfjs.OPS),
   );
 
   const image = canvas.toDataURL("image/jpeg", 0.9);
