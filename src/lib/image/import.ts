@@ -8,6 +8,7 @@ import type { Worker } from "tesseract.js";
 import { clamp, newId } from "@/lib/format";
 import {
   canJoinParagraph,
+  isFigure,
   joinParagraphLines,
   weightedMedianSize,
   type ParagraphDraft,
@@ -135,8 +136,9 @@ function inkWord(pixels: Pixels, text: string, box: OcrBox, ink: Rgb, paper: Rgb
 }
 
 /**
- * Documents use few fonts. Lines of one size and colour share the face that
- * suits them best as a group, unless a line clearly prefers its own.
+ * Documents use few fonts. Lines of one size and colour share as few faces as
+ * will suit them all, so a paragraph isn't set in look-alikes that differ from
+ * one line to the next.
  */
 function settleFonts(lines: ReadLine[]): void {
   const size = (line: ReadLine) => line.ranked[0].fontSize;
@@ -144,27 +146,37 @@ function settleFonts(lines: ReadLine[]): void {
   const groups: ReadLine[][] = [];
   for (const line of [...ranked].sort((a, b) => b.ocr.text.length - a.ocr.text.length)) {
     const group = groups.find(
-      ([lead]) => Math.abs(size(line) / size(lead) - 1) < 0.12 && distance(line.ink, lead.ink) < 90,
+      // Each face makes its own estimate of the size, so allow for that.
+      ([lead]) => Math.abs(size(line) / size(lead) - 1) < 0.2 && distance(line.ink, lead.ink) < 90,
     );
     if (group) group.push(line);
     else groups.push([line]);
   }
 
+  // A face suits a line when it does nearly as well as the line's best. The
+  // shorter the line, the less its own shape says, but a change of weight or
+  // slant has to be all but a tie.
+  const suits = (line: ReadLine, match: FaceMatch) => {
+    const [best] = line.ranked;
+    const sameStyle = match.weight === best.weight && match.italic === best.italic;
+    return best.score - match.score < (sameStyle ? 0.04 + 0.4 / Math.max(4, line.ocr.text.length) : 0.02);
+  };
   for (const group of groups) {
-    const totals = new Map<string, number>();
-    for (const line of group) {
-      const best = line.ranked[0].score;
-      for (const match of line.ranked.slice(0, 16)) {
-        const weight = line.ocr.text.length * Math.max(0, 1 - (best - match.score) / 0.12);
-        totals.set(faceKey(match), (totals.get(faceKey(match)) ?? 0) + weight);
+    for (let left = group; left.length > 0; ) {
+      const totals = new Map<string, number>();
+      for (const line of left) {
+        for (const match of line.ranked.slice(0, 16).filter((each) => suits(line, each))) {
+          const weight = line.ocr.text.length * Math.max(0.1, 1 - (line.ranked[0].score - match.score) / 0.12);
+          totals.set(faceKey(match), (totals.get(faceKey(match)) ?? 0) + weight);
+        }
       }
-    }
-    const shared = [...totals].sort((a, b) => b[1] - a[1])[0]?.[0];
-    for (const line of group) {
-      const agreed = line.ranked.find((match) => faceKey(match) === shared);
-      // The shorter the line, the less its own shape says.
-      const margin = 0.04 + 0.4 / Math.max(4, line.ocr.text.length);
-      line.match = agreed && line.ranked[0].score - agreed.score < margin ? agreed : line.ranked[0];
+      const shared = [...totals].sort((a, b) => b[1] - a[1])[0][0];
+      left = left.filter((line) => {
+        const agreed = line.ranked.slice(0, 16).find((match) => faceKey(match) === shared);
+        if (!agreed || !suits(line, agreed)) return true;
+        line.match = agreed;
+        return false;
+      });
     }
   }
 
@@ -322,8 +334,14 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
   const balanced = Math.abs(before - after) <= height * 0.3 + (before + after) * 0.1;
   const votes = { left: 0, center: 0, right: 0 };
   let loose = 0;
+  // Figures of one width share both edges, and so does their heading.
+  let column = false;
   for (const other of others) {
     const theirs = edges(other.box);
+    const flush = (edge: "left" | "right") => Math.abs(theirs[edge] - mine[edge]) <= height * 0.2;
+    if (own.length === 1 && flush("right") && (isFigure(own[0].ocr.text) || (flush("left") && isFigure(other.ocr.text)))) {
+      column = true;
+    }
     const off = (["left", "center", "right"] as const)
       .map((edge) => [edge, Math.abs(theirs[edge] - mine[edge])] as const)
       .sort((a, b) => a[1] - b[1]);
@@ -335,6 +353,7 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
     else if (off[0][1] <= height * 0.15) loose += 1;
   }
   if (loose >= 2) votes.center += loose;
+  if (column && votes.left === 0 && box.x0 > pixels.width * 0.45) return "right";
   const most = Math.max(votes.left, votes.center, votes.right);
   if (most > 0) return votes.left === most ? "left" : votes.center === most ? "center" : "right";
   if (balanced) return "center";

@@ -67,6 +67,9 @@ export type Lettering = {
   missing(text: string): string[];
 };
 
+/** Font size in picture pixels below which letters aren't cut out and used again. */
+const SMALLEST_REUSED = 18;
+
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
 const middle = (colors: Rgb[]): Rgb => [0, 1, 2].map((c) => median(colors.map((color) => color[c]))) as Rgb;
@@ -702,6 +705,9 @@ export async function letteringFor(
   if (!type) return null;
   const canvas = context.canvas;
   const size = (block.fontSize * canvas.height) / page.height;
+  // Lettering this small loses its dots and fine strokes when cut apart, and its
+  // spacing when set letter by letter. Type in the matched font reads truer.
+  if (size < SMALLEST_REUSED) return null;
 
   let known = harvested.get(picture);
   if (!known) harvested.set(picture, (known = new Map()));

@@ -365,12 +365,19 @@ function region(block: TextBlock, line: TextLine, from: number, to: number, padL
   const ascent = line.top === undefined ? size * 0.95 : line.baseline - line.top;
   const descent = (line.height ?? size * 1.25) - ascent;
   const levels = [from, to].map((x) => line.baseline + slope * (x - line.x));
-  const top = Math.min(...levels) - ascent - pad;
+  let top = Math.min(...levels) - ascent - pad;
+  let bottom = Math.max(...levels) + descent + pad;
+  // In tightly set text the padding would clip the letters of the next line.
+  for (const other of slope === 0 ? (block.lines ?? []) : []) {
+    if (other.top === undefined || other.height === undefined) continue;
+    if (other.baseline < line.baseline) top = Math.max(top, Math.min(other.top + other.height + 0.5, line.baseline - ascent));
+    if (other.baseline > line.baseline) bottom = Math.min(bottom, Math.max(other.top - 0.5, line.baseline + descent));
+  }
   return {
     x: from - padLeft,
     y: top,
     width: to - from + padLeft + padRight,
-    height: Math.max(...levels) + descent + pad - top,
+    height: bottom - top,
     ink: rgb(block.original?.color ?? block.color),
     paper: rgb(block.background),
   };

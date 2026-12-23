@@ -53,13 +53,33 @@ function toGap(context: CanvasRenderingContext2D, x: number, y: number, height: 
   return x;
 }
 
+/** How far compression can leave a faint halo outside lettering, in pixels. */
+const HALO = 3;
+
+/** Whether a strip holds only a few faint marks on the background: a halo, not something of its own. */
+function hasHalo(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, paper: Rgb): boolean {
+  const data = context.getImageData(x, y, width, height).data;
+  let most = 0;
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const off = distance([data[i], data[i + 1], data[i + 2]], paper);
+    most = Math.max(most, off);
+    sum += off;
+  }
+  return most > 24 && most <= 96 && sum / (width * height) < 14;
+}
+
 export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRegion[]): void {
   const canvas = context.canvas;
   for (const region of regions) {
     let x0 = Math.max(0, Math.floor(region.x));
-    const y0 = Math.max(0, Math.floor(region.y));
+    let y0 = Math.max(0, Math.floor(region.y));
     let x1 = Math.min(canvas.width, Math.ceil(region.x + region.width));
-    const y1 = Math.min(canvas.height, Math.ceil(region.y + region.height));
+    let y1 = Math.min(canvas.height, Math.ceil(region.y + region.height));
+    if (x1 > x0 && y1 > y0) {
+      for (let step = 0; step < HALO && y0 > 0 && hasHalo(context, x0, y0 - 1, x1 - x0, 1, region.paper); step += 1) y0 -= 1;
+      for (let step = 0; step < HALO && y1 < canvas.height && hasHalo(context, x0, y1, x1 - x0, 1, region.paper); step += 1) y1 += 1;
+    }
     if (region.dotted && x1 > x0 && y1 > y0) {
       x0 = toGap(context, x0, y0, y1 - y0, -1, region.paper);
       x1 = toGap(context, x1 - 1, y0, y1 - y0, 1, region.paper) + 1;

@@ -84,6 +84,23 @@ function resample(word: InkWord, width: number, height: number): Float32Array {
 
 type Shape = { data: Float32Array; width: number };
 
+/** The usual width of a stroke crossed level, in pixels, with soft edges counted by their cover. */
+function strokeWidth(mask: Float32Array, width: number, height: number): number {
+  const runs: number[] = [];
+  for (let y = 0; y < height; y += 1) {
+    let run = 0;
+    for (let x = 0; x <= width; x += 1) {
+      const value = x < width ? mask[y * width + x] : 0;
+      if (value > 0.1) run += value;
+      else if (run > 0) {
+        runs.push(run);
+        run = 0;
+      }
+    }
+  }
+  return runs.sort((a, b) => a - b)[runs.length >> 1] ?? 0;
+}
+
 function overlap(a: Float32Array, b: Float32Array): number {
   let both = 0;
   let either = 0;
@@ -154,9 +171,16 @@ class Matcher {
     view.drawImage(this.small, 0, 0, this.large.width, this.large.height);
     const { width, height } = this.large;
     const pixels = view.getImageData(0, 0, width, height).data;
-    let strongest = 0;
-    for (let i = 3; i < pixels.length; i += 4) strongest = Math.max(strongest, pixels[i]);
-    if (strongest === 0) return null;
+    // Full strength is judged as for the picture's ink: by the strongest pixels
+    // and those near them, not the single darkest. Small lettering has few solid
+    // pixels, and judging the two differently makes the picture's look bold.
+    const inked: number[] = [];
+    for (let i = 3; i < pixels.length; i += 4) inked.push(pixels[i]);
+    inked.sort((a, b) => b - a);
+    const near = inked[Math.floor(inked.length * 0.01)] * 0.85;
+    const solid = inked.filter((alpha) => alpha >= near);
+    const strongest = solid.reduce((sum, alpha) => sum + alpha, 0) / solid.length;
+    if (!strongest) return null;
 
     let left = width;
     let right = -1;
@@ -200,9 +224,14 @@ class Matcher {
       const shape = this.shapeOf(word);
       const native = word.height / this.enlarged;
       let drawn: Float32Array;
+      // Blur and stretching hide a little extra weight, so in small lettering strokes are measured too.
+      let heaviness = 0;
       if (native < SMALL) {
         const printed = this.sketch(font, word.text, (native / inkHeight) * 100);
         if (!printed) continue;
+        const own = strokeWidth(word.mask, word.width, word.height);
+        const its = strokeWidth(printed.mask, printed.width, printed.height);
+        if (own && its) heaviness = Math.abs(Math.log((own * printed.height) / (its * word.height)));
         drawn = resample(printed, shape.width, SHAPE_HEIGHT);
       } else {
         context.clearRect(0, 0, MAX_SHAPE_WIDTH, SHAPE_HEIGHT);
@@ -216,7 +245,7 @@ class Matcher {
 
       // Stretching to fit hides proportions, so weigh those separately.
       const ratio = Math.abs(Math.log(inkWidth / inkHeight / (word.width / word.height)));
-      const value = overlap(shape.data, blur(drawn, shape.width, SHAPE_HEIGHT)) * Math.exp(-1.6 * ratio);
+      const value = overlap(shape.data, blur(drawn, shape.width, SHAPE_HEIGHT)) * Math.exp(-1.6 * ratio - 0.3 * heaviness);
       total += value * word.text.length;
       weights += word.text.length;
 
