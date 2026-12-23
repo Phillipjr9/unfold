@@ -64,8 +64,8 @@ export type Lettering = {
   measure(text: string): { advance: number; left: number; right: number };
   /** Clear space between words, in picture pixels. */
   space: number;
-  /** Paint `text` with its pen at (x, baseline), running `angle` degrees below level. */
-  paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number): void;
+  /** Paint `text` with its pen at (x, baseline), running `angle` degrees below level, in `color` if it has its own. */
+  paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number, color?: string): void;
   /** The characters of `text` the picture doesn't have in this style. */
   missing(text: string): string[];
 };
@@ -318,6 +318,38 @@ function fitTo(type: Type, letters: Letter[]): Fit {
 // Cutting letters out of the picture.
 // ---------------------------------------------------------------------------
 
+/**
+ * The four pixels round a point `f` past the second, weighted to keep edges
+ * sharp: turning lettering level and back by plain blending smears it.
+ */
+function cubic(f: number): [number, number, number, number] {
+  const g = f * f;
+  return [(-f * g + 2 * g - f) / 2, (3 * f * g - 5 * g + 2) / 2, (-3 * f * g + 4 * g + f) / 2, (f * g - g) / 2];
+}
+
+/** `value(i, j)` read at (x, y), no darker or lighter than the four pixels nearest. */
+function sharp(x: number, y: number, value: (i: number, j: number) => number): number {
+  const left = Math.floor(x);
+  const top = Math.floor(y);
+  const across = cubic(x - left);
+  const down = cubic(y - top);
+  let sum = 0;
+  let low = Infinity;
+  let high = -Infinity;
+  for (let j = 0; j < 4; j += 1) {
+    for (let i = 0; i < 4; i += 1) {
+      const found = value(left + i - 1, top + j - 1);
+      sum += found * across[i] * down[j];
+      if (i === 1 || i === 2) {
+        if (j !== 1 && j !== 2) continue;
+        low = Math.min(low, found);
+        high = Math.max(high, found);
+      }
+    }
+  }
+  return Math.min(high, Math.max(low, sum));
+}
+
 /** A word's part of the picture, turned level, with the baseline at row `asc`. */
 type Patch = { data: Float32Array; width: number; height: number; res: number; pad: number; asc: number };
 
@@ -353,15 +385,7 @@ function patchOf(
       const t = (j + 0.5) / res - asc;
       const x = start.x + s * cos - t * sin - origin.x - 0.5;
       const y = start.y + s * sin + t * cos - origin.y - 0.5;
-      const left = Math.floor(x);
-      const top = Math.floor(y);
-      const fx = x - left;
-      const fy = y - top;
-      const corners = [at(left, top), at(left + 1, top), at(left, top + 1), at(left + 1, top + 1)];
-      const weights = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy];
-      for (let c = 0; c < 3; c += 1) {
-        for (let k = 0; k < 4; k += 1) data[out + c] += region.data[corners[k] + c] * weights[k];
-      }
+      for (let c = 0; c < 3; c += 1) data[out + c] = sharp(x, y, (a, b) => region.data[at(a, b) + c]);
     }
   }
   return { data, width, height, res, pad, asc };
@@ -651,9 +675,12 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
   const source: Source = { type, size, letters: [], pairs: [], spaces: [], sits: [] };
   if (size < 7) return source; // too small to tell letters apart
 
-  for (const line of block.lines ?? []) {
+  const lines = block.lines ?? [];
+  for (const [row, line] of lines.entries()) {
     const words = line.words ?? [];
     if (words.length === 0) continue;
+    // The spaces of a justified line were stretched, so they aren't the usual ones.
+    const stretched = block.justified && row < lines.length - 1;
     const at = (x: number) => ({ x: x * sx, y: (line.baseline + Math.tan(angle) * (x - line.x)) * sy });
     const end = words[words.length - 1].x + words[words.length - 1].width;
     const corners = [at(words[0].x), at(end)];
@@ -672,7 +699,7 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
       const runs = cuts.flatMap((cut) => strokeRuns(cut.letter.alpha, cut.letter.width, cut.letter.height).map((run) => run / cut.letter.res));
       for (const cut of cuts) cut.letter.stroke = runs.length ? median(runs) / size : 0;
       const next = words[index + 1];
-      if (next) source.spaces.push(((next.x - word.x - word.width) * sx) / size - type.spacing);
+      if (next && !stretched) source.spaces.push(((next.x - word.x - word.width) * sx) / size - type.spacing);
       return cuts;
     });
 
@@ -931,10 +958,10 @@ export async function letteringFor(
     },
     space,
     missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !found(char)))],
-    paint: (target, text, x, baseline, turned) => {
+    paint: (target, text, x, baseline, turned, color) => {
       const angle = (turned * Math.PI) / 180;
       const level = block.isNew ? baseline : settled(x, baseline, angle);
-      for (const item of compose(text).set) paintLetter(target, item, x, level, angle, ink);
+      for (const item of compose(text).set) paintLetter(target, item, x, level, angle, color ? rgb(color) : ink);
     },
   };
 }
@@ -970,6 +997,12 @@ function paintLetter(context: CanvasRenderingContext2D, { letter, x, top, scale 
     const dy = py - originY;
     const u = ((dx * cos + dy * sin) / scale) * letter.res - 0.5;
     const v = ((-dx * sin + dy * cos) / scale) * letter.res - 0.5;
+    if (angle !== 0) {
+      const inside = (a: number, b: number) => a >= 0 && b >= 0 && a < letter.width && b < letter.height;
+      out[0] += sharp(u, v, (a, b) => (inside(a, b) ? letter.alpha[b * letter.width + a] : 0));
+      for (let c = 0; c < 3; c += 1) out[c + 1] += sharp(u, v, (a, b) => (inside(a, b) ? letter.delta[(b * letter.width + a) * 3 + c] : 0));
+      return;
+    }
     const u0 = Math.floor(u);
     const v0 = Math.floor(v);
     for (let j = 0; j < 2; j += 1) {
@@ -985,7 +1018,8 @@ function paintLetter(context: CanvasRenderingContext2D, { letter, x, top, scale 
     }
   };
   // Shrinking takes several readings per pixel, so thin strokes don't break up.
-  const steps = scale / letter.res < 0.75 ? 2 : 1;
+  // A bitmap made finer for a tilted line holds nothing that needs it.
+  const steps = scale / letter.res < (angle !== 0 ? 0.4 : 0.75) ? 2 : 1;
   const values: Array<number[]> = [];
   for (let j = 0; j < height; j += 1) {
     for (let i = 0; i < width; i += 1) {

@@ -3,7 +3,7 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout, type Rect } from "@/lib/fonts/layout";
+import { barsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout, type Rect } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
@@ -103,7 +103,7 @@ async function pageImage(
   index: number,
   /** Where the PDF's own changed words are. */
   covers: Array<Rect & { color: string }>,
-): Promise<{ bytes: ArrayBuffer; composed: Map<string, Composed> }> {
+): Promise<{ bytes: ArrayBuffer; png?: boolean; composed: Map<string, Composed> }> {
   const rendered = input.images[page.sourcePageIndex as number];
   if (!rendered) {
     throw new Error(`The background for page ${index + 1} isn’t ready yet. Give it a second and try again.`);
@@ -122,6 +122,9 @@ async function pageImage(
   } else if (input.source && (added || changed.some((block) => block.ocr))) {
     // Scans are only previewed at screen resolution.
     canvas = await renderScanPage(input.source, page.sourcePageIndex as number);
+  } else if (input.source && !picture) {
+    // What isn't retyped is seen in this picture, so it is drawn finely enough to print.
+    canvas = await renderScanPage(input.source, page.sourcePageIndex as number, 3600, 4);
   }
   if (!canvas && changed.length === 0 && !added) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
 
@@ -130,7 +133,11 @@ async function pageImage(
   paintCovers(context, page, covers);
   // Words that stay are in the image; new ones are set as PDF text on top.
   const composed = await composePicture(context, page, input.fonts ?? [], { typeset: false });
-  return { bytes: await dataUrlBytes(canvas.toDataURL("image/jpeg", 0.95)), composed };
+  const jpeg = canvas.toDataURL("image/jpeg", 0.95);
+  // A page of flat colour and type is exact as PNG and no bigger; a photograph isn't.
+  const png = picture ? undefined : canvas.toDataURL("image/png");
+  const exact = png !== undefined && png.length < jpeg.length * 1.2;
+  return { bytes: await dataUrlBytes(exact ? png : jpeg), png: exact, composed };
 }
 
 /** Set the new words of a block read from a picture, where the picture has them. */
@@ -155,7 +162,7 @@ async function drawComposedText(
       size,
       spacing,
       angle: block.angle,
-      color: unit(block.color),
+      color: unit(piece.color ?? block.color),
       squeeze: !piece.typeset && natural > 0 ? clamp(piece.width / natural, 0.2, 5) : 1,
       invisible: !piece.typeset,
     });
@@ -226,13 +233,15 @@ type SetText = Awaited<ReturnType<typeof setText>>;
 /** Write a block set by `setText`. */
 async function drawText(writer: PdfTextWriter, pdfPage: PDFPage, block: TextBlock, set: SetText): Promise<void> {
   for (const line of set.layout.lines) {
+    for (const bar of barsOf(line, set.size, "under")) writer.fill(pdfPage, bar, unit(bar.color));
     for (const piece of piecesOf(line, set.measure)) {
       await writer.draw(pdfPage, prepare(piece.text, set.faces).runs, piece.x, line.baseline, {
         size: set.size,
         spacing: set.spacing,
-        color: unit(block.color),
+        color: unit(line.mark?.color ?? block.color),
       });
     }
+    for (const bar of barsOf(line, set.size, "over")) writer.fill(pdfPage, bar, unit(bar.color));
   }
 }
 
@@ -289,7 +298,7 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
       );
       const background = await pageImage(input, page, index, covers);
       composed = background.composed;
-      const image = await output.embedJpg(background.bytes);
+      const image = await (background.png ? output.embedPng(background.bytes) : output.embedJpg(background.bytes));
       pdfPage.drawImage(image, { x: 0, y: 0, width: page.width, height: page.height });
     }
 

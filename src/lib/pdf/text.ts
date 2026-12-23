@@ -266,6 +266,11 @@ export class PdfTextWriter {
     return chain;
   }
 
+  /** Fill a box measured from the top left. */
+  fill(page: PDFPage, box: { x: number; y: number; width: number; height: number }, color: [number, number, number]): void {
+    page.drawRectangle({ ...box, y: page.getHeight() - box.y - box.height, color: this.pdfLib.rgb(...color) });
+  }
+
   /** Write runs from `x` along the baseline, both measured from the top left. */
   async draw(page: PDFPage, runs: Run[], x: number, baseline: number, style: TextStyle): Promise<void> {
     const lib = this.pdfLib;

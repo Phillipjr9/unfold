@@ -3,7 +3,7 @@
  * on screen is what comes out.
  */
 import { clamp, coverBleed } from "@/lib/format";
-import type { PageState, TextBlock, TextLine } from "@/lib/types";
+import type { PageState, TextBlock, TextLine, TextRule } from "@/lib/types";
 
 /**
  * Whether each printed line of a block stands by itself, as a heading or the
@@ -108,7 +108,14 @@ export type PlacedLine = {
   spread?: number;
   /** Last line of its paragraph. */
   ends?: boolean;
+  /** Which word of the block's text it starts with. */
+  word?: number;
+  /** A colour, underlines or highlights of its own. */
+  mark?: Mark;
 };
+
+/** How printed words were dressed, apart from their font. */
+export type Mark = { color?: string; rules: Array<Omit<TextRule, "from" | "to">> };
 
 /** Wrap and align a changed block's text, measured with its real font. */
 export function placeLines(
@@ -124,12 +131,28 @@ export function placeLines(
     const lines = wrapText(paragraph, box.width, measure);
     return lines.map((value, index) => ({ value, ends: index === lines.length - 1 }));
   });
+  let word = 0;
   return wrapped.map(({ value, ends }, index) => {
     const width = measure(value);
     const spare = box.width - width;
     const offset = block.align === "center" ? spare / 2 : block.align === "right" ? spare : 0;
-    return { text: value, x: box.x + offset, baseline: first + index * block.fontSize * block.lineHeight, width, ends };
+    const from = word;
+    word += value.match(/\S+/g)?.length ?? 0;
+    return { text: value, x: box.x + offset, baseline: first + index * block.fontSize * block.lineHeight, width, ends, word: from };
   });
+}
+
+/** A line's highlights (`under` the letters) or underlines and strikes (`over` them), as boxes. */
+export function barsOf(line: PlacedLine, size: number, layer: "under" | "over") {
+  return (line.mark?.rules ?? [])
+    .filter((rule) => (rule.bottom - rule.top > 0.4) === (layer === "under"))
+    .map((rule) => ({
+      x: line.x,
+      y: line.baseline + rule.top * size,
+      width: line.width,
+      height: (rule.bottom - rule.top) * size,
+      color: rule.color,
+    }));
 }
 
 /** A line as the runs to draw: one per word where its spaces are stretched. */
@@ -182,8 +205,8 @@ const join = (tokens: Token[]) => tokens.map((token, index) => (index ? token.sp
  * The printed words and the line each starts on, joined the way the block's
  * text was: a word hyphenated over two lines is one word.
  */
-function printedWords(lines: TextLine[]): { words: Array<{ text: string; line: number }>; split: Set<number> } {
-  const words: Array<{ text: string; line: number }> = [];
+function printedWords(lines: TextLine[]): { words: Array<{ text: string; line: number; at: number }>; split: Set<number> } {
+  const words: Array<{ text: string; line: number; at: number }> = [];
   const split = new Set<number>();
   for (const [line, printed] of lines.entries()) {
     for (const [index, text] of (printed.text.match(/\S+/g) ?? []).entries()) {
@@ -192,7 +215,7 @@ function printedWords(lines: TextLine[]): { words: Array<{ text: string; line: n
         last.text = `${last.text.slice(0, -1)}${text}`;
         split.add(line);
       } else {
-        words.push({ text, line });
+        words.push({ text, line, at: index });
       }
     }
   }
@@ -238,6 +261,88 @@ function placesIn(before: string[], after: string[]) {
   return { places, matched };
 }
 
+/** The colour, underlines and highlights of one printed word. */
+function markOf(line: TextLine, index: number, measure: (value: string) => number): Mark | undefined {
+  const found = [...line.text.matchAll(/\S+/g)][index];
+  if (!found) return undefined;
+  // Where its middle is: known for a picture, otherwise found by measuring and fitted to the line.
+  const read = line.words?.[index];
+  const x =
+    read?.text === found[0]
+      ? read.x + read.width / 2
+      : line.x + (line.width * (measure(line.text.slice(0, found.index)) + measure(found[0]) / 2)) / (measure(line.text) || 1);
+  const rules = (line.rules ?? []).flatMap(({ from, to, ...rule }) => (x > from && x < to ? [rule] : []));
+  const color = line.tints?.find((tint) => tint.word === index)?.color;
+  return color || rules.length ? { color, rules } : undefined;
+}
+
+/**
+ * How each word of a block's new text is dressed, going by the printed words it
+ * replaces or has been put among.
+ */
+export function marksFor(block: TextBlock, text: string, measure: (value: string) => number): Array<Mark | undefined> | undefined {
+  const lines = block.lines;
+  if (!lines?.some((line) => line.rules || line.tints)) return undefined;
+  const printed = printedWords(lines).words;
+  const marks = printed.map(({ line, at }) => markOf(lines[line], at, measure));
+  // A colour picked for the block replaces the printed ones, underlines included.
+  if (block.original && block.color !== block.original.color) {
+    for (const mark of marks) {
+      if (!mark) continue;
+      mark.color = undefined;
+      mark.rules = mark.rules.map((rule) => (rule.bottom - rule.top > 0.4 ? rule : { ...rule, color: block.color }));
+    }
+  }
+
+  const words = tokensOf(text).map((token) => token.text);
+  const key = (mark?: Mark) => JSON.stringify(mark ?? null);
+  if (marks.every((mark) => key(mark) === key(marks[0]))) return words.map(() => marks[0]);
+  const { places, matched } = placesIn(
+    printed.map((word) => word.text),
+    words,
+  );
+  const result = new Array<Mark | undefined>(words.length);
+  // Walk from one word that stayed to the next, dressing what lies between.
+  let old = -1;
+  let now = -1;
+  for (let i = 0; i <= marks.length; i += 1) {
+    if (i < marks.length && !matched[i]) continue;
+    const next = i < marks.length ? places[i] : words.length;
+    const gone = i - old - 1;
+    for (let j = now + 1; j < next; j += 1) {
+      // New words take after those they replace; ones put in, after both sides.
+      if (gone > 0) result[j] = marks[old + 1 + Math.min(j - now - 1, gone - 1)];
+      else if (key(marks[old]) === key(marks[i])) result[j] = marks[i];
+    }
+    if (i < marks.length) result[next] = marks[i];
+    old = i;
+    now = next;
+  }
+  return result;
+}
+
+/** Split lines where the colour, underline or highlight changes. */
+function dressed(lines: PlacedLine[], marks: Array<Mark | undefined>, measure: (value: string) => number): PlacedLine[] {
+  return lines.flatMap((line) => {
+    const words = [...line.text.matchAll(/\S+/g)];
+    const runs: Array<{ from: number; to: number; key: string; mark?: Mark }> = [];
+    for (const index of words.keys()) {
+      const mark = marks[(line.word ?? 0) + index];
+      const key = JSON.stringify(mark ?? null);
+      const last = runs[runs.length - 1];
+      if (last?.key === key) last.to = index + 1;
+      else runs.push({ from: index, to: index + 1, key, mark });
+    }
+    if (runs.length < 2) return [{ ...line, mark: runs[0]?.mark }];
+    const room = (value: string) => measure(value) + (line.spread ?? 0) * (value.split(" ").length - 1);
+    return runs.map(({ from, to, mark }) => {
+      const start = words[from].index;
+      const text = line.text.slice(start, words[to - 1].index + words[to - 1][0].length);
+      return { ...line, text, x: line.x + room(line.text.slice(0, start)), width: room(text), mark };
+    });
+  });
+}
+
 /** Whether a block's letters take the same room as printed: only words or colour changed. */
 function setAsPrinted(block: TextBlock): boolean {
   const was = block.original;
@@ -266,6 +371,18 @@ function spreadTo(text: string, natural: number, width: number, fontSize: number
 /** Whether a space-separated line may be stretched: not one left far too short. */
 const stretchable = (natural: number, width: number) => natural > width * 0.7;
 
+/** Stretch the lines of a justified block to its right edge, all but the last of each paragraph. */
+export function justify(block: TextBlock, page: PageState, lines: PlacedLine[]): PlacedLine[] {
+  if (!block.justified || block.align !== "left") return lines;
+  const width = block.x + block.width - textBox(block, page).x;
+  for (const line of lines) {
+    if (!line.ends && stretchable(line.width, width)) {
+      line.spread = spreadTo(line.text, line.width, width, block.fontSize);
+    }
+  }
+  return lines;
+}
+
 /**
  * Set a changed block of the PDF's own text. `measure` gives the width of a
  * string in points, in the block's font.
@@ -289,16 +406,7 @@ export function layoutChanged(
   const covers: Rect[] = [
     { x: block.x - bleed.x, y: block.y - bleed.top, width: block.width + bleed.x * 2, height: block.height + bleed.top + bleed.bottom },
   ];
-  const lines = text.trim() ? placeLines(block, page, text, measure, metrics) : [];
-  if (block.justified && block.align === "left") {
-    const box = textBox(block, page);
-    for (const line of lines) {
-      const width = block.x + block.width - box.x;
-      if (!line.ends && stretchable(line.width, width)) {
-        line.spread = spreadTo(line.text, line.width, width, block.fontSize);
-      }
-    }
-  }
+  const lines = text.trim() ? justify(block, page, placeLines(block, page, text, measure, metrics)) : [];
   // A replacement that runs longer than its box covers what it runs over.
   const bottom = (lines[lines.length - 1]?.baseline ?? 0) + size * 0.3;
   if (bottom > block.y + block.height + size * 0.35) {
@@ -440,7 +548,7 @@ function keepingLines(
       block.justified && block.align === "left" && !ends && stretchable(natural, right - x)
         ? spreadTo(value, natural, right - x, size)
         : undefined;
-    layout.lines.push({ text: value, x, baseline, width: spread === undefined ? natural : right - x, spread });
+    layout.lines.push({ text: value, x, baseline, width: spread === undefined ? natural : right - x, spread, word: from });
     return { x, width: spread === undefined ? natural : right - x };
   };
 
@@ -502,38 +610,290 @@ export type Setting = {
   metrics: { ascent: number; descent: number };
 };
 
-/** The run that carries on where `block` stops. */
-function runAfter(block: TextBlock, runs: TextBlock[]): TextBlock | undefined {
-  const line = block.lines![0];
-  const size = block.fontSize;
-  return runs.find((other) => {
-    const next = other.lines![0];
-    const gap = next.x - line.x - line.width;
+// A paragraph with bold or italic words in it is several blocks too, and has
+// to be flowed as one.
+
+/** One printed line of a block. */
+type Segment = { block: TextBlock; line: TextLine; at: number };
+/** Segments side by side on a printed line, left to right. */
+type Row = Segment[];
+
+const endOf = (segment: Segment) => segment.line.x + segment.line.width;
+const startOfRow = (row: Row) => row[0].line.x;
+const endOfRow = (row: Row) => endOf(row[row.length - 1]);
+const baselineOfRow = (row: Row) => row[0].line.baseline;
+const printedSize = (block: TextBlock) => block.original?.fontSize ?? block.fontSize;
+
+function printedRows(page: PageState): Row[] {
+  const segments = page.blocks
+    .filter((block) => !block.isNew && !block.ocr && block.lines?.length)
+    .flatMap((block) => block.lines!.map((line, at) => ({ block, line, at })))
     // Dot leaders give way rather than move along.
-    return other !== block && Math.abs(next.baseline - line.baseline) < size * 0.2 && gap > -size * 0.3 && gap < size * 0.8 && !/^[\s.·…_]+$/.test(other.originalText);
+    .filter(({ line }) => !/^[\s.·…_]*$/.test(line.text))
+    .sort((a, b) => a.line.x - b.line.x);
+  const rows: Row[] = [];
+  for (const segment of segments) {
+    const size = printedSize(segment.block);
+    // Runs within a line are single lines; more starting side by side are columns.
+    const row =
+      segment.block.lines!.length === 1 &&
+      rows.find((each) => {
+        const last = each[each.length - 1];
+        const gap = segment.line.x - endOf(last);
+        return Math.abs(segment.line.baseline - last.line.baseline) < size * 0.2 && gap > -size * 0.3 && gap < size * 1.2;
+      });
+    if (row) row.push(segment);
+    else rows.push([segment]);
+  }
+  return rows.sort((a, b) => baselineOfRow(a) - baselineOfRow(b) || startOfRow(a) - startOfRow(b));
+}
+
+/** The row the paragraph's last one wraps onto, if it does. */
+function followerOf(paragraph: Row[], rows: Row[], taken: Set<Row>): Row | undefined {
+  const above = paragraph[paragraph.length - 1];
+  const size = printedSize(above[0].block);
+  const left = paragraph.length > 1 ? Math.min(...paragraph.slice(1).map(startOfRow)) : undefined;
+  const below = rows.find((row) => {
+    if (taken.has(row) || baselineOfRow(row) < baselineOfRow(above) + size * 0.5) return false;
+    if (left !== undefined) return Math.abs(startOfRow(row) - left) < size * 0.5;
+    // The first line may be indented.
+    const indent = startOfRow(above) - startOfRow(row);
+    return indent > -size * 0.5 && indent < size * 5;
   });
+  if (!below) return undefined;
+  const next = below[0].line.text;
+  const gap = baselineOfRow(below) - baselineOfRow(above);
+  const pitch = paragraph.length > 1 ? baselineOfRow(above) - baselineOfRow(paragraph[paragraph.length - 2]) : undefined;
+  const sameBlock = below[0].block === above[above.length - 1].block;
+  const text = above.map((segment) => segment.line.text).join(" ");
+  const readsOn = /[\p{Ll}\p{N},]$/u.test(text) && /^\p{Ll}/u.test(next);
+  if (pitch === undefined ? gap > size * (readsOn || sameBlock ? 3 : 1.9) : Math.abs(gap - pitch) > pitch * 0.12) return undefined;
+  if (sameBlock) return below;
+
+  if (Math.abs(printedSize(below[0].block) - size) > size * 0.1) return undefined;
+  if (/^\s*(?:[•▪◦‣·●○]|[-–—]\s|\d{1,2}[.)]\s)/.test(next) || below[0].line.lead !== undefined) return undefined;
+  // Only a long line with no room for the next word was wrapped there.
+  if (endOfRow(above) - startOfRow(above) < size * 12) return undefined;
+  const right = Math.max(endOfRow(below), ...paragraph.map(endOfRow));
+  const word = next.split(" ")[0];
+  const wanted = (below[0].line.width * word.length) / Math.max(1, next.length);
+  if (right - endOfRow(above) - size * 0.25 > wanted) return undefined;
+  if (/[.!?:]["'”’)]?$/.test(text) && !/^\p{Ll}/u.test(next) && right - endOfRow(above) > size * 1.5) return undefined;
+  return below;
 }
 
-/** The printed lines of more than one run in which something has changed. */
-function changedRows(page: PageState): TextBlock[][] {
-  const runs = page.blocks.filter((block) => !block.isNew && !block.ocr && block.lines?.length === 1);
-  const after = new Map(runs.map((run) => [run, runAfter(run, runs)]));
-  const followers = new Set(after.values());
-  return runs
-    .filter((run) => !followers.has(run) && after.get(run))
-    .map((head) => {
-      const row = [head];
-      for (let next = after.get(head); next && !row.includes(next); next = after.get(next)) row.push(next);
-      return row;
-    })
-    .filter((row) => row.some((block) => block.edited));
+/**
+ * The printed text that has to be set together because part of it changed:
+ * paragraphs of several blocks, and single lines of several runs.
+ */
+function changedFlows(page: PageState): Row[][] {
+  const rows = printedRows(page);
+  const flows: Row[][] = [];
+  const taken = new Set<Row>();
+  const flowed = new Set<TextBlock>();
+  for (const head of rows) {
+    if (taken.has(head)) continue;
+    const paragraph = [head];
+    taken.add(head);
+    for (let next = followerOf(paragraph, rows, taken); next; next = followerOf(paragraph, rows, taken)) {
+      paragraph.push(next);
+      taken.add(next);
+    }
+    const segments = paragraph.flat();
+    const blocks = [...new Set(segments.map((segment) => segment.block))];
+    const whole = blocks.every((block) => segments.filter((each) => each.block === block).length === block.lines!.length);
+    if (paragraph.length < 2 || blocks.length < 2 || !whole) continue;
+    blocks.forEach((block) => flowed.add(block));
+    if (blocks.some((block) => block.edited)) flows.push(paragraph);
+  }
+  for (const row of rows) {
+    if (row.length < 2 || row.some(({ block }) => flowed.has(block) || block.lines!.length > 1)) continue;
+    if (row.some(({ block }) => block.edited)) flows.push([row]);
+  }
+  return flows;
 }
 
-/** The PDF's own blocks that have to be set again: the changed ones, and any sharing a line with them. */
+/** The PDF's own blocks that have to be set again: the changed ones, and any flowing with them. */
 export function retypedBlocks(page: PageState): TextBlock[] {
   const blocks = new Set(page.blocks.filter((block) => block.edited && !block.isNew && !block.ocr));
-  for (const row of changedRows(page)) for (const block of row) blocks.add(block);
+  for (const { block } of changedFlows(page).flat(2)) blocks.add(block);
   return page.blocks.filter((block) => blocks.has(block));
+}
+
+/** A word of a paragraph set in several blocks. */
+type FlowWord = Token & {
+  block: TextBlock;
+  /** Its place among the block's words. */
+  index: number;
+  /** The space before it, in points. */
+  gap: number;
+};
+
+/** Reflow a paragraph of several blocks from the first change, each word in its own block's style. */
+function flowParagraph(rows: Row[], settingOf: (block: TextBlock) => Setting): Array<[string, Layout]> {
+  const segments = rows.flat();
+  const blocks = [...new Set(segments.map((segment) => segment.block))];
+  const size = printedSize(blocks[0]);
+  /** Words closer than this were printed as one. */
+  const glued = size * 0.08;
+
+  const rowOf = (block: TextBlock, line: number) =>
+    rows.findIndex((row) => row.some((segment) => segment.block === block && segment.at === line));
+  /** Rows that begin with the rest of a word hyphenated above, which can't be parted from it. */
+  const carried = new Set<number>();
+  const printed: Array<{ block: TextBlock; text: string; row: number }> = blocks.flatMap((block) => {
+    const { words, split } = printedWords(block.lines!);
+    for (const line of split) carried.add(rowOf(block, line));
+    return words.map(({ text, line }) => ({ block, text, row: rowOf(block, line) }));
+  });
+  const words: FlowWord[] = blocks.flatMap((block, index) => {
+    const { text, measure } = settingOf(block);
+    const tokens = tokensOf(text);
+    let lead = measure(" ");
+    const before = segments.filter((segment) => segment.block === blocks[index - 1]).pop();
+    const first = segments.find((segment) => segment.block === block)!;
+    // The printed space between two runs, or an ordinary one across a line break.
+    if (before && Math.abs(before.line.baseline - first.line.baseline) < size * 0.2) lead = Math.max(0, first.line.x - endOf(before));
+    else if (/^[,.;:!?%)\]}’”]/.test(tokens[0]?.text ?? "")) lead = 0;
+    return tokens.map((token, at) => ({ ...token, block, index: at, gap: at === 0 ? lead : measure(" ") }));
+  });
+
+  const widthOf = (word: FlowWord) => settingOf(word.block).measure(word.text);
+  const first = startOfRow(rows[0]);
+  const left = Math.min(...rows.slice(1).map(startOfRow));
+  const right = Math.max(...rows.map(endOfRow));
+  const inner = rows.slice(0, -1);
+  const justified =
+    inner.every((row) => endOfRow(row) > right - 1.5) &&
+    (rows.length > 2 ||
+      inner.some((row) => row.some(({ block, line }) => line.width > settingOf(block).measure(line.text) * 1.015)));
+  // Printed spaces between runs are already stretched; start from ordinary ones.
+  if (justified) for (const word of words) if (word.gap >= glued) word.gap = settingOf(word.block).measure(" ");
+  const pitch = (baselineOfRow(rows[rows.length - 1]) - baselineOfRow(rows[0])) / (rows.length - 1);
+  const baselineOf = (n: number) =>
+    n < rows.length ? baselineOfRow(rows[n]) : baselineOfRow(rows[rows.length - 1]) + pitch * (n - rows.length + 1);
+  const startOf = (n: number) => (n === 0 ? first : left);
+  const room = (n: number) => (justified ? (right - startOf(n)) * 1.015 + 0.5 : right + size * 0.35 - startOf(n));
+
+  const reads = (word: FlowWord, at: number) => printed[at]?.block === word.block && printed[at].text === word.text;
+  const changes = [
+    words.findIndex((word, at) => !reads(word, at)),
+    words.length < printed.length ? words.length : -1,
+    // A block set in another size or colour is new from its first word.
+    ...blocks
+      .filter((block) => block.edited && (!setAsPrinted(block) || block.color !== block.original?.color))
+      .map((block) => words.findIndex((word) => word.block === block)),
+  ].filter((at) => at >= 0);
+  const change = changes.length ? Math.min(...changes) : words.length;
+  // The line holding the word before the change may now take more.
+  let from = change > 0 ? printed[Math.min(change, printed.length) - 1].row : 0;
+  while (from > 0 && (carried.has(from) || !printed.some((word) => word.row === from))) from -= 1;
+
+  /** Whether everything from word `at` reads as printed from row `n` down. */
+  const asPrintedFrom = (at: number, n: number) => {
+    const start = printed.findIndex((word) => word.row === n);
+    return (
+      start >= 0 &&
+      !carried.has(n) &&
+      words.length - at === printed.length - start &&
+      words.slice(at).every((word, i) => reads(word, start + i) && setAsPrinted(word.block) && word.breaks === 0)
+    );
+  };
+
+  const set: Array<{ row: number; words: FlowWord[] }> = [];
+  let cursor = printed.findIndex((word) => word.row === from);
+  let row = from;
+  let resumes = rows.length;
+  while (cursor >= 0 && cursor < words.length) {
+    if (row > from && row < rows.length && asPrintedFrom(cursor, row)) {
+      resumes = row;
+      break;
+    }
+    let end = cursor;
+    let width = 0;
+    while (end < words.length && (end === cursor || words[end].breaks === 0)) {
+      // Words printed as one go to the next line together.
+      let stop = end + 1;
+      while (stop < words.length && words[stop].breaks === 0 && words[stop].gap < glued) stop += 1;
+      const more = words.slice(end, stop).reduce((sum, word, i) => sum + widthOf(word) + (end + i > cursor ? word.gap : 0), 0);
+      if (end > cursor && width + more > room(row)) break;
+      width += more;
+      end = stop;
+    }
+    set.push({ row, words: words.slice(cursor, end) });
+    cursor = end;
+    row += Math.max(1, words[cursor]?.breaks ?? 1);
+  }
+
+  const layouts = new Map<TextBlock, Layout>(blocks.map((block) => [block, { lines: [], kept: [], covers: [] }]));
+  const stayed = new Set<Segment>(segments.filter((segment) => {
+    const at = rows.findIndex((each) => each.includes(segment));
+    return at < from || at >= resumes;
+  }));
+  const around = (x0: number, x1: number, baseline: number): Rect => ({
+    x: x0,
+    y: baseline - size * 0.82,
+    width: x1 - x0,
+    height: size * 1.1,
+  });
+
+  for (const [index, line] of set.entries()) {
+    const start = startOf(line.row);
+    const baseline = baselineOf(line.row);
+    const natural = line.words.reduce((sum, word, i) => sum + widthOf(word) + (i ? word.gap : 0), 0);
+    const spaces = line.words.filter((word, i) => i > 0 && word.gap >= glued).length;
+    const ends = index === set.length - 1 ? resumes === rows.length : set[index + 1].words[0].breaks > 0;
+    const spread =
+      justified && !ends && spaces && stretchable(natural, right - start)
+        ? Math.max((right - start - natural) / spaces, -size * 0.12)
+        : 0;
+    let x = start;
+    for (let i = 0; i < line.words.length; ) {
+      const { block } = line.words[i];
+      let j = i;
+      while (j < line.words.length && line.words[j].block === block) j += 1;
+      if (i > 0) x += line.words[i].gap + (line.words[i].gap >= glued ? spread : 0);
+      const run = line.words.slice(i, j);
+      const text = join(run);
+      const width = settingOf(block).measure(text) + spread * (run.length - 1);
+      const same = rows[line.row]?.find(
+        (segment) =>
+          segment.block === block &&
+          !block.edited &&
+          segment.line.text === text &&
+          Math.abs(segment.line.x - x) < 0.75,
+      );
+      if (same) stayed.add(same);
+      else {
+        layouts.get(block)!.lines.push({ text, x, baseline, width, spread: spread || undefined, word: run[0].index });
+        layouts.get(block)!.covers.push(around(x, x + width, baseline));
+      }
+      x += width;
+      i = j;
+    }
+  }
+
+  for (const [n, printedRow] of rows.entries()) {
+    for (const [index, segment] of printedRow.entries()) {
+      const layout = layouts.get(segment.block)!;
+      if (stayed.has(segment)) {
+        layout.kept.push(segment.line);
+        continue;
+      }
+      const above = n > 0 ? segment.line.baseline - baselineOfRow(rows[n - 1]) : Infinity;
+      const below = n < rows.length - 1 ? baselineOfRow(rows[n + 1]) - segment.line.baseline : Infinity;
+      const up = clamp(above - size * 0.25, size * 0.76, size);
+      const down = clamp(below - size * 0.76, size * 0.22, size * 0.33);
+      const side = Math.max(1.5, size * 0.18);
+      const before = printedRow[index - 1];
+      const after = printedRow[index + 1];
+      // The padding stops short of a neighbour that stays.
+      const x0 = before && stayed.has(before) ? Math.max(segment.line.x - side, endOf(before) + 0.3) : segment.line.x - side;
+      const x1 = after && stayed.has(after) ? Math.min(endOf(segment) + side, after.line.x - 0.3) : endOf(segment) + side;
+      layout.covers.push({ x: x0, y: segment.line.baseline - up, width: x1 - x0, height: up + down });
+    }
+  }
+  return blocks.map((block): [string, Layout] => [block.id, layouts.get(block)!]);
 }
 
 /** Set a row of runs as the one line it was, wrapping only at the margin. */
@@ -559,18 +919,20 @@ function flowRow(page: PageState, row: TextBlock[], settingOf: (block: TextBlock
     let x = before && (pen > head.x || baseline > head.baseline) ? pen + printed.x - before.x - before.width : pen;
     const lines: PlacedLine[] = [];
     let current = "";
+    let word = 0;
     const place = () => {
       if (!current) return;
-      lines.push({ text: current, x, baseline, width: measure(current) });
+      lines.push({ text: current, x, baseline, width: measure(current), word });
+      word += current.match(/\S+/g)!.length;
       pen = x + measure(current);
     };
-    for (const word of tokensOf(text)) {
-      const longer = current ? current + word.space + word.text : word.text;
-      if ((word.breaks > 0 || x + measure(longer) > right + size * 0.35) && (current || x > head.x + 0.5)) {
+    for (const token of tokensOf(text)) {
+      const longer = current ? current + token.space + token.text : token.text;
+      if ((token.breaks > 0 || x + measure(longer) > right + size * 0.35) && (current || x > head.x + 0.5)) {
         place();
         baseline += block.fontSize * block.lineHeight;
         x = head.x;
-        current = word.text;
+        current = token.text;
       } else {
         current = longer;
       }
@@ -613,11 +975,30 @@ function flowRow(page: PageState, row: TextBlock[], settingOf: (block: TextBlock
 
 /** Where everything `retypedBlocks` names goes. */
 export function layoutRetyped(page: PageState, settingOf: (block: TextBlock) => Setting): Map<string, Layout> {
-  const layouts = new Map(changedRows(page).flatMap((row) => flowRow(page, row, settingOf)));
+  const layouts = new Map(
+    changedFlows(page).flatMap((rows) =>
+      rows.length > 1 ? flowParagraph(rows, settingOf) : flowRow(page, rows[0].map((segment) => segment.block), settingOf),
+    ),
+  );
   for (const block of retypedBlocks(page)) {
-    if (layouts.has(block.id)) continue;
     const { text, measure, metrics } = settingOf(block);
-    layouts.set(block.id, layoutChanged(block, page, text, measure, metrics));
+    const layout = layouts.get(block.id) ?? layoutChanged(block, page, text, measure, metrics);
+    layouts.set(block.id, layout);
+    const marks = marksFor(block, text, measure);
+    if (marks) layout.lines = dressed(layout.lines, marks, measure);
+    // Printed bars and fills reach past what covers the letters.
+    const size = block.original?.fontSize ?? block.fontSize;
+    for (const line of block.lines ?? []) {
+      if (layout.kept.includes(line)) continue;
+      for (const rule of line.rules ?? []) {
+        layout.covers.push({
+          x: rule.from - 0.5,
+          y: line.baseline + rule.top * size - 0.5,
+          width: rule.to - rule.from + 1,
+          height: (rule.bottom - rule.top) * size + 1,
+        });
+      }
+    }
   }
   return layouts;
 }

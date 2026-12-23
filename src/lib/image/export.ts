@@ -4,7 +4,7 @@
  * Save an edited page as a picture: the original at full size, changed words
  * replaced, and everything else left as it was.
  */
-import { layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout } from "@/lib/fonts/layout";
+import { barsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import type { ExportInput } from "@/lib/pdf/export";
 import type { PageState, TextBlock } from "@/lib/types";
@@ -40,10 +40,15 @@ async function setText(context: CanvasRenderingContext2D, block: TextBlock, page
 }
 
 function drawText(context: CanvasRenderingContext2D, block: TextBlock, set: Awaited<ReturnType<typeof setText>>): void {
-  context.fillStyle = block.color;
   context.textBaseline = "alphabetic";
   context.fontKerning = "normal";
+  const fill = (bar: ReturnType<typeof barsOf>[number]) => {
+    context.fillStyle = bar.color;
+    context.fillRect(bar.x, bar.y, bar.width, bar.height);
+  };
   for (const line of set.layout.lines) {
+    barsOf(line, set.size, "under").forEach(fill);
+    context.fillStyle = line.mark?.color ?? block.color;
     for (const piece of piecesOf(line, set.measure)) {
       context.save();
       context.font = set.font;
@@ -60,6 +65,7 @@ function drawText(context: CanvasRenderingContext2D, block: TextBlock, set: Awai
       }
       context.restore();
     }
+    barsOf(line, set.size, "over").forEach(fill);
   }
 }
 

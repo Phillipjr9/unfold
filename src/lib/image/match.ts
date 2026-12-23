@@ -132,6 +132,36 @@ export function weightedMedian(entries: Array<[value: number, weight: number]>):
   return sorted[sorted.length - 1]?.[0] ?? 0;
 }
 
+/** Whether letters were set well apart, going by the clear space between them. */
+function setApart(words: InkWord[]): boolean {
+  const telling = words.filter((word) => word.text.length >= 3);
+  const apart = telling.filter(({ mask, width, height, text }) => {
+    const gaps: number[] = [];
+    let run = 0;
+    for (let x = 0; x < width; x += 1) {
+      let inked = false;
+      for (let y = 0; y < height && !inked; y += 1) inked = mask[y * width + x] > 0.3;
+      if (!inked) run += 1;
+      else if (run > 0) {
+        gaps.push(run);
+        run = 0;
+      }
+    }
+    return gaps.length >= (text.length - 1) * 0.8 && median(gaps) > height * 0.22;
+  });
+  return apart.length * 2 > telling.length;
+}
+
+/** Draw a word from (x, y), its letters `gap` further apart than the font sets them. */
+function write(context: CanvasRenderingContext2D, text: string, x: number, y: number, gap: number) {
+  if (!gap) return context.fillText(text, x, y);
+  let cursor = x;
+  for (const letter of text) {
+    context.fillText(letter, cursor, y);
+    cursor += context.measureText(letter).width + gap;
+  }
+}
+
 /** Lettering this short on the picture is compared as the picture would show it. */
 const SMALL = 48;
 
@@ -162,14 +192,14 @@ class Matcher {
    * A word drawn at the picture's own size and enlarged as the picture was, so
    * that it softens and thickens the way the printed one did.
    */
-  private sketch(font: string, text: string, size: number): InkWord | null {
+  private sketch(font: string, text: string, size: number, gap: number): InkWord | null {
     const context = this.small.getContext("2d")!;
     context.font = font.replace("100px", `${size}px`);
     const metrics = context.measureText(text);
-    this.small.width = Math.ceil(metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight) + 4;
+    this.small.width = Math.ceil(metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight + gap * (text.length - 1)) + 4;
     this.small.height = Math.ceil(metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent) + 4;
     context.font = font.replace("100px", `${size}px`);
-    context.fillText(text, metrics.actualBoundingBoxLeft + 2, metrics.actualBoundingBoxAscent + 2);
+    write(context, text, metrics.actualBoundingBoxLeft + 2, metrics.actualBoundingBoxAscent + 2, gap);
     this.large.width = Math.round(this.small.width * this.enlarged);
     this.large.height = Math.round(this.small.height * this.enlarged);
     const view = this.large.getContext("2d", { willReadFrequently: true })!;
@@ -217,6 +247,8 @@ class Matcher {
     const heights: Array<[number, number]> = [];
     const widths: Array<[number, number]> = [];
     const fitted: Array<{ word: InkWord; inkWidth: number; left: number; ascent: number }> = [];
+    // Letters set apart are compared set apart: stretched to fit, only wide faces would do.
+    const apart = setApart(words);
 
     for (const word of words) {
       context.setTransform(1, 0, 0, 1, 0, 0);
@@ -228,11 +260,14 @@ class Matcher {
 
       const shape = this.shapeOf(word);
       const native = word.height / this.enlarged;
+      const gaps = word.text.length - 1;
+      const gap = apart && gaps > 0 ? Math.max(0, (word.width * inkHeight) / word.height - inkWidth) / gaps : 0;
+      const spanned = inkWidth + gap * gaps;
       let drawn: Float32Array;
       // Blur and stretching hide a little extra weight, so in small lettering strokes are measured too.
       let heaviness = 0;
       if (native < SMALL) {
-        const printed = this.sketch(font, word.text, (native / inkHeight) * 100);
+        const printed = this.sketch(font, word.text, (native / inkHeight) * 100, (gap * native) / inkHeight);
         if (!printed) continue;
         const own = strokeWidth(word.mask, word.width, word.height);
         const its = strokeWidth(printed.mask, printed.width, printed.height);
@@ -240,16 +275,16 @@ class Matcher {
         drawn = resample(printed, shape.width, SHAPE_HEIGHT);
       } else {
         context.clearRect(0, 0, MAX_SHAPE_WIDTH, SHAPE_HEIGHT);
-        context.setTransform(shape.width / inkWidth, 0, 0, SHAPE_HEIGHT / inkHeight, 0, 0);
+        context.setTransform(shape.width / spanned, 0, 0, SHAPE_HEIGHT / inkHeight, 0, 0);
         context.font = font;
-        context.fillText(word.text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent);
+        write(context, word.text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent, gap);
         const pixels = context.getImageData(0, 0, shape.width, SHAPE_HEIGHT).data;
         drawn = new Float32Array(shape.width * SHAPE_HEIGHT);
         for (let i = 0; i < drawn.length; i += 1) drawn[i] = pixels[i * 4 + 3] / 255;
       }
 
       // Stretching to fit hides proportions, so weigh those separately.
-      const ratio = Math.abs(Math.log(inkWidth / inkHeight / (word.width / word.height)));
+      const ratio = Math.abs(Math.log(spanned / inkHeight / (word.width / word.height)));
       const value = overlap(shape.data, blur(drawn, shape.width, SHAPE_HEIGHT)) * Math.exp(-1.6 * ratio - 0.3 * heaviness);
       total += value * word.text.length;
       weights += word.text.length;

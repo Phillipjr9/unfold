@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { firstBaseline, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
+import { barsOf, firstBaseline, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import { canvasFrom, loadImage } from "@/lib/image/cleanup";
@@ -348,22 +348,41 @@ export function PageCanvas({
                 own.layout.lines.map((line, position) => {
                   const area = reachOf(block, own);
                   const size = Math.max(3, block.fontSize * scale);
+                  const bars = (layer: "under" | "over") =>
+                    barsOf(line, block.fontSize, layer).map((bar, index) => (
+                      <span
+                        key={`${layer}:${index}`}
+                        aria-hidden="true"
+                        className="absolute"
+                        style={{
+                          left: (bar.x - area.x) * scale,
+                          top: (bar.y - area.y) * scale,
+                          width: bar.width * scale,
+                          height: Math.max(1, bar.height * scale),
+                          backgroundColor: bar.color,
+                        }}
+                      />
+                    ));
                   return (
-                    <span
-                      key={position}
-                      className="absolute whitespace-pre"
-                      style={{
-                        left: (line.x - area.x) * scale,
-                        top: (line.baseline - area.y) * scale - size,
-                        lineHeight: 0,
-                        wordSpacing: line.spread ? line.spread * scale : undefined,
-                      }}
-                    >
-                      {/* A strut ending on the baseline. CSS line boxes round the
-                          font's ascent, which would move the text off the printed line. */}
-                      <i aria-hidden="true" className="inline-block align-baseline" style={{ height: size }} />
-                      {line.text}
-                    </span>
+                    <Fragment key={position}>
+                      {bars("under")}
+                      <span
+                        className="absolute whitespace-pre"
+                        style={{
+                          left: (line.x - area.x) * scale,
+                          top: (line.baseline - area.y) * scale - size,
+                          lineHeight: 0,
+                          wordSpacing: line.spread ? line.spread * scale : undefined,
+                          color: line.mark?.color,
+                        }}
+                      >
+                        {/* A strut ending on the baseline. CSS line boxes round the
+                            font's ascent, which would move the text off the printed line. */}
+                        <i aria-hidden="true" className="inline-block align-baseline" style={{ height: size }} />
+                        {line.text}
+                      </span>
+                      {bars("over")}
+                    </Fragment>
                   );
                 })
               ) : typed ? (

@@ -8,11 +8,12 @@
  * this, so they agree.
  */
 import type { DocumentFont } from "@/lib/fonts/document";
-import { placeLines, textBox } from "@/lib/fonts/layout";
+import { justify, piecesOf, placeLines, textBox } from "@/lib/fonts/layout";
 import { loadLibraryFace } from "@/lib/fonts/library";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock, TextLine } from "@/lib/types";
+import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
 
@@ -27,6 +28,10 @@ export type Placed = {
   typeset: boolean;
   /** Painted here in the picture's lettering, so only selectable text is still to add. */
   fresh?: boolean;
+  /** Its own colour, where it differs from the block's. */
+  color?: string;
+  /** On a line left as it was printed. */
+  printed?: boolean;
 };
 
 export type Composed = {
@@ -86,6 +91,7 @@ export function drawPlaced(context: CanvasRenderingContext2D, block: TextBlock, 
   for (const piece of placed) {
     if (!piece.typeset) continue;
     context.save();
+    context.fillStyle = piece.color ?? block.color;
     context.translate(piece.x, piece.baseline);
     context.rotate(((block.angle ?? 0) * Math.PI) / 180);
     context.scale(block.fontSize / 100, block.fontSize / 100);
@@ -112,7 +118,13 @@ export function drawPlaced(context: CanvasRenderingContext2D, block: TextBlock, 
 type Word = { text: string; x: number; width: number; line: number; index: number };
 type Token = { text: string; old: Word | null };
 type Move = { word: Word; line: TextLine; dx: number; dy: number };
-type Plan = { erase: EraseRegion[]; moves: Move[]; placed: Placed[] };
+type Plan = {
+  erase: EraseRegion[];
+  moves: Move[];
+  placed: Placed[];
+  /** Printed lines that are not touched. */
+  kept?: TextLine[];
+};
 
 function rgb(hex: string): Rgb {
   const value = normalizeHexColor(hex, "#000000").slice(1);
@@ -196,6 +208,27 @@ function rowsOf(printed: Word[], lines: number, words: string[]): Token[][] {
 
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1];
 
+/**
+ * Where the lines of a justified paragraph end, on the level or on a tilt, and
+ * which printed lines were stretched to get there.
+ */
+function justifiedEdge(block: TextBlock, lines: TextLine[]) {
+  const angle = ((block.angle ?? 0) * Math.PI) / 180;
+  const [cos, sin, slope] = [Math.cos(angle), Math.sin(angle), Math.tan(angle)];
+  /** How far along the reading direction a printed line runs. */
+  const reach = (line: TextLine) => {
+    const last = line.words![line.words!.length - 1];
+    const to = last.x + last.width;
+    return to * cos + (line.baseline + slope * (to - line.x)) * sin;
+  };
+  const inner = lines.slice(0, -1);
+  const far = Math.max(...inner.map(reach));
+  return {
+    full: inner.map((line) => far - reach(line) < block.fontSize * 0.3),
+    endOf: (line: TextLine) => (far - (line.baseline - slope * line.x) * sin) * cos,
+  };
+}
+
 /** How a changed block that keeps its style is put back together. */
 function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?: number): Plan {
   const lines = block.lines!;
@@ -206,9 +239,12 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
     for (const word of line.words!) printed.push({ ...word, line: at, index: printed.length });
   });
 
+  const edge = block.justified && block.align === "left" && lines.length > 1 ? justifiedEdge(block, lines) : null;
+  /** Whether a printed line's spaces were stretched, and so can't be used again. */
+  const full = (row: number) => Boolean(edge?.full[row]);
   const spaces = printed
     .slice(1)
-    .flatMap((word, i) => (word.line === printed[i].line ? [word.x - printed[i].x - printed[i].width] : []))
+    .flatMap((word, i) => (word.line === printed[i].line && !full(word.line) ? [word.x - printed[i].x - printed[i].width] : []))
     .filter((space) => space > 0);
   const space = median(spaces) ?? wordSpace ?? measure(" ").advance;
   /** Space a letter leaves beside its ink, on the side facing the neighbouring word. */
@@ -229,9 +265,9 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
       beside(left.text, "after") -
       beside(right.text, "before");
     const after = a.old && printed[a.old.index + 1];
-    if (a.old && after && after.line === a.old.line) return reused(a.old, after);
+    if (a.old && after && after.line === a.old.line && !full(a.old.line)) return reused(a.old, after);
     const before = b.old && printed[b.old.index - 1];
-    if (b.old && before && before.line === b.old.line) return reused(before, b.old);
+    if (b.old && before && before.line === b.old.line && !full(b.old.line)) return reused(before, b.old);
     return space;
   };
   const inkWidth = (token: Token) => {
@@ -251,38 +287,57 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   /** Where a row's ink starts and ends on the printed page. */
   const extent = (row: number) => {
     const words = lines[row]?.words;
-    return words
-      ? { from: words[0].x, to: words[words.length - 1].x + words[words.length - 1].width }
-      : { from: block.x, to: block.x + block.width };
+    if (words) return { from: words[0].x, to: words[words.length - 1].x + words[words.length - 1].width };
+    // A new line's ink starts under the last printed one's, not where its pen did.
+    const from = block.align === "left" ? (lines[lines.length - 1].words?.[0].x ?? block.x) : block.x;
+    return { from, to: block.x + block.width };
   };
   const untouched = (tokens: Token[], row: number) => {
     const words = lines[row]?.words;
     return Boolean(words && tokens.length === words.length && tokens.every((t, i) => t.old?.line === row && t.old.text === words[i].text));
   };
-  /** A row's words set in turn, against the edge the block keeps. */
-  const layout = (tokens: Token[], row: number) => {
+  /** A row's words set in turn, against the edge the block keeps, or `stretch`ed to both. */
+  const layout = (tokens: Token[], row: number, stretch = false) => {
     // New words next to each other are set as one, with the font's own spacing.
     const units: Token[] = [];
     for (const token of tokens) {
       const last = units[units.length - 1];
-      if (last && !last.old && !token.old) units[units.length - 1] = { text: `${last.text} ${token.text}`, old: null };
+      if (!stretch && last && !last.old && !token.old) units[units.length - 1] = { text: `${last.text} ${token.text}`, old: null };
       else units.push(token);
     }
     const widths = units.map(inkWidth);
-    const gaps = units.slice(1).map((token, i) => gap(units[i], token));
-    const total = widths.reduce((sum, width) => sum + width, 0) + gaps.reduce((sum, width) => sum + width, 0);
+    let gaps = units.slice(1).map((token, i) => gap(units[i], token));
+    let total = widths.reduce((sum, width) => sum + width, 0) + gaps.reduce((sum, width) => sum + width, 0);
     const { from, to } = extent(row);
+    if (stretch && gaps.length > 0) {
+      const spread = (edge!.endOf(lineAt(row)) - from - total) / gaps.length;
+      gaps = gaps.map((width) => width + spread);
+      total += spread * gaps.length;
+    }
     const start = block.align === "right" ? to - total : block.align === "center" ? (from + to - total) / 2 : from;
     return { units, widths, gaps, total, start };
   };
-  const fits = (tokens: Token[], row: number) => {
+  /** `spare` is how far past a justified edge the words may run, measuring being what it is. */
+  const fits = (tokens: Token[], row: number, spare = size * 0.1) => {
     if (tokens.length === 0 || untouched(tokens, row)) return true;
     const { start, total } = layout(tokens, row);
+    if (edge) return total <= edge.endOf(lineAt(row)) - extent(row).from + spare;
     return start >= box.x - 1 && start + total <= box.x + box.width + 1;
   };
 
   const rows = rowsOf(printed, lines.length, wordsOf(printed, block.text));
+  /** A printed line of a justified paragraph that stopped short on purpose. */
+  const ended = (row: number) => row < lines.length - 1 && !full(row);
   for (let row = 0; row < rows.length && row < 500; row += 1) {
+    // Justified text is filled again from where it changes: each line takes the words that fit.
+    while (edge && !ended(row) && rows[row + 1]?.length) {
+      const [next] = rows[row + 1];
+      const last = rows[row][rows[row].length - 1];
+      const brokenWord = last?.old && next.old && last.old.line !== next.old.line && /[-‐‑]$/.test(last.text);
+      // A word only comes up with room to spare: a close call stays where it was.
+      if (brokenWord || (untouched(rows[row], row) && next.old) || !fits([...rows[row], next], row, -size * 0.1)) break;
+      rows[row].push(rows[row + 1].shift()!);
+    }
     while (rows[row].length > 1 && !fits(rows[row], row)) {
       rows[row + 1] ??= [];
       rows[row + 1].unshift(rows[row].pop()!);
@@ -292,24 +347,29 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   const placed: Placed[] = [];
   const moves: Move[] = [];
   const stays = new Set<Word>();
+  const kept: TextLine[] = [];
   const spans: Array<{ row: number; from: number; to: number }> = [];
   const close = Math.max(0.75, size * 0.05);
 
   rows.forEach((tokens, row) => {
     const line = lineAt(row);
     const level = (x: number, of: TextLine = line) => of.baseline + slope * (x - of.x);
-    if (untouched(tokens, row)) {
+    const followed = rows.slice(row + 1).some((each) => each.length > 0);
+    const stretch = Boolean(edge) && !ended(row) && followed;
+    // A full line with nothing after it any more is the last one, and is let go.
+    if (untouched(tokens, row) && (followed || !full(row))) {
+      kept.push(line);
       for (const token of tokens) stays.add(token.old!);
-      for (const token of tokens) {
-        placed.push({ text: token.text, x: token.old!.x, baseline: level(token.old!.x), width: token.old!.width, typeset: false });
+      for (const { text, old } of tokens) {
+        placed.push({ text, x: old!.x, baseline: level(old!.x), width: old!.width, typeset: false, printed: true });
       }
       return;
     }
     if (tokens.length === 0) return;
-    const { units, widths, gaps, total, start } = layout(tokens, row);
+    const { units, widths, gaps, total, start } = layout(tokens, row, stretch);
     let from = start;
 
-    if (tokens.every((token) => !token.old)) {
+    if (!stretch && tokens.every((token) => !token.old)) {
       // Nothing to keep, so set the line in one piece with the font's own spacing.
       const text = tokens.map((token) => token.text).join(" ");
       const { advance } = measure(text);
@@ -327,8 +387,9 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
         const { old } = token;
         if (old && old.line === row && Math.abs(cursor - old.x) <= close) {
           stays.add(old);
-          cursor = old.x;
-          placed.push({ text: token.text, x: cursor, baseline: level(cursor), width: old.width, typeset: false });
+          placed.push({ text: token.text, x: old.x, baseline: level(old.x), width: old.width, typeset: false });
+          // What follows is measured from where it really is, unless the spaces must add up to the line.
+          if (!stretch) cursor = old.x;
         } else if (old) {
           moves.push({ word: old, line: lines[old.line], dx: cursor - old.x, dy: level(cursor) - level(old.x, lines[old.line]) });
           placed.push({ text: token.text, x: cursor, baseline: level(cursor), width: old.width, typeset: false });
@@ -354,7 +415,7 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
     if (span.to > before.to && span.to + reach > first && first >= before.to - 1) cover(first - 1, Math.min(last + 1, span.to + reach));
     if (span.from < before.from && span.from - reach < last && last <= before.from + 1) cover(Math.max(first - 1, span.from - reach), last + 1);
   }
-  return { erase, moves, placed };
+  return { erase, moves, placed, kept };
 }
 
 /** The box around part of a printed line, from `from` to `to` along it. */
@@ -423,7 +484,15 @@ function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
   return {
     erase: erasing(block, new Set()),
     moves: [],
-    placed: lines.map((line) => ({ ...line, baseline: line.baseline + slope * (line.x - origin), typeset: true })),
+    placed: justify(block, page, lines).flatMap((line) =>
+      (line.spread ? piecesOf(line, (text) => measure(text).advance) : [line]).map((piece) => ({
+        text: piece.text,
+        x: piece.x,
+        baseline: line.baseline + slope * (piece.x - origin),
+        width: line.spread ? measure(piece.text).advance : line.width,
+        typeset: true,
+      })),
+    ),
   };
 }
 
@@ -477,12 +546,25 @@ export async function composePicture(
   const sx = canvas.width / page.width;
   const sy = canvas.height / page.height;
 
+  // Underlines and highlights would join letters up, so cut them from a copy without any.
+  let letters = context;
+  const barred = page.blocks.filter((block) => block.ocr && block.lines?.some((line) => line.rules));
+  if (changed.length > 0 && barred.length > 0) {
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    letters = copy.getContext("2d", { willReadFrequently: true })!;
+    letters.drawImage(canvas, 0, 0);
+    for (const block of barred) undress(letters, page, block, block.lines!);
+  }
+  const bars: Array<{ block: TextBlock; bars: Bar[] }> = [];
+
   // Every letter is cut out before anything is painted over.
   for (const block of changed) {
     const value = block.text.trim();
     const resolved = resolveFont(block, value, fonts);
     await loadFonts(resolved, value || " ");
-    const lettering = value ? await letteringFor(context, picture, page, block) : null;
+    const lettering = value ? await letteringFor(letters, picture, page, block) : null;
     // Added text the picture has no lettering for is typed like any other.
     if (block.isNew && !lettering) continue;
     const measure = lettering ? inPoints(lettering, sx) : measurer(block, resolved);
@@ -491,9 +573,19 @@ export async function composePicture(
       : asPrinted(block)
         ? replan(block, page, measure, lettering ? lettering.space / sx : undefined)
         : reset(block, page, measure);
+    if (!block.isNew) {
+      const worn = dress(block, plan.placed, measure);
+      plan.placed = worn.placed;
+      bars.push({ block, bars: worn.bars });
+    }
     plans.push({ block, plan, resolved, lettering });
     const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text);
     composed.set(block.id, { resolved, placed: plan.placed, drawn: lettering?.missing(words.join(" ")) });
+  }
+
+  // Lines that change lose their underlines and highlights; they are redrawn below.
+  for (const { block, plan } of plans) {
+    if (!block.isNew) undress(context, page, block, (block.lines ?? []).filter((line) => !plan.kept?.includes(line)));
   }
 
   // Lift the words that move before anything is painted over.
@@ -541,7 +633,7 @@ export async function composePicture(
     if (!lettering) continue;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
-      lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0);
+      lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0, piece.color);
       piece.typeset = false;
       piece.fresh = true;
     }
@@ -553,5 +645,9 @@ export async function composePicture(
     for (const { block, plan, resolved } of plans) drawPlaced(context, block, resolved, plan.placed);
     context.restore();
   }
+  context.save();
+  context.setTransform(sx, 0, 0, sy, 0, 0);
+  for (const each of bars) paintBars(context, each.block, each.bars);
+  context.restore();
   return composed;
 }

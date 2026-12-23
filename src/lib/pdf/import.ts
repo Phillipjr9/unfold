@@ -6,6 +6,7 @@ import { libraryCssName } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
+import { rulesOn } from "@/lib/pdf/marks";
 import {
   groupParagraphs,
   isIndented,
@@ -538,6 +539,28 @@ function coloursOf({ run, colors }: Shown, words: string): Set<string> {
   return found;
 }
 
+/** The colour each word of a printed line is filled with, where the page's text says. */
+function wordColours({ run, colors }: Shown, line: string): Array<string | undefined> {
+  const words = line.match(/\S+/g) ?? [];
+  const text = bare(line);
+  const start = text ? run.indexOf(text) : -1;
+  if (start < 0) return words.map(() => undefined);
+  const read = (from: number) => {
+    let at = from;
+    return words.map((word) => {
+      const tally = new Map<string, number>();
+      for (const color of colors.slice(at, (at += bare(word).length))) tally.set(color, (tally.get(color) ?? 0) + 1);
+      return [...tally].sort((a, b) => b[1] - a[1])[0]?.[0];
+    });
+  };
+  const found = read(start);
+  // The same words printed again in another colour leave no telling which is which.
+  for (let at = run.indexOf(text, start + 1); at >= 0; at = run.indexOf(text, at + 1)) {
+    if (read(at).some((color, i) => color !== found[i])) return words.map(() => undefined);
+  }
+  return found;
+}
+
 function readPixel(
   pixels: Uint8ClampedArray,
   canvasWidth: number,
@@ -783,6 +806,18 @@ function blocksFromParagraphs(
       filledWith(colors.color, colors.background, shown.used) ??
       colors.color;
 
+    // Where some words differ, a link among them say, the block takes the
+    // commonest colour and the rest are noted.
+    const dyes = lines.map((line) => wordColours(shown, line.raw));
+    const letters = new Map<string, number>();
+    for (const [i, line] of lines.entries()) {
+      for (const [at, word] of (line.raw.match(/\S+/g) ?? []).entries()) {
+        const dye = dyes[i][at];
+        if (dye) letters.set(dye, (letters.get(dye) ?? 0) + word.length);
+      }
+    }
+    if (letters.size > 1) colors.color = [...letters].sort((a, b) => b[1] - a[1])[0][0];
+
     const id = newId("blk");
     // Justified text spreads its words, so its widths say nothing about tracking.
     if (!justified) printed.set(id, lines.flatMap((line) => line.pieces ?? []));
@@ -799,13 +834,26 @@ function blocksFromParagraphs(
       isNew: false,
       edited: false,
       justified: justified || undefined,
-      lines: lines.map((line) => ({
-        text: line.raw,
-        x: Math.round(line.x * 100) / 100,
-        baseline: Math.round((line.y + line.height) * 100) / 100,
-        width: Math.round((line.endX - line.x) * 100) / 100,
-        lead: line.lead === undefined ? undefined : Math.round(line.lead * 100) / 100,
-      })),
+      lines: lines.map((line, i) => {
+        const baseline = line.y + line.height;
+        const rules = rulesOn(
+          { pixels, width: canvasWidth, height: canvasHeight, scale: renderScale },
+          { x: line.x, endX: line.endX, baseline, size: line.fontSize },
+          colors.background,
+        );
+        const tints = dyes[i].flatMap((color, word) =>
+          letters.size > 1 && color && color !== colors.color ? [{ word, color }] : [],
+        );
+        return {
+          text: line.raw,
+          x: Math.round(line.x * 100) / 100,
+          baseline: Math.round(baseline * 100) / 100,
+          width: Math.round((line.endX - line.x) * 100) / 100,
+          lead: line.lead === undefined ? undefined : Math.round(line.lead * 100) / 100,
+          rules: rules.length ? rules : undefined,
+          tints: tints.length ? tints : undefined,
+        };
+      }),
       original: { ...style, color: colors.color },
       ...style,
       color: colors.color,
@@ -841,6 +889,19 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
         continue;
       }
       context.font = `${style} ${font.css}`;
+
+      // A run beside others on a justified line carries its stretch, not tracking.
+      const space = (context.measureText(" ").width * block.fontSize) / 100;
+      const [own] = block.lines ?? [];
+      const stretched =
+        block.lines?.length === 1 &&
+        page.blocks.some((other) => {
+          const line = other !== block && other.lines?.length === 1 ? other.lines[0] : undefined;
+          if (!line || Math.abs(line.baseline - own.baseline) > block.fontSize * 0.2) return false;
+          const gap = line.x > own.x ? line.x - own.x - own.width : own.x - line.x - line.width;
+          return gap > space * 1.6 && gap < block.fontSize * 1.2;
+        });
+      if (stretched) continue;
 
       // Two lines are too few to see justification by eye; but then the first is
       // stretched past its natural width, and the last is not.
@@ -956,10 +1017,10 @@ async function analyzePage(
   };
 }
 
-/** A scanned page at a resolution fit for recognition and export. */
-async function drawScan(page: PdfPageLike): Promise<HTMLCanvasElement> {
+/** A scanned page at a resolution fit for recognition and export, or more. */
+async function drawScan(page: PdfPageLike, edge = 3000, most = 3): Promise<HTMLCanvasElement> {
   const viewport = page.getViewport({ scale: 1 });
-  const scale = clamp(3000 / Math.max(viewport.width, viewport.height), 1, 3);
+  const scale = clamp(edge / Math.max(viewport.width, viewport.height), 1, most);
   const renderViewport = page.getViewport({ scale });
   const canvas = document.createElement("canvas");
   canvas.width = Math.ceil(renderViewport.width);
@@ -982,11 +1043,16 @@ async function readScannedPage(
   return blocks.slice(0, 400);
 }
 
-export async function renderScanPage(data: ArrayBuffer, pageIndex: number): Promise<HTMLCanvasElement> {
+export async function renderScanPage(
+  data: ArrayBuffer,
+  pageIndex: number,
+  edge?: number,
+  most?: number,
+): Promise<HTMLCanvasElement> {
   const pdfjs = await loadPdfjs();
   const opened = await openDocument(pdfjs, data);
   try {
-    return await drawScan(await opened.document.getPage(pageIndex + 1));
+    return await drawScan(await opened.document.getPage(pageIndex + 1), edge, most);
   } finally {
     await opened.destroy().catch(() => undefined);
   }

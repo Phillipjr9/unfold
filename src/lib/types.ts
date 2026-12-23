@@ -78,7 +78,17 @@ export type TextLine = {
   leader?: [number, number];
   /** For a PDF line that starts with a bullet set apart: where its words start. */
   lead?: number;
+  /** For a PDF line: its underlines and highlights, */
+  rules?: TextRule[];
+  /** and its words that are a colour of their own, by position in the line. */
+  tints?: Array<{ word: number; color: string }>;
 };
+
+/**
+ * A bar or a fill along a printed line, from one x to another. `top` and
+ * `bottom` are measured down from the baseline, in ems.
+ */
+export type TextRule = { from: number; to: number; top: number; bottom: number; color: string };
 
 export type PageState = {
   id: string;

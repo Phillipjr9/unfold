@@ -53,6 +53,19 @@ export const textBlockSchema = blockStyleSchema.extend({
           .optional(),
         leader: z.tuple([z.number().min(-2000).max(20000), z.number().min(-2000).max(20000)]).optional(),
         lead: z.number().min(-2000).max(20000).optional(),
+        rules: z
+          .array(
+            z.object({
+              from: z.number().min(-2000).max(20000),
+              to: z.number().min(-2000).max(20000),
+              top: z.number().min(-3).max(3),
+              bottom: z.number().min(-3).max(3),
+              color: rgbColor,
+            }),
+          )
+          .max(100)
+          .optional(),
+        tints: z.array(z.object({ word: z.number().int().min(0).max(5000), color: rgbColor })).max(1000).optional(),
       }),
     )
     .max(5000)

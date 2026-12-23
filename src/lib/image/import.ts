@@ -16,6 +16,7 @@ import {
   type RawLine,
 } from "@/lib/pdf/paragraphs";
 import type { BlockAlign, BlockStyle, PageState, SourceType, TextBlock } from "@/lib/types";
+import { printedOn, unprint, type Printed } from "./bars";
 import type { Rgb } from "./erase";
 import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
 import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
@@ -35,6 +36,8 @@ type ReadLine = {
   words: InkWord[];
   /** Ink bounds in pixels. */
   box: OcrBox;
+  /** Underlines, strikethroughs and highlights printed with it. */
+  printed: Printed[];
   ranked: FaceMatch[];
   match: FaceMatch | null;
 };
@@ -42,6 +45,9 @@ type ReadLine = {
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
 const toHex = (color: Rgb) => `#${color.map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, "0")).join("")}`;
 const round = (value: number, places = 2) => Math.round(value * 10 ** places) / 10 ** places;
+const chroma = (color: Rgb) => Math.max(...color) - Math.min(...color);
+/** Another colour altogether, not the same one read a shade lighter. */
+const dyed = (a: Rgb, b: Rgb) => distance(a, b) > 110 && Math.max(chroma(a), chroma(b)) > 60;
 
 function pixelAt(pixels: Pixels, x: number, y: number): Rgb {
   const i = (y * pixels.width + x) * 4;
@@ -376,6 +382,40 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
   return after < before * 0.5 && after < height * 2 ? "right" : "left";
 }
 
+/**
+ * Whether a paragraph was justified: its full lines end at one edge, and the
+ * spaces between their words were widened to get there.
+ */
+function justifiedText(lines: ReadLine[]): boolean {
+  if (lines.length < 2) return false;
+  const size = lines[0].match!.fontSize;
+  const near = size * 0.2 + 1;
+  const inner = lines.slice(0, -1);
+  const right = Math.max(...inner.map((line) => line.box.x1));
+  const short = (line: ReadLine) => right - line.box.x1;
+  // A line that isn't full was ended on purpose, well short of the edge; none passes it.
+  if (inner.some((line) => short(line) > near && short(line) < size * 2) || short(lines[lines.length - 1]) < -near) return false;
+  // One left edge, but for an indented first line.
+  const lefts = lines.slice(1).map((line) => line.box.x0);
+  if (Math.max(...lefts) - Math.min(...lefts) > size * 0.6) return false;
+  /** The usual space between a line's words, where it has enough to judge by. */
+  const gapOf = ({ places }: ReadLine) => {
+    const gaps = places.slice(1).map((place, i) => place.box.x0 - places[i].box.x1).sort((a, b) => a - b);
+    return gaps.length >= 2 ? [gaps[gaps.length >> 1]] : [];
+  };
+  const full = inner.filter((line) => short(line) <= near);
+  // Lines ending on the very same pixel or two are hardly chance, above all three of them.
+  const flush = full.every((line) => short(line) <= Math.max(2, size * 0.1));
+  if (flush && full.length >= 3) return true;
+  const [natural = Math.min(...lines.flatMap(gapOf))] = gapOf(lines[lines.length - 1]);
+  const widest = Math.max(...full.flatMap(gapOf));
+  // Two such need only be stretched a little.
+  if (flush && full.length === 2 && full.every((line) => gapOf(line).some((gap) => gap >= natural + 0.5))) return true;
+  if (full.length >= 2) return widest > natural * 1.12 + 0.5;
+  // Two lines say less, so the stretching has to be plain to see.
+  return lines.length === 2 && full[0].places.length >= 5 && widest > natural * 1.3 + 0.5;
+}
+
 export type ReadProgress = (fraction: number, label: string) => void;
 
 /** Editable blocks for the text in `canvas`, measured in page points. */
@@ -394,12 +434,19 @@ export async function readPicture(
   const context = level.image.getContext("2d", { willReadFrequently: true })!;
   const pixels: Pixels = context.getImageData(0, 0, level.image.width, level.image.height);
 
+  // The picture with no underlines or highlights: they would join the letters up.
+  const bare: Pixels = { data: new Uint8ClampedArray(pixels.data), width: pixels.width, height: pixels.height };
   const lines: ReadLine[] = [];
   for (const line of found) {
-    const { ink, paper } = colorsOf(pixels, line.box);
-    const boxes = wordBoxes(pixels, line.words, line.box, ink, paper);
+    let { ink, paper } = colorsOf(pixels, line.box);
+    const printed = printedOn(pixels, line.box, ink, paper);
+    for (const { x0, x1, y0, y1, color, fill } of printed) {
+      unprint(bare, { x0, x1, top: () => y0, bottom: () => y1, fill: fill ? color : undefined }, ink, paper);
+    }
+    if (printed.length) ({ ink, paper } = colorsOf(bare, line.box));
+    const boxes = wordBoxes(bare, line.words, line.box, ink, paper);
     const places = line.words.map((word, index) => ({ text: word.text, box: boxes?.[index] ?? word.box }));
-    const words = places.flatMap((word) => inkWord(pixels, word.text, word.box, ink, paper, boxes ? 0 : 2) ?? []);
+    const words = places.flatMap((word) => inkWord(bare, word.text, word.box, ink, paper, boxes ? 0 : 2) ?? []);
     if (words.length === 0) continue;
     lines.push({
       ocr: line,
@@ -407,6 +454,7 @@ export async function readPicture(
       paper,
       places,
       words,
+      printed,
       box: {
         x0: Math.min(...words.map((word) => word.left)),
         y0: Math.min(...words.map((word) => word.top)),
@@ -441,9 +489,10 @@ export async function readPicture(
     line.match = match;
   }
 
+  const smear = Math.ceil(2 * enlarged);
   for (const line of lines) {
     if (line.match) line.ink = trueInk(line, matcher.strength(line.match, line.words, enlarged));
-    line.ink = trueHue(pixels, line.box, line.ink, line.paper, Math.ceil(2 * enlarged));
+    line.ink = trueHue(bare, line.box, line.ink, line.paper, smear);
   }
 
   const byRaw = new Map<RawLine, ReadLine>();
@@ -500,6 +549,15 @@ export async function readPicture(
     const [first] = draft.lines;
     const last = draft.lines[draft.lines.length - 1];
     const fontSize = first.fontSize;
+    // Words in a colour of their own, a link say.
+    const shades = read.map((line) =>
+      line.places.flatMap((place, word) => {
+        if (place.text.length < 2) return [];
+        const own = colorsOf(bare, place.box);
+        const shade = trueHue(bare, place.box, own.ink, own.paper, smear);
+        return dyed(shade, read[0].ink) ? [{ word, color: toHex(shade) }] : [];
+      }),
+    );
     const starts = draft.lines.map((line) => place(line.x, line.y + line.height));
     const x = Math.min(...starts.map((start) => start.x));
     const right = Math.max(...draft.lines.map((line, index) => starts[index].x + line.endX - line.x));
@@ -508,6 +566,7 @@ export async function readPicture(
       draft.lines.length > 1 ? clamp((last.y - first.y) / ((draft.lines.length - 1) * fontSize), 0.9, 2.25) : 1.2;
     const spacings = read.map((line) => line.match!.letterSpacing).sort((a, b) => a - b);
     const spacing = clamp(spacings[spacings.length >> 1], -0.05, 0.3);
+    const justified = justifiedText(read);
     const style: BlockStyle = {
       fontSize: round(fontSize),
       // The matched library family, by its own id.
@@ -517,7 +576,7 @@ export async function readPicture(
       bold: first.bold,
       italic: first.italic,
       color: toHex(read[0].ink),
-      align: alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
+      align: justified ? "left" : alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
       lineHeight: round(lineHeight),
     };
     return [
@@ -536,8 +595,9 @@ export async function readPicture(
         ocr: true,
         original: { ...style },
         angle: level.angle || undefined,
+        justified: justified || undefined,
         lines: draft.lines.map((line, index) => {
-          const { box, places } = read[index];
+          const { box, places, printed, match } = read[index];
           const height = (box.y1 - box.y0) * pointsPerPixel;
           const baseline = line.y + line.height;
           const start = starts[index];
@@ -564,6 +624,16 @@ export async function readPicture(
               width: round((word.box.x1 - word.box.x0) * pointsPerPixel),
             })),
             leader: leader ? ([round(along(leader.x0)), round(along(leader.x1))] as [number, number]) : undefined,
+            rules: printed.length
+              ? printed.map((each) => ({
+                  from: round(along(each.x0)),
+                  to: round(along(each.x1)),
+                  top: round((each.y0 - match!.baseline) / match!.fontSize, 3),
+                  bottom: round((each.y1 - match!.baseline) / match!.fontSize, 3),
+                  color: toHex(each.color),
+                }))
+              : undefined,
+            tints: shades[index].length ? shades[index] : undefined,
           };
         }),
       },
