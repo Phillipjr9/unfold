@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { firstBaseline, textBox } from "@/lib/fonts/layout";
+import { firstBaseline, layoutChanged, textBox, type Layout } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
-import { clamp, cn, coverBleed } from "@/lib/format";
+import { clamp, cn } from "@/lib/format";
 import { canvasFrom, loadImage } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
 import type { PageState, TextBlock } from "@/lib/types";
@@ -121,6 +121,48 @@ function useFontLoads(): number {
   return loads;
 }
 
+/** The PDF's own text, changed: it keeps its printed lines. */
+const isRetyped = (block: TextBlock) => Boolean(block.edited && !block.isNew && !block.ocr);
+
+type Retyped = { layout: Layout; font: ReturnType<typeof resolveFont> };
+
+/** Where the lines of retyped blocks go, measured as the exports measure them. */
+function useRetyped(page: PageState, fonts: DocumentFont[], loads: number): Map<string, Retyped> {
+  return useMemo(() => {
+    const result = new Map<string, Retyped>();
+    const blocks = page.blocks.filter(isRetyped);
+    if (blocks.length === 0 || typeof document === "undefined") return result;
+    const context = document.createElement("canvas").getContext("2d");
+    if (!context) return result;
+    for (const block of blocks) {
+      const value = block.text.trim();
+      const font = resolveFont(block, value || block.originalText, fonts);
+      const css = `${font.italic ? "italic " : ""}${font.weight} 100px ${font.css}`;
+      const metrics = fontMetrics(css, loads);
+      const spacing = (block.letterSpacing ?? 0) * block.fontSize;
+      const measure = (text: string) => {
+        context.font = css;
+        context.fontKerning = "normal";
+        return (context.measureText(text).width * block.fontSize) / 100 + spacing * [...text].length;
+      };
+      result.set(block.id, { layout: layoutChanged(block, page, value, measure, metrics), font });
+    }
+    return result;
+  }, [page, fonts, loads]);
+}
+
+/** The box around a retyped block and any lines that run past it. */
+function reachOf(block: TextBlock, { layout }: Retyped) {
+  const x = Math.min(block.x, ...layout.lines.map((line) => line.x));
+  const y = Math.min(block.y, ...layout.lines.map((line) => line.baseline - block.fontSize * 0.9));
+  return {
+    x,
+    y,
+    width: Math.max(block.x + block.width, ...layout.lines.map((line) => line.x + line.width)) - x,
+    height: Math.max(block.y + block.height, ...layout.lines.map((line) => line.baseline + block.fontSize * 0.25)) - y,
+  };
+}
+
 function labelFor(block: TextBlock, index: number): string {
   const text = block.text.trim();
   if (!text) return `Edit deleted text block ${index + 1}`;
@@ -146,6 +188,7 @@ export function PageCanvas({
 }: PageCanvasProps) {
   const { canvas: drawing, needed: redraws, composed } = useRedrawnPicture(page, imageUrl, fonts, onComposed);
   const fontLoads = useFontLoads();
+  const retyped = useRetyped(page, fonts, fontLoads);
 
   const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
     if (!addTextMode) {
@@ -191,28 +234,26 @@ export function PageCanvas({
         />
       ) : null}
 
-      {/* Covers the original ink of changed blocks a little past each box,
+      {/* Covers the original ink of changed lines a little past each one,
           where descenders and glyph edges fall. It sits under all the text,
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
-        {page.blocks.map((block) => {
-          if (!block.edited || block.isNew || block.ocr) return null;
-          const bleed = coverBleed(block);
-          return (
+        {page.blocks.flatMap((block) =>
+          (retyped.get(block.id)?.layout.covers ?? []).map((cover, index) => (
             <div
-              key={block.id}
+              key={`${block.id}:${index}`}
               data-cover={block.id}
               className="absolute"
               style={{
-                left: (block.x - bleed.x) * scale,
-                top: (block.y - bleed.top) * scale,
-                width: (block.width + bleed.x * 2) * scale,
-                height: (block.height + bleed.top + bleed.bottom) * scale,
+                left: cover.x * scale,
+                top: cover.y * scale,
+                width: cover.width * scale,
+                height: cover.height * scale,
                 backgroundColor: block.background,
               }}
             />
-          );
-        })}
+          )),
+        )}
       </div>
 
       <div
@@ -226,10 +267,27 @@ export function PageCanvas({
           const visible = block.isNew || block.edited;
           // Typeset here, rather than already drawn on the picture.
           const typed = visible && !(imageUrl && (isRedrawn(block) || (redraws && composed?.has(block.id))));
+          const own = retyped.get(block.id);
           const label = labelFor(block, index);
           let style: CSSProperties;
 
-          if (!typed) {
+          if (own) {
+            const area = reachOf(block, own);
+            style = {
+              left: area.x * scale,
+              top: area.y * scale,
+              width: Math.max(8, area.width * scale),
+              height: Math.max(4, area.height * scale),
+              fontSize: Math.max(3, block.fontSize * scale),
+              lineHeight: block.lineHeight,
+              letterSpacing: block.letterSpacing ? `${block.letterSpacing}em` : undefined,
+              fontFamily: own.font.css,
+              fontWeight: own.font.weight,
+              fontStyle: own.font.italic ? "italic" : "normal",
+              textAlign: "left",
+              color: block.color,
+            };
+          } else if (!typed) {
             const area = visible ? boundsOf(block, composed?.get(block.id)) : block;
             style = {
               left: area.x * scale,
@@ -262,16 +320,6 @@ export function PageCanvas({
               fontStyle: slant ? "italic" : "normal",
               textAlign: block.align,
               color: block.color,
-              // Text that grows past the printed box covers what it runs over,
-              // as it does in the exported file.
-              ...(block.isNew || block.ocr
-                ? {}
-                : {
-                    backgroundImage: `linear-gradient(to bottom, transparent ${(bottom - top + block.fontSize * 0.35) * scale}px, ${block.background} 0)`,
-                    backgroundSize: `${block.width * scale}px 100%`,
-                    backgroundPosition: `${(block.x - box.x) * scale}px 0`,
-                    backgroundRepeat: "no-repeat",
-                  }),
             };
           }
 
@@ -292,7 +340,29 @@ export function PageCanvas({
                 onSelectBlock(block.id);
               }}
             >
-              {typed ? (
+              {own ? (
+                own.layout.lines.map((line, position) => {
+                  const area = reachOf(block, own);
+                  const size = Math.max(3, block.fontSize * scale);
+                  return (
+                    <span
+                      key={position}
+                      className="absolute whitespace-pre"
+                      style={{
+                        left: (line.x - area.x) * scale,
+                        top: (line.baseline - area.y) * scale - size,
+                        lineHeight: 0,
+                        wordSpacing: line.spread ? line.spread * scale : undefined,
+                      }}
+                    >
+                      {/* A strut ending on the baseline. CSS line boxes round the
+                          font's ascent, which would move the text off the printed line. */}
+                      <i aria-hidden="true" className="inline-block align-baseline" style={{ height: size }} />
+                      {line.text}
+                    </span>
+                  );
+                })
+              ) : typed ? (
                 block.text.length > 0 ? (
                   // A block of its own, so the button doesn't centre it.
                   <span className="block">{block.text}</span>

@@ -18,6 +18,7 @@ import type {
   BlockStyle,
   PageState,
   TextBlock,
+  TextLine,
 } from "@/lib/types";
 import { MAX_PAGES } from "@/lib/types";
 
@@ -33,6 +34,7 @@ type ViewportLike = {
 type PdfPageLike = {
   getViewport(params: { scale: number }): ViewportLike;
   getTextContent(): Promise<unknown>;
+  getOperatorList(): Promise<OperatorList>;
   render(params: { canvas: HTMLCanvasElement; viewport: ViewportLike; background?: string }): {
     promise: Promise<void>;
   };
@@ -281,11 +283,48 @@ function isMark(value: string): boolean {
   return value.trim().length <= 3 && !/[\p{L}\p{N}]/u.test(value);
 }
 
+/** A bullet or a list number standing by itself at the start of a line. */
+const isMarker = (value: string) => isMark(value) || /^\(?(?:\d{1,2}|[a-z]|[ivx]{1,4})[.)]$/i.test(value.trim());
+
+type OperatorList = { fnArray: number[]; argsArray: unknown[][] };
+
+/**
+ * The page's letters in the order they are drawn, and which of them follow a
+ * real space. Text extraction can't tell a space from a tracked-out gap.
+ */
+function drawnLetters(list: OperatorList, showText: number): { text: string; spaced: Set<number> } {
+  let text = "";
+  const spaced = new Set<number>();
+  for (const [index, fn] of list.fnArray.entries()) {
+    if (fn !== showText) continue;
+    for (const glyph of list.argsArray[index][0] as Array<{ unicode?: string } | number | null>) {
+      if (!glyph || typeof glyph !== "object" || !glyph.unicode) continue;
+      if (/\s/.test(glyph.unicode)) spaced.add(text.length);
+      else text += glyph.unicode;
+    }
+  }
+  return { text, spaced };
+}
+
+/**
+ * Letter-spaced capitals come through a letter at a time, as "N E X T": put each
+ * word back together. Its tracking is measured later, from its width.
+ */
+function untracked(value: string, drawn: ReturnType<typeof drawnLetters>): string {
+  // Some files never write a space at all; theirs can't be trusted to say.
+  if (drawn.spaced.size === 0 || !/^\s*(?:[\p{Lu}\p{N}&]\s+){2,}[\p{Lu}\p{N}]\s*$/u.test(value)) return value;
+  const letters = value.replace(/\s/g, "");
+  const at = drawn.text.indexOf(letters);
+  if (at < 0) return value;
+  return [...letters].map((letter, i) => (i > 0 && drawn.spaced.has(at + i) ? ` ${letter}` : letter)).join("");
+}
+
 function buildLines(
   pdfjs: PdfJs,
   textContent: TextContentLike,
   viewport: ViewportLike,
   collector: FontCollector,
+  drawn: ReturnType<typeof drawnLetters>,
 ): RawLine[] {
   const rawLines: RawLine[] = [];
 
@@ -321,7 +360,7 @@ function buildLines(
     const y = clamp(baseline - fontSize, 0, Math.max(0, viewport.height - fontSize * 0.5));
     const width = Math.max(1.5, Number(item.width ?? 0) * viewport.scale);
     const cy = y + fontSize / 2;
-    const text = item.str.replace(/\u00a0/g, " ");
+    const text = untracked(item.str.replace(/\u00a0/g, " "), drawn);
 
     let targetIndex = -1;
     for (let index = rawLines.length - 1; index >= 0; index -= 1) {
@@ -349,6 +388,8 @@ function buildLines(
         gap > Math.max(0.9, fontSize * 0.12) &&
         !/\s$/.test(line.raw) &&
         !/^\s/.test(text);
+      // Words set apart from a bullet keep their place when the line is retyped.
+      if (line.lead === undefined && isMarker(line.raw) && !isMarker(text) && gap > fontSize * 0.35) line.lead = x;
       // A line that so far was only a bullet takes the font of the words after it.
       if (isMark(line.raw) && !isMark(text)) {
         Object.assign(line, { fontFamily: family, fontName, docFont, bold, italic });
@@ -379,7 +420,7 @@ function buildLines(
     }
   }
 
-  return rawLines
+  const lines = rawLines
     .map((line) => {
       const cleaned = line.raw.replace(/[ \t]{2,}/g, " ").trim();
       const width = Math.max(2, line.endX - line.x);
@@ -387,6 +428,16 @@ function buildLines(
       return { ...next, align: detectAlign({ ...next, endX: line.x + width }, viewport.width) };
     })
     .filter((line) => line.raw.length > 0);
+
+  // Neighbouring lines about one middle are centred, wherever on the page.
+  for (const [index, line] of lines.entries()) {
+    const next = lines[index + 1];
+    if (!next || Math.abs(next.y - line.y - line.height) > line.fontSize * 0.7) continue;
+    if (Math.abs(next.x + next.endX - line.x - line.endX) > 1.6) continue;
+    if (Math.abs(next.x - line.x) <= 2 || Math.abs(next.endX - line.endX) <= 2) continue;
+    line.align = next.align = "center";
+  }
+  return lines;
 }
 
 type Rgb = { r: number; g: number; b: number };
@@ -504,6 +555,84 @@ function sampleBlockColors(
   return { color: toHex(average), background: toHex(background) };
 }
 
+/** A figure: a price, a count, a percentage. Columns of them line up on the right. */
+const isFigure = (value: string) => /^[(+−-]?[$€£¥₹]?\s?\d[\d,.\s]*(?:%|\s?[$€£]|\s?[A-Z]{3})?\)?$/.test(value.trim());
+
+/**
+ * Which edge a block keeps when its words change: judged from how its own lines
+ * line up, or for a single line, from what it lines up with on the page.
+ */
+function alignmentOf(draft: ParagraphDraft, all: RawLine[], pageWidth: number): BlockAlign {
+  const { lines } = draft;
+  const size = lines[0].fontSize;
+  if (lines.length > 1) {
+    const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
+    if (spread(lines.map((line) => line.x)) <= size * 0.5) return "left";
+    const middles = spread(lines.map((line) => (line.x + line.endX) / 2));
+    const ends = spread(lines.map((line) => line.endX));
+    if (ends <= size * 0.3 && ends < middles) return "right";
+    return middles <= size * 0.5 ? "center" : draft.align;
+  }
+
+  const [line] = lines;
+  if (draft.align === "center" || line.x < pageWidth * 0.3) return draft.align;
+  // Only a shared edge whose opposite edges differ says anything.
+  let left = 0;
+  let right = 0;
+  // Figures of one width share both edges, and so does their heading.
+  let column = false;
+  for (const other of all) {
+    if (other === line || Math.abs(other.cy - line.cy) < size * 0.5) continue;
+    const starts = Math.abs(other.x - line.x);
+    const ends = Math.abs(other.endX - line.endX);
+    if (starts <= 0.8 && ends > 2) left += 1;
+    if (ends <= 0.8 && starts > 2) right += 1;
+    if (ends <= 0.8 && (isFigure(line.raw) || (starts <= 0.8 && isFigure(other.raw)))) column = true;
+  }
+  if (right > left || (left === 0 && column && line.x > pageWidth * 0.45)) return "right";
+  // Alone against the right margin, as far in as the text is on the left.
+  const margin = Math.min(...all.map((each) => each.x));
+  return left === 0 && line.x > pageWidth * 0.5 && Math.abs(pageWidth - line.endX - margin) < 2 ? "right" : draft.align;
+}
+
+/**
+ * Room a line had left for the first word of the next one. A paragraph wraps
+ * because that word didn't fit; where it would have, the line was ended there.
+ */
+function spareAfter(line: RawLine, next: RawLine, right: number): number {
+  const word = next.raw.split(" ")[0];
+  const wanted = ((next.endX - next.x) * word.length) / Math.max(1, next.raw.length);
+  return right - line.endX - line.fontSize * 0.25 - wanted;
+}
+
+/**
+ * How a block's lines follow one another: whether its text is justified, and
+ * which lines were ended on purpose, like the rows of an address or a centred
+ * note. Changed words stay between those breaks; the rest reflow.
+ */
+function lineBreaks(lines: RawLine[], align: BlockAlign): { justified: boolean; breaks: Set<number> } {
+  const right = Math.max(...lines.map((line) => line.endX));
+  const inner = lines.slice(0, -1);
+  const full = inner.map((line) => Math.abs(line.endX - right) < 1.5);
+  const justified =
+    align === "left" &&
+    full.filter(Boolean).length >= 2 &&
+    inner.every((line, i) => full[i] || spareAfter(line, lines[i + 1], right) > line.fontSize);
+
+  const breaks = new Set<number>();
+  for (const [i, line] of inner.entries()) {
+    const next = lines[i + 1];
+    const carriesOn = /^\p{Ll}/u.test(next.raw);
+    if (carriesOn && /[-‐‑]$/.test(line.raw)) continue;
+    const spare = spareAfter(line, next, right);
+    const ended = justified
+      ? !full[i]
+      : align !== "left" || spare > line.fontSize * (carriesOn ? 1.5 : 0.3) || (!carriesOn && line.raw.length < 40);
+    if (ended) breaks.add(i);
+  }
+  return { justified, breaks };
+}
+
 function blocksFromParagraphs(
   drafts: ParagraphDraft[],
   pageWidth: number,
@@ -513,8 +642,18 @@ function blocksFromParagraphs(
   renderScale: number,
   printed: PrintedWidths,
 ): TextBlock[] {
-  void pageWidth;
   const blocks: TextBlock[] = [];
+  const all = drafts.flatMap((draft) => draft.lines);
+  // How the page's paragraphs are leaded, for a line with no neighbour to show it.
+  const leadings = drafts.flatMap(({ lines }) =>
+    lines.length > 1
+      ? [{ size: lines[0].fontSize, ratio: (lines[lines.length - 1].y - lines[0].y) / ((lines.length - 1) * lines[0].fontSize) }]
+      : [],
+  );
+  const leadingFor = (size: number) => {
+    const alike = leadings.filter((each) => Math.abs(each.size - size) < size * 0.1).map((each) => each.ratio);
+    return alike.sort((a, b) => a - b)[alike.length >> 1] ?? 1.2;
+  };
 
   for (const draft of drafts) {
     const lines = draft.lines;
@@ -522,7 +661,9 @@ function blocksFromParagraphs(
     const last = lines[lines.length - 1];
     if (!first || !last) continue;
 
-    const text = joinParagraphLines(lines);
+    const align = alignmentOf(draft, all, pageWidth);
+    const { justified, breaks } = lineBreaks(lines, align);
+    const text = joinParagraphLines(lines, breaks);
     if (!text) continue;
 
     const left = Math.min(...lines.map((line) => line.x));
@@ -531,10 +672,11 @@ function blocksFromParagraphs(
     const bottom = Math.max(...lines.map((line) => line.y + line.height));
     const width = Math.max(4, right - left);
     const height = Math.max(4, bottom - top);
-    const lineHeight =
-      lines.length > 1
-        ? clamp((last.y - first.y) / ((lines.length - 1) * first.fontSize), 1.0, 2.25)
-        : 1.2;
+    const lineHeight = clamp(
+      lines.length > 1 ? (last.y - first.y) / ((lines.length - 1) * first.fontSize) : leadingFor(first.fontSize),
+      1.0,
+      2.25,
+    );
 
     const style: BlockStyle = {
       fontSize: Math.round(first.fontSize * 100) / 100,
@@ -544,7 +686,7 @@ function blocksFromParagraphs(
       bold: first.bold,
       italic: first.italic,
       color: FALLBACK_INK,
-      align: draft.align,
+      align,
       lineHeight: Math.round(lineHeight * 100) / 100,
     };
     const colors = sampleBlockColors(
@@ -557,8 +699,6 @@ function blocksFromParagraphs(
 
     const id = newId("blk");
     // Justified text spreads its words, so its widths say nothing about tracking.
-    const justified =
-      lines.length > 2 && lines.slice(0, -1).every((line) => Math.abs(line.endX - right) < 1.5);
     if (!justified) printed.set(id, lines.flatMap((line) => line.pieces ?? []));
 
     blocks.push({
@@ -572,11 +712,13 @@ function blocksFromParagraphs(
       background: colors.background,
       isNew: false,
       edited: false,
+      justified: justified || undefined,
       lines: lines.map((line) => ({
         text: line.raw,
         x: Math.round(line.x * 100) / 100,
         baseline: Math.round((line.y + line.height) * 100) / 100,
         width: Math.round((line.endX - line.x) * 100) / 100,
+        lead: line.lead === undefined ? undefined : Math.round(line.lead * 100) / 100,
       })),
       original: { ...style, color: colors.color },
       ...style,
@@ -590,8 +732,8 @@ function blocksFromParagraphs(
 type PrintedWidths = Map<string, Array<{ text: string; width: number }>>;
 
 /**
- * Where a heading was tracked out, measure by how much, so retyped text keeps
- * the same width as the original.
+ * How the printed lines were spaced, so retyped text matches: the tracking of a
+ * heading that was tracked out, and whether a two-line paragraph was justified.
  */
 async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts: DocumentFont[]): Promise<void> {
   const context = document.createElement("canvas").getContext("2d");
@@ -613,6 +755,18 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
         continue;
       }
       context.font = `${style} ${font.css}`;
+
+      // Two lines are too few to see justification by eye; but then the first is
+      // stretched past its natural width, and the last is not.
+      const [first, second] = block.lines ?? [];
+      if (block.align === "left" && block.lines?.length === 2 && !block.text.includes("\n") && first.text.split(" ").length > 2) {
+        const stretch = (line: TextLine) => line.width / ((context.measureText(line.text).width * block.fontSize) / 100);
+        if (stretch(first) > 1.015 && Math.abs(stretch(second) - 1) < 0.008) {
+          block.justified = true;
+          continue;
+        }
+      }
+
       let natural = 0;
       let actual = 0;
       let letters = 0;
@@ -623,7 +777,7 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
       }
       if (natural <= 0 || letters === 0 || Math.abs(actual / natural - 1) < 0.015) continue;
       const spacing = (actual - natural) / letters / block.fontSize;
-      if (spacing < -0.06 || spacing > 0.4) continue;
+      if (spacing < -0.06 || spacing > 0.6) continue;
       const value = Math.round(spacing * 1000) / 1000;
       block.letterSpacing = value;
       if (block.original) block.original.letterSpacing = value;
@@ -651,10 +805,11 @@ async function analyzePage(
   const context = canvas.getContext("2d");
   if (!context) throw new Error("The PDF page couldn’t be read.");
 
-  await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText });
+  const operators = await page.getOperatorList();
+  await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText }, operators);
   const textContent = (await page.getTextContent()) as unknown as TextContentLike;
   const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  const lines = buildLines(pdfjs, textContent, viewport, collector);
+  const lines = buildLines(pdfjs, textContent, viewport, collector, drawnLetters(operators, pdfjs.OPS.showText));
   const bodyLines = lines.filter(
     (line) => line.align === "left" && line.raw.length >= 25,
   );

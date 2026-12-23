@@ -288,10 +288,13 @@ function polishSegment(segment: string): string {
 function mapLines(text: string, transform: (content: string, line: string) => string): string {
   return text
     .split("\n")
-    .map((line) => {
+    .map((line, index, lines) => {
       const prefix = BULLET_PREFIX.exec(line)?.[1] ?? "";
       const content = prefix ? line.slice(prefix.length) : line;
-      return prefix + transform(content, line);
+      const result = transform(content, line);
+      // A line that carries on from the one before keeps its small letter.
+      const carriesOn = index > 0 && !prefix && /^\p{Ll}/u.test(content) && !/[.!?]["')\]]*\s*$/.test(lines[index - 1]);
+      return prefix + (carriesOn ? result.charAt(0).toLowerCase() + result.slice(1) : result);
     })
     .join("\n");
 }

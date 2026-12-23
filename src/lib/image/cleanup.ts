@@ -2,7 +2,8 @@
  * What the editor and the exports share for changed text on a page image.
  * Text read from a picture is redrawn by `compose.ts`; this covers the rest.
  */
-import { coverBleed, normalizeHexColor } from "@/lib/format";
+import type { Rect } from "@/lib/fonts/layout";
+import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock } from "@/lib/types";
 
 /** Blocks whose printed words have to go. */
@@ -11,19 +12,12 @@ export function changedBlocks(page: PageState): TextBlock[] {
 }
 
 /** Rendered PDF text sits on flat colour, which was sampled on import. */
-export function coverChangedBlocks(context: CanvasRenderingContext2D, page: PageState): void {
+export function paintCovers(context: CanvasRenderingContext2D, page: PageState, covers: Array<Rect & { color: string }>): void {
   const sx = context.canvas.width / page.width;
   const sy = context.canvas.height / page.height;
-  for (const block of changedBlocks(page)) {
-    if (block.ocr) continue;
-    const bleed = coverBleed(block);
-    context.fillStyle = normalizeHexColor(block.background, "#ffffff");
-    context.fillRect(
-      (block.x - bleed.x) * sx,
-      (block.y - bleed.top) * sy,
-      (block.width + bleed.x * 2) * sx,
-      (block.height + bleed.top + bleed.bottom) * sy,
-    );
+  for (const cover of covers) {
+    context.fillStyle = normalizeHexColor(cover.color, "#ffffff");
+    context.fillRect(cover.x * sx, cover.y * sy, cover.width * sx, cover.height * sy);
   }
 }
 

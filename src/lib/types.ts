@@ -55,6 +55,8 @@ export type TextBlock = BlockStyle & {
   ocr?: boolean;
   /** How far a line read from a picture is tilted, in degrees clockwise. */
   angle?: number;
+  /** A PDF paragraph printed flush on both sides, so changed lines are set that way. */
+  justified?: boolean;
   /**
    * The text as printed, line by line, for placing selectable text on export.
    */
@@ -74,6 +76,8 @@ export type TextLine = {
   words?: Array<{ text: string; x: number; width: number }>;
   /** and where a row of dot leaders beside it starts and ends. */
   leader?: [number, number];
+  /** For a PDF line that starts with a bullet set apart: where its words start. */
+  lead?: number;
 };
 
 export type PageState = {

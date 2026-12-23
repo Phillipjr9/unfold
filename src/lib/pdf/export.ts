@@ -3,11 +3,11 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { placeLines } from "@/lib/fonts/layout";
+import { layoutChanged, piecesOf, placeLines, type Layout, type Rect } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
-import { canvasFrom, changedBlocks, coverChangedBlocks, loadImage } from "@/lib/image/cleanup";
+import { canvasFrom, changedBlocks, loadImage, paintCovers } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
 import { decodePicture, drawBitmap } from "@/lib/image/import";
@@ -101,6 +101,8 @@ async function pageImage(
   input: ExportInput,
   page: PageState,
   index: number,
+  /** Where the PDF's own changed words are. */
+  covers: Array<Rect & { color: string }>,
 ): Promise<{ bytes: ArrayBuffer; composed: Map<string, Composed> }> {
   const rendered = input.images[page.sourcePageIndex as number];
   if (!rendered) {
@@ -125,7 +127,7 @@ async function pageImage(
 
   canvas ??= canvasFrom(await loadImage(rendered));
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  coverChangedBlocks(context, page);
+  paintCovers(context, page, covers);
   // Words that stay are in the image; new ones are set as PDF text on top.
   const composed = await composePicture(context, page, input.fonts ?? [], { typeset: false });
   return { bytes: await dataUrlBytes(canvas.toDataURL("image/jpeg", 0.95)), composed };
@@ -191,18 +193,10 @@ async function drawHiddenText(
   }
 }
 
-/** Set one changed block. Returns how many characters were simplified. */
-async function drawChangedText(
-  writer: PdfTextWriter,
-  pdfPage: PDFPage,
-  block: TextBlock,
-  page: PageState,
-  fonts: DocumentFont[],
-  fill: (x: number, y: number, width: number, height: number, color: string) => void,
-): Promise<number> {
+/** A changed or added block, wrapped and placed with the fonts it will be written in. */
+async function setText(writer: PdfTextWriter, block: TextBlock, page: PageState, fonts: DocumentFont[]) {
   const value = block.text.trim();
-  if (!value) return 0;
-  const resolved = resolveFont(block, value, fonts);
+  const resolved = resolveFont(block, value || block.originalText, fonts);
   const faces = await writer.chain(resolved);
   const size = clamp(block.fontSize, 4, 300);
   const spacing = (block.letterSpacing ?? 0) * size;
@@ -221,23 +215,27 @@ async function drawChangedText(
     ascent: faces[0].ascent ?? faces[1]?.ascent ?? METRICS.ascent,
     descent: faces[0].descent ?? faces[1]?.descent ?? METRICS.descent,
   };
-  const lines = placeLines(block, page, writable, measure, metrics);
+  // The PDF's own text keeps its printed lines; added text just wraps.
+  const layout: Layout =
+    !block.isNew && !block.ocr
+      ? layoutChanged(block, page, writable, measure, metrics)
+      : { lines: writable ? placeLines(block, page, writable, measure, metrics) : [], kept: [], covers: [] };
+  return { faces, size, spacing, simplified, measure, layout };
+}
 
-  // A replacement that runs longer than its box covers what it runs over,
-  // as it does on screen.
-  const bottom = (lines[lines.length - 1]?.baseline ?? 0) + size * 0.3;
-  if (!block.isNew && !block.ocr && bottom > block.y + block.height + size * 0.35) {
-    fill(block.x, block.y + block.height, block.width, bottom - block.y - block.height, block.background);
-  }
+type SetText = Awaited<ReturnType<typeof setText>>;
 
-  for (const line of lines) {
-    await writer.draw(pdfPage, prepare(line.text, faces).runs, line.x, line.baseline, {
-      size,
-      spacing,
-      color: unit(block.color),
-    });
+/** Write a block set by `setText`. */
+async function drawText(writer: PdfTextWriter, pdfPage: PDFPage, block: TextBlock, set: SetText): Promise<void> {
+  for (const line of set.layout.lines) {
+    for (const piece of piecesOf(line, set.measure)) {
+      await writer.draw(pdfPage, prepare(piece.text, set.faces).runs, piece.x, line.baseline, {
+        size: set.size,
+        spacing: set.spacing,
+        color: unit(block.color),
+      });
+    }
   }
-  return simplified;
 }
 
 async function exportPdf(input: ExportInput): Promise<ExportResult> {
@@ -280,13 +278,19 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
     }
 
     const pdfPage = output.addPage([page.width, page.height]);
-    const fill = (x: number, y: number, width: number, height: number, color: string) =>
-      pdfPage.drawRectangle({ x, y: page.height - y - height, width, height, color: pdfLib.rgb(...unit(color)) });
+    // Changed words are placed first: it decides what has to be painted out.
+    const typed = new Map<string, SetText>();
+    for (const block of page.blocks) {
+      if (block.edited && !block.isNew && !block.ocr) typed.set(block.id, await setText(writer, block, page, fonts));
+    }
     let composed = new Map<string, Composed>();
     if (page.sourcePageIndex === null) {
-      fill(0, 0, page.width, page.height, page.background);
+      pdfPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: pdfLib.rgb(...unit(page.background)) });
     } else {
-      const background = await pageImage(input, page, index);
+      const covers = page.blocks.flatMap((block) =>
+        (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })),
+      );
+      const background = await pageImage(input, page, index, covers);
       composed = background.composed;
       const image = await output.embedJpg(background.bytes);
       pdfPage.drawImage(image, { x: 0, y: 0, width: page.width, height: page.height });
@@ -298,7 +302,13 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
       if (redrawn) {
         simplified += await drawComposedText(writer, pdfPage, block, redrawn, Boolean(input.selectableText));
       } else if (block.isNew || block.edited) {
-        simplified += await drawChangedText(writer, pdfPage, block, page, fonts, fill);
+        const set = typed.get(block.id) ?? (await setText(writer, block, page, fonts));
+        simplified += set.simplified;
+        await drawText(writer, pdfPage, block, set);
+        // Lines left as printed are in the image; they stay findable.
+        if (set.layout.kept.length) {
+          await drawHiddenText(writer, pdfPage, { ...block, lines: set.layout.kept }, page, fonts);
+        }
       } else if (input.selectableText) {
         await drawHiddenText(writer, pdfPage, block, page, fonts);
       }

@@ -116,9 +116,13 @@ export class FontCollector {
   constructor(private carried: Set<string> | null = null) {}
 
   /** Read the fonts a page uses. Call once per page, before `keyFor`. */
-  async addPage(pdfPage: unknown, ops: { setFont: number; showText: number }): Promise<void> {
+  async addPage(
+    pdfPage: unknown,
+    ops: { setFont: number; showText: number },
+    operators?: { fnArray: number[]; argsArray: unknown[][] },
+  ): Promise<void> {
     const page = pdfPage as PdfPageWithFonts;
-    const list = await page.getOperatorList();
+    const list = operators ?? (await page.getOperatorList());
     const used = new Map<string, Glyph[]>();
     let current = "";
     for (let i = 0; i < list.fnArray.length; i += 1) {

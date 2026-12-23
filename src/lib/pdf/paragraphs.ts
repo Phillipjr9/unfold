@@ -22,6 +22,8 @@ export type RawLine = {
   level?: number;
   /** The printed width of each run of text, for measuring letter spacing. */
   pieces?: Array<{ text: string; width: number }>;
+  /** For a line starting with a bullet set apart: where the words after it start. */
+  lead?: number;
 };
 
 export type ParagraphDraft = {
@@ -99,20 +101,20 @@ export function groupParagraphs(lines: RawLine[], bodySize: number): ParagraphDr
   return drafts;
 }
 
-export function joinParagraphLines(lines: RawLine[]): string {
+/** The paragraph's text. `breaks` names the lines that were ended on purpose. */
+export function joinParagraphLines(lines: RawLine[], breaks?: Set<number>): string {
   let text = "";
-  for (const line of lines) {
-    const piece = line.raw.trim();
-    if (!piece) continue;
-    if (!text) {
-      text = piece;
-      continue;
+  let ended = false;
+  for (const [index, line] of lines.entries()) {
+    const piece = line.raw.replace(/\s+/g, " ").trim();
+    if (piece) {
+      if (!text) text = piece;
+      else if (ended) text = `${text}\n${piece}`;
+      else if (/[-‐‑]$/.test(text) && /^[a-zà-ÿ]/.test(piece)) text = `${text.slice(0, -1)}${piece}`;
+      else text = `${text} ${piece}`;
+      ended = false;
     }
-    if (/[-‐‑]$/.test(text) && /^[a-zà-ÿ]/.test(piece)) {
-      text = `${text.slice(0, -1)}${piece}`;
-    } else {
-      text = `${text} ${piece}`;
-    }
+    if (breaks?.has(index)) ended = true;
   }
-  return text.replace(/\s+/g, " ").trim();
+  return text;
 }
