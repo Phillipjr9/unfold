@@ -126,14 +126,15 @@ const sameFamily = (a: string, b: string | undefined) =>
 
 /**
  * Slight letter spacing only fits a block's printed font to its printed width,
- * so it is dropped with that font. Wide spacing is part of the design.
+ * so it is dropped with that font. Wide spacing is part of the design. A font
+ * matched to a picture can need more fitting than one the file names.
  */
 function spacingFor(block: TextBlock, next: Pick<TextBlock, "fontFamily" | "docFont">) {
   const same = (font: Pick<TextBlock, "fontFamily" | "docFont">) =>
     font.docFont || next.docFont ? font.docFont === next.docFont : font.fontFamily === next.fontFamily;
   if (block.original && same(block.original)) return block.original.letterSpacing;
   if (same(block)) return block.letterSpacing;
-  return Math.abs(block.letterSpacing ?? 0) < 0.05 ? undefined : block.letterSpacing;
+  return Math.abs(block.letterSpacing ?? 0) < (block.ocr ? 0.1 : 0.05) ? undefined : block.letterSpacing;
 }
 
 /**
