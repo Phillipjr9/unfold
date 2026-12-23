@@ -3,7 +3,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
 import { barsOf, firstBaseline, growthsOf, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
-import { resolveFont } from "@/lib/fonts/resolve";
+import { ligate } from "@/lib/fonts/ligatures";
+import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import { canvasFrom, loadImage } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
@@ -157,7 +158,7 @@ function useRetyped(page: PageState, fonts: DocumentFont[], loads: number): Map<
       const measure = (text: string) => {
         context.font = css;
         context.fontKerning = "normal";
-        return (context.measureText(text).width * block.fontSize) / 100 + spacing * [...text].length;
+        return (context.measureText(ligate(text, joinsOf(font))).width * block.fontSize) / 100 + spacing * [...text].length;
       };
       settings.set(block.id, { text: value, measure, metrics, font });
     }
@@ -306,6 +307,9 @@ export function PageCanvas({
               fontSize: Math.max(3, block.fontSize * scale),
               lineHeight: block.lineHeight,
               letterSpacing: block.letterSpacing ? `${block.letterSpacing}em` : undefined,
+              // Blocks are set without ligatures, as the export sets them. Where the PDF's
+              // own text joins its letters and Unfold's copy of its font is used, join them.
+              fontVariantLigatures: own.font.ligatures && !joinsOf(own.font) ? "common-ligatures" : undefined,
               fontFamily: own.font.css,
               fontWeight: own.font.weight,
               fontStyle: own.font.italic ? "italic" : "normal",
@@ -400,7 +404,7 @@ export function PageCanvas({
                         {/* A strut ending on the baseline. CSS line boxes round the
                             font's ascent, which would move the text off the printed line. */}
                         <i aria-hidden="true" className="inline-block align-baseline" style={{ height: size }} />
-                        {line.text}
+                        {ligate(line.text, joinsOf(own.font))}
                       </span>
                       {bars("over")}
                     </Fragment>

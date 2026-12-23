@@ -21,8 +21,9 @@ import { printedOn, unprint, type Printed } from "./bars";
 import type { Rgb } from "./erase";
 import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
 import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
+import type { LibraryFamily } from "@/lib/fonts/library";
 import { createOcrWorker, recognizeLines, type OcrBox, type OcrLine } from "./ocr";
-import { wordBoxes } from "./words";
+import { footing, wordBoxes } from "./words";
 
 /** Font matching is the slow part; other lines copy their nearest neighbour. */
 const MAX_MATCHED_LINES = 48;
@@ -469,9 +470,13 @@ export async function readPicture(
 
   const matcher = createMatcher(enlarged);
   const toMatch = [...lines].sort((a, b) => b.ocr.text.length - a.ocr.text.length).slice(0, MAX_MATCHED_LINES);
+  // A page reuses its fonts, and a short line says little about its own, so
+  // what longer lines matched is tried on the shorter ones too.
+  const seen = new Set<LibraryFamily>();
   for (const [index, line] of toMatch.entries()) {
     onProgress?.(0.4 + (index / toMatch.length) * 0.6, `Matching fonts, line ${index + 1} of ${toMatch.length}…`);
-    line.ranked = await matcher.rank(line.words);
+    line.ranked = await matcher.rank(line.words, [...seen]);
+    if (line.ranked[0] && seen.size < 6) seen.add(line.ranked[0].family);
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   settleFonts(lines);
@@ -492,7 +497,16 @@ export async function readPicture(
 
   const smear = Math.ceil(2 * enlarged);
   for (const line of lines) {
-    if (line.match) line.ink = trueInk(line, matcher.strength(line.match, line.words, enlarged));
+    if (line.match) {
+      // Where the print stands says better than the font does.
+      const { match } = line;
+      const reach = Math.max(2, match.fontSize * 0.1);
+      const under = line.printed.filter((each) => !each.fill && each.y0 > match.baseline - reach);
+      const rule = Math.min(Infinity, ...under.map((each) => each.y0));
+      const stands = footing(bare, line.box, match.baseline, reach, line.ink, line.paper, rule);
+      if (stands !== null) line.match = { ...match, baseline: stands };
+      line.ink = trueInk(line, matcher.strength(line.match!, line.words, enlarged));
+    }
     line.ink = trueHue(bare, line.box, line.ink, line.paper, smear);
   }
 

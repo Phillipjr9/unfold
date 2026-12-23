@@ -361,8 +361,11 @@ class Matcher {
     return solid.reduce((sum, value) => sum + value, 0) / solid.length;
   }
 
-  /** The best faces for one line, most alike first. Words are in reading order. */
-  async rank(words: InkWord[]): Promise<FaceMatch[]> {
+  /**
+   * The best faces for one line, most alike first. Words are in reading order.
+   * The families in `also` are looked at closely whatever a first look says.
+   */
+  async rank(words: InkWord[], also: LibraryFamily[] = []): Promise<FaceMatch[]> {
     const telling = [...words].sort((a, b) => b.text.length - a.text.length);
     const pick = (count: number) => {
       const chosen = new Set(telling.slice(0, count));
@@ -380,7 +383,7 @@ class Matcher {
       }
     }
     first.sort((a, b) => b.score - a.score);
-    const shortlist = [...new Set(first.map((match) => match.family))].slice(0, 10);
+    const shortlist = new Set([...new Set(first.map((match) => match.family))].slice(0, 10).concat(also));
 
     const final: FaceMatch[] = [];
     const more = pick(6);

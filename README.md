@@ -51,7 +51,7 @@ paragraphs that sit exactly where they were:
   print, for instance), new words are set in the library family.
 
 The panel on the right says which of these applies to the selected block. The
-library is 39 open-licence families in Latin scripts, served by the app itself.
+library is 44 open-licence families in Latin scripts, served by the app itself.
 
 ### Your own fonts
 

@@ -17,7 +17,6 @@ import { paintCovers } from "./cleanup";
 import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
-import { sharp } from "./patch";
 import type { Seated } from "./print";
 import { growthOf, makeRoom, shiftOf, type Growth, type Shift } from "./reflow";
 
@@ -264,6 +263,9 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   /** What a word's pen passes over before its ink starts and after it ends, where that is known. */
   const lead = (token: { text: string; style?: Seated }) => (exact ? beside(token.text, "before", token.style) : 0);
   const tail = (token: { text: string; style?: Seated }) => (exact ? beside(token.text, "after", token.style) : 0);
+  /** The pen starts a little before a letter's ink, more for some letters than others. */
+  const bearing = (token: { text: string; style?: Seated } | undefined, side: "before" | "after") =>
+    token ? beside(token.text, side, token.style) : 0;
 
   const edge =
     block.justified && block.align === "left" && (lines.length > 1 || block.column !== undefined)
@@ -277,7 +279,7 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
     .filter((space) => space > 0);
   const space = (exact ? wordSpace : median(spaces)) ?? wordSpace ?? measure(" ").advance;
   // The printed space after one word or before the next, so layout is unchanged where the words are.
-  const gap = (a: Token, b: Token) => {
+  const gap = (a: Token, b: Token, stretch = false) => {
     /** A printed gap between ink, allowing for different letters now facing each other. */
     const reused = (left: Word, right: Word) =>
       right.x -
@@ -291,6 +293,8 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
     if (a.old && after && after.line === a.old.line && !full(a.old.line)) return reused(a.old, after);
     const before = b.old && printed[b.old.index - 1];
     if (b.old && before && before.line === b.old.line && !full(b.old.line)) return reused(before, b.old);
+    // A stretched line shares its slack evenly from pen to pen, not from ink to ink.
+    if (stretch) return bearing(a, "after") + (wordSpace ?? measure(" ").advance) + bearing(b, "before");
     return tail(a) + space + lead(b);
   };
   const inkWidth = (token: Token) => {
@@ -322,8 +326,8 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   /** Where the pen started a row on the printed page, and where it finished. */
   const pens = (row: number) => {
     const { from, to } = extent(row);
-    const words = lines[row]?.words ? printed.filter((word) => word.line === row) : printed.filter((word) => word.line === lines.length - 1);
-    return { from: from - (words.length ? lead(words[0]) : 0), to: to + (words.length ? tail(words[words.length - 1]) : 0) };
+    const words = printed.filter((word) => word.line === (lines[row]?.words ? row : lines.length - 1));
+    return { from: from - bearing(words[0], "before"), to: to + bearing(words[words.length - 1], "after") };
   };
   /** A row's words set in turn, against the edge the block keeps, or `stretch`ed to both. */
   const layout = (tokens: Token[], row: number, stretch = false) => {
@@ -337,11 +341,12 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
       } else units.push(token);
     }
     const widths = units.map(inkWidth);
-    let gaps = units.slice(1).map((token, i) => gap(units[i], token));
+    let gaps = units.slice(1).map((token, i) => gap(units[i], token, stretch));
     let total = widths.reduce((sum, width) => sum + width, 0) + gaps.reduce((sum, width) => sum + width, 0);
     const { from, to } = pens(row);
-    const before = units.length ? lead(units[0]) : 0;
-    const after = units.length ? tail(units[units.length - 1]) : 0;
+    const before = bearing(units[0], "before");
+    // A justified edge was measured from the ink unless the print's face is known.
+    const after = exact || !stretch ? bearing(units[units.length - 1], "after") : 0;
     if (stretch && gaps.length > 0) {
       const spread = (edge!.endOf(lineAt(row)) - after - (from + before) - total) / gaps.length;
       gaps = gaps.map((width) => width + spread);
@@ -355,8 +360,14 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   const fits = (tokens: Token[], row: number, spare = size * 0.1) => {
     if (tokens.length === 0 || untouched(tokens, row)) return true;
     const { start, total, after } = layout(tokens, row);
-    if (edge) return start + total + after <= edge.endOf(lineAt(row)) + spare;
-    return start >= box.x - 1 && start + total <= box.x + box.width + 1;
+    if (edge) return start + total + (exact ? after : 0) <= edge.endOf(lineAt(row)) + spare;
+    // Where the print is seen to reach is room enough, whatever the box says.
+    // It is judged from the ink: one letter's bearing shouldn't wrap a word.
+    if (block.align === "left") {
+      const from = exact ? start : extent(row).from;
+      return from + total <= Math.max(box.x + box.width, pens(row).to) + 1;
+    }
+    return start >= box.x - 1 && start + total <= Math.max(box.x + box.width, pens(row).to) + 1;
   };
 
   const rows = rowsOf(printed, lines.length, wordsOf(printed, block.text));
@@ -383,7 +394,9 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
   const stays = new Set<Word>();
   const kept: TextLine[] = [];
   const spans: Array<{ row: number; from: number; to: number }> = [];
-  const close = Math.max(0.75, size * 0.05);
+  // A word this close to where it was printed isn't worth moving. A centred or
+  // right-aligned line shows any leftover as a shift of all of it, so less so.
+  const close = block.align === "left" ? Math.max(0.75, size * 0.05) : 0.3;
 
   rows.forEach((tokens, row) => {
     const line = lineAt(row);
@@ -413,9 +426,7 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
           ? printedAt.to - advance
           : block.align === "center"
             ? (printedAt.from + printedAt.to - advance) / 2
-            : exact
-              ? printedAt.from
-              : line.x;
+            : printedAt.from;
       placed.push({ text, x: from, baseline: level(from), width: advance, typeset: true, style });
     } else {
       let cursor = start;
@@ -424,8 +435,12 @@ function replan(block: TextBlock, page: PageState, measure: Measure, wordSpace?:
         if (old && old.line === row && Math.abs(cursor - old.x) <= close) {
           stays.add(old);
           placed.push({ text: token.text, x: old.x, baseline: level(old.x), width: old.width, typeset: false });
-          // What follows is measured from where it really is, unless the spaces must add up to the line.
-          if (!stretch) cursor = old.x;
+          // What follows is measured from where it really is. Where the spaces must
+          // add up to the line, those still to come take up the difference.
+          if (stretch) {
+            for (let after = i; after < gaps.length; after += 1) gaps[after] += (cursor - old.x) / (gaps.length - i);
+          }
+          cursor = old.x;
         } else if (old) {
           moves.push({ word: old, line: lines[old.line], dx: cursor - old.x, dy: level(cursor) - level(old.x, lines[old.line]) });
           placed.push({ text: token.text, x: cursor, baseline: level(cursor), width: old.width, typeset: false });
@@ -684,23 +699,16 @@ export async function composePicture(
   }
 
   lifted.forEach((word, index) => {
-    const down = word.dy + shiftOf(shifts, word.block) * sy;
+    // Moved by whole pixels, a word keeps every one as it was printed. Landing it
+    // on a fraction means resampling, which shows as softness; half a pixel off
+    // doesn't show at all.
     const x = word.x + Math.round(word.dx);
-    const y = word.y + Math.round(down);
-    // A word moves by exactly as much as its line asks, which is rarely whole pixels.
-    const fx = word.dx - Math.round(word.dx);
-    const fy = down - Math.round(down);
+    const y = word.y + Math.round(word.dy + shiftOf(shifts, word.block) * sy);
     if (x + word.width <= 0 || y + word.height <= 0 || x >= canvas.width || y >= canvas.height) return;
     const target = context.getImageData(x, y, word.width, word.height);
     const added = marks[index];
-    const exact = Math.abs(fx) < 0.1 && Math.abs(fy) < 0.1;
-    for (let j = 0; j < word.height; j += 1) {
-      for (let i = 0; i < word.width; i += 1) {
-        for (let c = 0; c < 3; c += 1) {
-          const at = (a: number, b: number) => (a >= 0 && b >= 0 && a < word.width && b < word.height ? added[(b * word.width + a) * 3 + c] : 0);
-          target.data[(j * word.width + i) * 4 + c] += exact ? at(i, j) : sharp(i - fx, j - fy, at);
-        }
-      }
+    for (let i = 0; i < word.width * word.height; i += 1) {
+      for (let c = 0; c < 3; c += 1) target.data[i * 4 + c] += added[i * 3 + c];
     }
     context.putImageData(target, x, y);
   });

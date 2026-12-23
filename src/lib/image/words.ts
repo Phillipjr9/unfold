@@ -123,3 +123,68 @@ export function wordBoxes(
     return { x0: x0 + left, y0: y0 + top, x1: x0 + right, y1: y0 + bottom };
   });
 }
+
+/**
+ * The row a line of lettering stands on, read from the print: where the ink
+ * across it falls away, to a fraction of a pixel. Recognition's boxes and a
+ * font's proportions only place it to a pixel or so, which shows when a word
+ * moves from one line to the next. Looks no further than `reach` from `about`,
+ * stops short of any rule at `rule`, and is null if no edge is clear enough.
+ */
+export function footing(
+  pixels: Pixels,
+  line: Box,
+  about: number,
+  reach: number,
+  ink: Rgb,
+  paper: Rgb,
+  rule = Infinity,
+): number | null {
+  const x0 = Math.max(0, Math.floor(line.x0));
+  const x1 = Math.min(pixels.width, Math.ceil(line.x1));
+  const width = x1 - x0;
+  const from = Math.max(0, Math.floor(about - reach) - 2);
+  // A rule taken away leaves a faint edge just above where it was.
+  const to = Math.min(pixels.height, Math.ceil(about + reach) + 4, Math.floor(rule) - 1);
+  const axis: Rgb = [ink[0] - paper[0], ink[1] - paper[1], ink[2] - paper[2]];
+  const length = axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2 || 1;
+
+  /** How much ink each row holds, down to anything drawn across the whole line. */
+  const rows: number[] = [];
+  for (let y = from; y < to; y += 1) {
+    let sum = 0;
+    let solid = 0;
+    let touched = 0;
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * pixels.width + x) * 4;
+      const t =
+        ((pixels.data[i] - paper[0]) * axis[0] +
+          (pixels.data[i + 1] - paper[1]) * axis[1] +
+          (pixels.data[i + 2] - paper[2]) * axis[2]) /
+        length;
+      sum += Math.min(1, Math.max(0, t));
+      if (t > 0.5) solid += 1;
+      if (t > 0.2) touched += 1;
+    }
+    if (solid > width * 0.8 || touched > width * 0.9) break;
+    rows.push(sum);
+  }
+
+  // The lowest strong fall: signs that float, a plus say, end higher up.
+  const falls = rows.slice(0, -1).map((value, i) => value - rows[i + 1]);
+  const steepest = Math.max(0, ...falls.slice(1));
+  const at = falls.findLastIndex((fall, i) => i > 0 && fall >= steepest * 0.5);
+  if (steepest <= 0 || at < 0) return null;
+  // The body of the letters over the fall, which blur spreads across rows.
+  const above = Math.max(rows[at - 2] ?? 0, rows[at - 1], rows[at]);
+  const below = Math.min(...rows.slice(at + 1, at + 4));
+  // Soft print falls away over a few rows, but it does fall nearly to nothing.
+  if (below > above * 0.4 || falls[at] < (above - below) * 0.2 || above < width * 0.05) return null;
+  const half = (above + below) / 2;
+  for (let row = at - 1; row <= at + 1 && row + 1 < rows.length; row += 1) {
+    if (rows[row] < half || rows[row + 1] >= half) continue;
+    const found = from + row + 0.5 + (rows[row] - half) / (rows[row] - rows[row + 1]);
+    return Math.abs(found - about) <= reach ? found : null;
+  }
+  return null;
+}

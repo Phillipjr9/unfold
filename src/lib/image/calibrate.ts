@@ -170,21 +170,36 @@ function windowOf({ x, y, end, width, height, res }: Sample, size: number): Wind
   };
 }
 
-/** How much of the font's ink it takes to make the print's: 1 where they are as dark as each other. */
+/** The share of a letter that must be solid for its inside to speak for its colour. */
+const SOLID = 0.3;
+
+/**
+ * How much of the font's ink it takes to make the print's: 1 where they are as
+ * dark as each other. Strokes wide enough to be solid inside show that there;
+ * their edges only say how soft the print is, or how nearly the font lines up.
+ * Thin ones are judged whole.
+ */
 export function strength(sample: Sample, face: Face, size: number, pen: Pen, blur: number): number {
   const window = windowOf(sample, size);
   let made = drawn(sample, face, size, pen.dx, pen.dy, window);
   if (blur > 0) made = softened(made, window.width, window.height, blur * sample.res);
   let both = 0;
   let square = 0;
+  let count = 0;
+  const inside: number[] = [];
   for (let y = 0; y < window.height; y += 1) {
     for (let x = 0; x < window.width; x += 1) {
       const ink = made[y * window.width + x];
       if (ink < 0.5) continue;
-      both += ink * sample.cover[(y + window.top) * sample.width + x + window.left];
+      const cover = sample.cover[(y + window.top) * sample.width + x + window.left];
+      both += ink * cover;
       square += ink * ink;
+      count += 1;
+      if (ink >= 0.98) inside.push(cover);
     }
   }
+  // The middle value, so that the odd edge a near fit leaves inside doesn't count.
+  if (inside.length > count * SOLID) return inside.sort((a, b) => a - b)[inside.length >> 1];
   return square > 0 ? both / square : 1;
 }
 

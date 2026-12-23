@@ -4,7 +4,8 @@ import { clamp, newId, resolveFontKey, resolveFontRequest } from "@/lib/format";
 import { FontCollector, registerDocumentFonts, type DocumentFont } from "@/lib/fonts/document";
 import { settleColumns } from "@/lib/fonts/layout";
 import { libraryCssName, libraryFamily } from "@/lib/fonts/library";
-import { resolveFont } from "@/lib/fonts/resolve";
+import { ligate } from "@/lib/fonts/ligatures";
+import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
 import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
 import { rulesOn } from "@/lib/pdf/marks";
@@ -921,7 +922,7 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
       let actual = 0;
       let letters = 0;
       for (const piece of pieces) {
-        natural += (context.measureText(piece.text).width * block.fontSize) / 100;
+        natural += (context.measureText(ligate(piece.text, joinsOf(font))).width * block.fontSize) / 100;
         actual += piece.width;
         letters += [...piece.text].length - (piece.trailing ? 0 : 1);
       }

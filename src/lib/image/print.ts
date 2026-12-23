@@ -50,10 +50,12 @@ const load = (family: LibraryFamily, text: string) =>
     ([400, 700] as const).flatMap((weight) => [false, true].map((italic) => loadLibraryFace(family, weight, italic, text))),
   );
 
-type Word = { block: TextBlock; line: TextLine; text: string; x: number; width: number };
+type Word = { block: TextBlock; line: TextLine; text: string; x: number; width: number; tinted?: boolean };
 
 const wordsIn = (block: TextBlock): Word[] =>
-  (block.lines ?? []).flatMap((line) => (line.words ?? []).map((word) => ({ block, line, ...word })));
+  (block.lines ?? []).flatMap((line) =>
+    (line.words ?? []).map((word, at) => ({ block, line, tinted: line.tints?.some((tint) => tint.word === at), ...word })),
+  );
 
 /** A printed word cut out of the picture, to lay a font over. */
 function sampleWord(context: CanvasRenderingContext2D, page: PageState, word: Word, size: number, face: Face): Sample | null {
@@ -169,12 +171,13 @@ async function identify(context: CanvasRenderingContext2D, page: PageState, bloc
       const face = faceOf(print);
       const taken = words.flatMap((word) => {
         const sample = sampleWord(context, page, word, guess, face);
-        return sample ? [{ sample, own: word.block.id === block.id }] : [];
+        return sample ? [{ sample, own: word.block.id === block.id && !word.tinted }] : [];
       });
       if (taken.length === 0) break;
       const samples = taken.map((each) => each.sample);
       const found = fit(samples, face, guess);
-      // Words borrowed from blocks set alike say what the font is, not what colour this one is.
+      // Words borrowed from blocks set alike, or printed in another colour, say
+      // what the font is but not what colour this block is.
       const own = taken.flatMap((each, index) => (each.own ? [index] : []));
       if (!best || found.error < best.found.error) best = { found, samples, own, print };
       if (best.found.error > 0.4) break;

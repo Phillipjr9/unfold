@@ -5,6 +5,7 @@
  */
 import { unicodeOfGlyphName } from "./encoding";
 import { familyNameOf, styleOfName } from "./library";
+import { LIGATURES, ligatureOf } from "./ligatures";
 import { remapFont, unicodeGlyphs } from "./sfnt";
 import { lookalikeFor, standInScales, twinOf } from "./standin";
 
@@ -24,6 +25,8 @@ export type DocumentFont = {
   bytes: Uint8Array | null;
   /** Code points the copy can draw. */
   chars: Set<number>;
+  /** Letters the PDF showed joined, as "fi" often is. */
+  ligatures?: string[];
   cssName: string;
   /** Scales letters borrowed from another font to the height of this one's. */
   standScale?: number;
@@ -67,6 +70,8 @@ type Draft = {
   glyphs: Map<number, number>;
   /** Character codes pages showed, and the letters they stood for. */
   codes: Map<number, number>;
+  /** Letters shown joined, and the private code point of that glyph. */
+  ligatures: Map<string, number>;
   spaceWidth?: number;
 };
 
@@ -150,6 +155,8 @@ export class FontCollector {
       }
       for (const glyph of glyphs) {
         if (!glyph || typeof glyph !== "object" || !glyph.unicode || !glyph.fontChar) continue;
+        const joined = ligatureOf(glyph.unicode);
+        if (joined) draft.ligatures.set(joined, glyph.fontChar.codePointAt(0)!);
         const [unicode, extra] = [...glyph.unicode];
         if (unicode === undefined || extra !== undefined) continue; // ligatures have no single letter
         const code = unicode.codePointAt(0)!;
@@ -167,7 +174,7 @@ export class FontCollector {
       const key = n === 1 ? name : `${name}#${n}`;
       const existing = this.drafts.get(key);
       if (!existing) {
-        const draft: Draft = { key, object, glyphs: new Map(), codes: new Map() };
+        const draft: Draft = { key, object, glyphs: new Map(), codes: new Map(), ligatures: new Map() };
         this.drafts.set(key, draft);
         return draft;
       }
@@ -229,7 +236,13 @@ export class FontCollector {
           } catch {
             // A font file we can't read; the letters pages showed still work.
           }
-          copy = remapFont(object.data, new Map([...namedLetters(draft), ...draft.glyphs]), draft.spaceWidth, named);
+          // A ligature is reached by the code point Unicode gives it as one character.
+          const joined = LIGATURES.flatMap(([letters, form]): Array<[number, number]> => {
+            const glyph = draft.ligatures.get(letters);
+            return glyph === undefined ? [] : [[form, glyph]];
+          });
+          const letters = new Map([...namedLetters(draft), ...draft.glyphs, ...joined]);
+          copy = remapFont(object.data, letters, draft.spaceWidth, named);
         } catch {
           copy = null; // an unusual font; the library stands in for it
         }
@@ -246,6 +259,7 @@ export class FontCollector {
         standard: copy === null && missing ? (standard ?? null) : null,
         bytes: copy?.bytes ?? null,
         chars: new Set(copy?.chars),
+        ligatures: draft.ligatures.size ? [...draft.ligatures.keys()] : undefined,
         cssName: `UFD ${cssCounter}`,
       };
     });
