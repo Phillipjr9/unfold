@@ -1688,7 +1688,9 @@ export function Workspace() {
                   )}
                   {/* On the narrowest phones the icon stands alone, to leave room for Share. */}
                   <span className="max-[359px]:sr-only">{exportBusy ? "Preparing…" : "Download"}</span>
-                  <Icon name="dropdown.webp" size={16} />
+                  <span className="flex max-[374px]:hidden">
+                    <Icon name="dropdown.webp" size={16} />
+                  </span>
                 </button>
 
                 {exportOpen ? (
