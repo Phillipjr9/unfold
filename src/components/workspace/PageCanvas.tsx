@@ -2,11 +2,12 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { barsOf, firstBaseline, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
+import { barsOf, firstBaseline, growthsOf, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import { canvasFrom, loadImage } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
+import { shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import type { PageState, TextBlock } from "@/lib/types";
 
 export type PageCanvasProps = {
@@ -25,22 +26,32 @@ export type PageCanvasProps = {
 /** A block read from a picture whose words or style have changed. */
 const isRedrawn = (block: TextBlock) => Boolean(block.ocr && block.edited && !block.isNew);
 
+const NO_SHIFTS: Shift[] = [];
+
 /**
  * While such blocks exist, draw the picture the way it will be saved: the same
- * code takes out the old words and sets the new ones, added text included.
+ * code takes out the old words and sets the new ones, added text included. It
+ * also draws the page when retyped text has to push what follows out of its way.
  */
 function useRedrawnPicture(
   page: PageState,
   imageUrl: string | undefined,
   fonts: DocumentFont[],
+  retyped: Map<string, Retyped>,
   onComposed?: (composed: Map<string, Composed>) => void,
 ) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const base = useRef<{ url: string; image: HTMLImageElement } | null>(null);
-  const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
+  const [drawn, setDrawn] = useState<{ composed: Map<string, Composed>; shifts: Shift[] } | null>(null);
+  const grown = useMemo(
+    () => growthsOf(page, new Map([...retyped].map(([id, { layout }]) => [id, layout]))),
+    [page, retyped],
+  );
   const needed =
     Boolean(imageUrl) &&
-    (page.blocks.some(isRedrawn) || (page.blocks.some((block) => block.ocr) && page.blocks.some((block) => block.isNew)));
+    (grown.length > 0 ||
+      page.blocks.some(isRedrawn) ||
+      (page.blocks.some((block) => block.ocr) && page.blocks.some((block) => block.isNew)));
 
   useEffect(() => {
     if (!needed || !imageUrl) return;
@@ -48,8 +59,13 @@ function useRedrawnPicture(
     const draw = async () => {
       if (base.current?.url !== imageUrl) base.current = { url: imageUrl, image: await loadImage(imageUrl) };
       const work = canvasFrom(base.current.image);
+      const covers = page.blocks.flatMap((block) =>
+        (retyped.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })),
+      );
       const result = await composePicture(work.getContext("2d", { willReadFrequently: true })!, page, fonts, {
         picture: base.current.image,
+        covers,
+        grown,
       });
       const target = canvas.current;
       if (cancelled || !target) return;
@@ -57,8 +73,8 @@ function useRedrawnPicture(
       target.width = work.width;
       target.height = work.height;
       target.getContext("2d")!.drawImage(work, 0, 0);
-      setComposed(result);
-      onComposed?.(result);
+      setDrawn(result);
+      onComposed?.(result.composed);
     };
     // Redrawing takes a moment, so it waits for a pause rather than slow typing down.
     const timer = window.setTimeout(() => void draw(), base.current?.url === imageUrl ? 120 : 0);
@@ -66,9 +82,9 @@ function useRedrawnPicture(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [needed, imageUrl, page, fonts, onComposed]);
+  }, [needed, imageUrl, page, fonts, retyped, grown, onComposed]);
 
-  return { canvas, needed, composed };
+  return { canvas, needed, composed: drawn?.composed ?? null, shifts: needed && drawn ? drawn.shifts : NO_SHIFTS, covered: needed && drawn !== null };
 }
 
 /** The box around a redrawn block's words as they are now. */
@@ -190,9 +206,9 @@ export function PageCanvas({
   onPlaceText,
   onComposed,
 }: PageCanvasProps) {
-  const { canvas: drawing, needed: redraws, composed } = useRedrawnPicture(page, imageUrl, fonts, onComposed);
   const fontLoads = useFontLoads();
   const retyped = useRetyped(page, fonts, fontLoads);
+  const { canvas: drawing, needed: redraws, composed, shifts, covered } = useRedrawnPicture(page, imageUrl, fonts, retyped, onComposed);
 
   const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
     if (!addTextMode) {
@@ -242,7 +258,8 @@ export function PageCanvas({
           where descenders and glyph edges fall. It sits under all the text,
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
-        {page.blocks.flatMap((block) =>
+        {/* A page drawn whole has them painted on it already. */}
+        {(covered ? [] : page.blocks).flatMap((block) =>
           (retyped.get(block.id)?.layout.covers ?? []).map((cover, index) => (
             <div
               key={`${block.id}:${index}`}
@@ -266,12 +283,16 @@ export function PageCanvas({
           addTextMode && "pointer-events-none",
         )}
       >
-        {page.blocks.map((block, index) => {
+        {page.blocks.map((printed, index) => {
+          // Where the block is now, if longer text above has moved it.
+          const block = printed.isNew || composed?.has(printed.id) ? printed : shiftedBlock(shifts, printed);
           const selected = block.id === selectedBlockId;
           const visible = block.isNew || block.edited;
           // Typeset here, rather than already drawn on the picture.
-          const typed = visible && !(imageUrl && (isRedrawn(block) || (redraws && composed?.has(block.id))));
-          const own = retyped.get(block.id);
+          const typed =
+            visible && !(imageUrl && (isRedrawn(block) || (redraws && composed?.has(block.id))));
+          const laid = retyped.get(block.id);
+          const own = laid && { ...laid, layout: shiftedLayout(shifts, printed, laid.layout) };
           const label = labelFor(block, index);
           let style: CSSProperties;
 

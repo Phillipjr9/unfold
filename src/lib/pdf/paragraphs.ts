@@ -4,6 +4,9 @@
  */
 import type { BlockAlign, FontKey } from "@/lib/types";
 
+/** A run of text as printed. `trailing`: its width counts tracking after the last letter too. */
+export type Piece = { text: string; width: number; trailing?: boolean };
+
 export type RawLine = {
   raw: string;
   x: number;
@@ -21,7 +24,7 @@ export type RawLine = {
   /** For text read from a picture: `y` with the page's tilt taken out. */
   level?: number;
   /** The printed width of each run of text, for measuring letter spacing. */
-  pieces?: Array<{ text: string; width: number }>;
+  pieces?: Piece[];
   /** For a line starting with a bullet set apart: where the words after it start. */
   lead?: number;
 };

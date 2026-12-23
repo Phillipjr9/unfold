@@ -3,6 +3,7 @@
  * on screen is what comes out.
  */
 import { clamp, coverBleed } from "@/lib/format";
+import { growthOf, type Growth } from "@/lib/image/reflow";
 import type { PageState, TextBlock, TextLine, TextRule } from "@/lib/types";
 
 /**
@@ -19,6 +20,94 @@ function marginOf(page: PageState): number {
   const printed = page.blocks.filter((block) => !block.isNew && block.originalText.trim());
   const nearest = Math.min(...printed.map((block) => Math.min(block.x, page.width - block.x - block.width)));
   return clamp(nearest, 0, page.width * 0.12);
+}
+
+/** Whether each printed line was ended on purpose, going by the breaks in its text. */
+function forcedBreaks(block: TextBlock): boolean[] {
+  let cursor = 0;
+  return (block.lines ?? []).map((line) => {
+    for (const word of line.text.trim().split(/\s+/)) {
+      const at = block.originalText.indexOf(word, cursor);
+      if (at >= 0) cursor = at + word.length;
+    }
+    return /^[^\S\n]*\n/.test(block.originalText.slice(cursor));
+  });
+}
+
+/**
+ * What a paragraph's own lines don't say but the rest of the page can: where
+ * its column ends, and whether that column is set justified. A column ends
+ * where justified paragraphs do, where right-aligned lines do, or where the
+ * margin mirrors the paragraph's own, as far as the printed breaks allow it.
+ */
+export function settleColumns(page: PageState): void {
+  const printed = page.blocks.filter((block) => !block.isNew && block.lines?.length);
+  // Columns of a crooked picture are straight along its tilt, not along the page.
+  const tilt = ((printed.reduce((sum, block) => sum + (block.angle ?? 0), 0) / Math.max(1, printed.length)) * Math.PI) / 180;
+  const [cos, sin] = [Math.cos(tilt), Math.sin(tilt)];
+  const along = (x: number, baseline: number) => x * cos + baseline * sin;
+  const leftOf = (block: TextBlock) => Math.min(...block.lines!.map((line) => along(line.x, line.baseline)));
+  const endOfLine = (line: TextLine) => along(line.x + line.width, line.baseline + Math.tan(tilt) * line.width);
+  const rightOf = (block: TextBlock) => Math.max(...block.lines!.map(endOfLine));
+  /** Where along a block's first line an edge found that way falls. */
+  const across = (block: TextBlock, edge: number) => {
+    const [line] = block.lines!;
+    return (edge - (line.baseline - Math.tan(tilt) * line.x) * sin) * cos;
+  };
+  const sharesLeft = (a: TextBlock, b: TextBlock) => Math.abs(leftOf(a) - leftOf(b)) < a.fontSize * 0.6;
+  const alike = (a: TextBlock, b: TextBlock) =>
+    a.fontFamily === b.fontFamily && a.bold === b.bold && a.italic === b.italic && Math.abs(a.fontSize / b.fontSize - 1) < 0.05;
+  const justified = printed.filter((block) => block.justified && block.lines!.length > 1);
+  const ragged = printed.filter((block) => block.align === "right").map(rightOf);
+  const margin = marginOf(page);
+
+  for (const block of printed) {
+    if (block.align !== "left" || (block.justified && block.lines!.length > 1)) continue;
+    const lines = block.lines!;
+    const size = block.fontSize;
+    const near = size * 0.2 + 1;
+    const forced = forcedBreaks(block);
+    const wrapped = lines.slice(0, -1).flatMap((line, i) => (forced[i] ? [] : [i]));
+
+    // Too short to show it, but set like the justified paragraphs around it.
+    const column = justified.find((other) => other !== block && alike(block, other) && sharesLeft(block, other));
+    if (column) {
+      const edge = rightOf(column);
+      const prose = lines.length === 1 && block.text.trim().split(/\s+/).length >= 8 && /[.!?]["'”’)]?$/.test(block.text.trim());
+      const flush = wrapped.length > 0 && wrapped.every((i) => Math.abs(endOfLine(lines[i]) - edge) <= near);
+      if (rightOf(block) <= edge + near && (prose || flush)) {
+        block.justified = true;
+        block.column = across(block, edge);
+        continue;
+      }
+    }
+
+    if (wrapped.length === 0) continue;
+    // Each break says the next word didn't fit, so the column ends short of where it would have.
+    const least = rightOf(block);
+    const most = Math.min(
+      ...wrapped.map((i) => {
+        const next = lines[i + 1];
+        const word = next.text.trim().split(/\s+/)[0];
+        const width = next.words?.[0]?.width ?? (next.width * word.length) / Math.max(1, next.text.length);
+        return endOfLine(lines[i]) + size * 0.25 + width;
+      }),
+    );
+    // A page's margins only tell anything when its text runs level with them.
+    const level = Math.abs(tilt) < 0.005;
+    const edge = [
+      justified.filter((other) => sharesLeft(block, other)).map(rightOf),
+      ragged,
+      level ? [page.width - leftOf(block)] : [],
+      level ? [page.width - margin] : [],
+    ]
+      .map((edges) => edges.filter((each) => each >= least - 0.5 && each < most))
+      .find((edges) => edges.length > 0);
+    if (edge) {
+      const widest = Math.max(...edge);
+      if (widest > least + 1) block.column = across(block, widest);
+    }
+  }
 }
 
 /** How far text between `top` and `bottom` may run before the margin or a neighbour. */
@@ -47,6 +136,9 @@ export function textBox(block: TextBlock, page: PageState): { x: number; width: 
   const slack = block.fontSize * 0.35;
   const x = block.align === "center" ? block.x - slack / 2 : block.align === "right" ? block.x - slack : block.x;
   const width = block.width + slack;
+  if (block.column !== undefined && block.align === "left") {
+    return { x, width: block.justified ? block.column - x : Math.max(width, block.column - x) };
+  }
   if (!standsAlone(block)) return { x, width };
 
   const { left, right } = reach(block, page, block.y + block.height * 0.3, block.y + block.height * 0.7);
@@ -374,7 +466,7 @@ const stretchable = (natural: number, width: number) => natural > width * 0.7;
 /** Stretch the lines of a justified block to its right edge, all but the last of each paragraph. */
 export function justify(block: TextBlock, page: PageState, lines: PlacedLine[]): PlacedLine[] {
   if (!block.justified || block.align !== "left") return lines;
-  const width = block.x + block.width - textBox(block, page).x;
+  const width = (block.column ?? block.x + block.width) - textBox(block, page).x;
   for (const line of lines) {
     if (!line.ends && stretchable(line.width, width)) {
       line.spread = spreadTo(line.text, line.width, width, block.fontSize);
@@ -483,7 +575,10 @@ function keepingLines(
 
   const overshoot = Math.max(0, ...printed.map((line) => measure(line.text) - line.width));
   const slack = size * 0.35 + overshoot;
-  const right = block.x + block.width;
+  const column = block.align === "left" ? block.column : undefined;
+  const right = column ?? block.x + block.width;
+  // Spaces are only ever squeezed if the printing squeezed them too.
+  const justifiedRoom = (line: number) => (right - xOf(line)) * (overshoot > 0.6 ? 1.015 : 1) + overshoot + 0.6;
   const xOf = (line: number) => {
     const at = printed[Math.min(line, count - 1)];
     if (line === 0 && marked) return lead;
@@ -495,6 +590,10 @@ function keepingLines(
   };
   /** The widest a line starting with word `from` may be set. */
   const limit = (line: number, from: number) => {
+    // A column's edge is known, so it needs no slack but what measuring is out by.
+    if (column !== undefined && (block.justified || !alone(from))) {
+      return block.justified ? justifiedRoom(line) : right - xOf(line) + overshoot + size * 0.05;
+    }
     if (alone(from)) {
       const at = printed[Math.min(line, count - 1)];
       const { left, right: end } = reach(block, page, at.baseline - size * 0.6, at.baseline);
@@ -508,7 +607,7 @@ function keepingLines(
       return Math.max(room, block.width + slack);
     }
     if (block.align !== "left") return block.width + slack;
-    return block.justified ? (right - xOf(line)) * 1.015 + overshoot : right + slack - xOf(line);
+    return block.justified ? justifiedRoom(line) : right + slack - xOf(line);
   };
   /** As `limit`, for a word not on this line before: a justified line isn't squeezed to take it. */
   const room = (line: number, from: number) =>
@@ -714,6 +813,21 @@ function changedFlows(page: PageState): Row[][] {
 }
 
 /** The PDF's own blocks that have to be set again: the changed ones, and any flowing with them. */
+/** The changed text that now ends higher or lower than it was printed. */
+export function growthsOf(page: PageState, layouts: Map<string, Layout>): Growth[] {
+  // Text that flows from block to block ends where the last of them does.
+  const groups = changedFlows(page).map((rows) => [...new Set(rows.flat().map((segment) => segment.block))]);
+  const grouped = new Set(groups.flat());
+  for (const block of retypedBlocks(page)) if (!grouped.has(block)) groups.push([block]);
+  return groups.flatMap((blocks) => {
+    const baselines = blocks.flatMap((block) => {
+      const layout = layouts.get(block.id);
+      return layout ? [...layout.lines, ...layout.kept] : [];
+    });
+    return growthOf(blocks, baselines) ?? [];
+  });
+}
+
 export function retypedBlocks(page: PageState): TextBlock[] {
   const blocks = new Set(page.blocks.filter((block) => block.edited && !block.isNew && !block.ocr));
   for (const { block } of changedFlows(page).flat(2)) blocks.add(block);
@@ -761,7 +875,7 @@ function flowParagraph(rows: Row[], settingOf: (block: TextBlock) => Setting): A
   const widthOf = (word: FlowWord) => settingOf(word.block).measure(word.text);
   const first = startOfRow(rows[0]);
   const left = Math.min(...rows.slice(1).map(startOfRow));
-  const right = Math.max(...rows.map(endOfRow));
+  const right = Math.max(...rows.map(endOfRow), ...blocks.map((block) => block.column ?? 0));
   const inner = rows.slice(0, -1);
   const justified =
     inner.every((row) => endOfRow(row) > right - 1.5) &&
@@ -773,7 +887,10 @@ function flowParagraph(rows: Row[], settingOf: (block: TextBlock) => Setting): A
   const baselineOf = (n: number) =>
     n < rows.length ? baselineOfRow(rows[n]) : baselineOfRow(rows[rows.length - 1]) + pitch * (n - rows.length + 1);
   const startOf = (n: number) => (n === 0 ? first : left);
-  const room = (n: number) => (justified ? (right - startOf(n)) * 1.015 + 0.5 : right + size * 0.35 - startOf(n));
+  // Spaces are only ever squeezed if the printing squeezed them too.
+  const squeezes = rows.some((row) => row.some(({ block, line }) => line.width < settingOf(block).measure(line.text) - 0.6));
+  const room = (n: number) =>
+    justified ? (right - startOf(n)) * (squeezes ? 1.015 : 1) + 0.6 : right + size * 0.35 - startOf(n);
 
   const reads = (word: FlowWord, at: number) => printed[at]?.block === word.block && printed[at].text === word.text;
   const changes = [
@@ -861,7 +978,9 @@ function flowParagraph(rows: Row[], settingOf: (block: TextBlock) => Setting): A
           segment.block === block &&
           !block.edited &&
           segment.line.text === text &&
-          Math.abs(segment.line.x - x) < 0.75,
+          Math.abs(segment.line.x - x) < 0.75 &&
+          // Spaced the same, too, or what follows would be set over it.
+          (!justified || Math.abs(segment.line.width - width) < 0.75),
       );
       if (same) stayed.add(same);
       else {

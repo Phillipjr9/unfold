@@ -28,6 +28,13 @@ export async function loadImage(url: string): Promise<HTMLImageElement> {
   return image;
 }
 
+/**
+ * How to save a page as JPEG. In a small picture, the colour of a thin stroke
+ * is lost if colour is stored more coarsely than light; a large photo has none
+ * that thin, and would only be made heavier.
+ */
+export const jpegQuality = (canvas: HTMLCanvasElement) => (canvas.width * canvas.height <= 4_000_000 ? 1 : 0.95);
+
 export function canvasFrom(image: HTMLImageElement | HTMLCanvasElement): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = image instanceof HTMLImageElement ? image.naturalWidth : image.width;

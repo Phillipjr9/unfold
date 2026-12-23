@@ -2,7 +2,8 @@
 
 import { clamp, newId, resolveFontKey, resolveFontRequest } from "@/lib/format";
 import { FontCollector, registerDocumentFonts, type DocumentFont } from "@/lib/fonts/document";
-import { libraryCssName } from "@/lib/fonts/library";
+import { settleColumns } from "@/lib/fonts/layout";
+import { libraryCssName, libraryFamily } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
@@ -14,6 +15,7 @@ import {
   joinParagraphLines,
   weightedMedianSize,
   type ParagraphDraft,
+  type Piece,
   type RawLine,
 } from "@/lib/pdf/paragraphs";
 import type {
@@ -863,7 +865,7 @@ function blocksFromParagraphs(
   return blocks;
 }
 
-type PrintedWidths = Map<string, Array<{ text: string; width: number }>>;
+type PrintedWidths = Map<string, Piece[]>;
 
 /**
  * How the printed lines were spaced, so retyped text matches: the tracking of a
@@ -872,6 +874,7 @@ type PrintedWidths = Map<string, Array<{ text: string; width: number }>>;
 async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts: DocumentFont[]): Promise<void> {
   const context = document.createElement("canvas").getContext("2d");
   if (!context) return;
+  await findKerning(context, pages, printed, fonts);
   for (const page of pages) {
     for (const block of page.blocks) {
       const pieces = printed.get(block.id);
@@ -920,7 +923,7 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
       for (const piece of pieces) {
         natural += (context.measureText(piece.text).width * block.fontSize) / 100;
         actual += piece.width;
-        letters += [...piece.text].length;
+        letters += [...piece.text].length - (piece.trailing ? 0 : 1);
       }
       if (natural <= 0 || letters === 0 || Math.abs(actual / natural - 1) < 0.015) continue;
       const spacing = (actual - natural) / letters / block.fontSize;
@@ -930,6 +933,46 @@ async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts:
       if (block.original) block.original.letterSpacing = value;
     }
   }
+}
+
+/**
+ * Mark the blocks whose font was set with kerning. A PDF places each letter
+ * itself and rarely keeps the font's kerning table, so without this new text
+ * would sit looser than the text around it.
+ */
+async function findKerning(
+  context: CanvasRenderingContext2D,
+  pages: PageState[],
+  printed: PrintedWidths,
+  fonts: DocumentFont[],
+): Promise<void> {
+  const blocks = pages.flatMap((page) => page.blocks.filter((block) => !block.ocr && block.docFont));
+  /** For each font, how much better its kerned widths explain what was printed than plain ones. */
+  const gains = new Map<string, number>();
+  for (const block of blocks) {
+    const font = fonts.find((each) => each.key === block.docFont);
+    const family = libraryFamily(font?.twin ?? "");
+    if (!font || !family) continue;
+    const style = `${font.italic ? "italic " : ""}${font.bold ? 700 : 400} 100px "${libraryCssName(family)}"`;
+    try {
+      await document.fonts.load(style, block.originalText);
+    } catch {
+      continue;
+    }
+    context.font = style;
+    for (const piece of printed.get(block.id) ?? []) {
+      const miss = (kerning: CanvasFontKerning) => {
+        context.fontKerning = kerning;
+        return Math.abs((context.measureText(piece.text).width * block.fontSize) / 100 - piece.width);
+      };
+      const kerned = miss("normal");
+      const plain = miss("none");
+      // Tracked and justified text is explained by neither, and says nothing.
+      if (Math.min(kerned, plain) < piece.width * 0.003) gains.set(font.key, (gains.get(font.key) ?? 0) + plain - kerned);
+    }
+  }
+  context.fontKerning = "auto";
+  for (const block of blocks) if ((gains.get(block.docFont!) ?? 0) > 0.3) block.kerned = true;
 }
 
 /** Whether there is anything on a page worth running text recognition on. */
@@ -1006,6 +1049,9 @@ async function analyzePage(
     printed,
     shownText(operators, pdfjs.OPS),
   );
+  // Tracking set by the text operator follows every letter; letters placed one by one have it only between them.
+  const spaced = operators.fnArray.some((fn, i) => fn === pdfjs.OPS.setCharSpacing && Number(operators.argsArray[i][0]) !== 0);
+  if (spaced) for (const block of blocks) for (const piece of printed.get(block.id) ?? []) piece.trailing = true;
 
   const image = canvas.toDataURL("image/jpeg", 0.9);
   return {
@@ -1134,6 +1180,7 @@ export async function analyzePdf(
     onProgress?.(96, "Preparing the fonts…");
     const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
     await measureSpacing(pages, printed, fonts);
+    pages.forEach(settleColumns);
 
     onProgress?.(100, "Wrapping this into your workspace…");
     return { pages, images, fonts, scannedPages, unreadScans };

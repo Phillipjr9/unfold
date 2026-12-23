@@ -5,6 +5,7 @@
  * blocks: recognise the words, sample their colours, and match their font.
  */
 import type { Worker } from "tesseract.js";
+import { settleColumns } from "@/lib/fonts/layout";
 import { clamp, newId } from "@/lib/format";
 import {
   canJoinParagraph,
@@ -631,6 +632,7 @@ export async function readPicture(
                   top: round((each.y0 - match!.baseline) / match!.fontSize, 3),
                   bottom: round((each.y1 - match!.baseline) / match!.fontSize, 3),
                   color: toHex(each.color),
+                  skips: each.skips,
                 }))
               : undefined,
             tints: shades[index].length ? shades[index] : undefined,
@@ -719,19 +721,16 @@ export async function analyzeImage(
       Math.max(1, scale),
     );
     const image = displayImage(bitmap);
-    return {
-      pages: [
-        {
-          id: newId("page"),
-          sourcePageIndex: 0,
-          width: round(width),
-          height: round(height),
-          background: "#ffffff",
-          blocks: blocks.slice(0, 400),
-        },
-      ],
-      images: { 0: image },
+    const page = {
+      id: newId("page"),
+      sourcePageIndex: 0,
+      width: round(width),
+      height: round(height),
+      background: "#ffffff",
+      blocks: blocks.slice(0, 400),
     };
+    settleColumns(page);
+    return { pages: [page], images: { 0: image } };
   } finally {
     bitmap.close();
     await worker.terminate();

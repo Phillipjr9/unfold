@@ -9,7 +9,7 @@ import type { Rgb } from "./erase";
 export type Pixels = { data: Uint8ClampedArray; width: number; height: number };
 
 /** A bar or a highlight found beside one line, in pixels. */
-export type Printed = { x0: number; x1: number; y0: number; y1: number; color: Rgb; fill: boolean };
+export type Printed = { x0: number; x1: number; y0: number; y1: number; color: Rgb; fill: boolean; skips?: boolean };
 
 /** Where to take one out; its edges may slope with the line. */
 export type Band = { x0: number; x1: number; top: (x: number) => number; bottom: (x: number) => number; fill?: Rgb };
@@ -163,12 +163,29 @@ export function printedOn(pixels: Pixels, box: { x0: number; y0: number; x1: num
       for (let x = x0; x < x1; x += 1) if (distance(colorAt(pixels, x, y0 - up), paper) > least) inked += 1;
       return inked < (x1 - x0) * 0.12;
     });
+  /** Whether an underline stops short of a descender crossing it, rather than running into it. */
+  const broken = (bar: Printed) => {
+    const full = distance(bar.color, paper) || 1;
+    const below = (x: number) => distance(colorAt(pixels, x, bar.y1 + 1), paper) > least;
+    const covered = (x: number) => {
+      let most = 0;
+      for (let y = bar.y0; y < bar.y1; y += 1) most = Math.max(most, distance(colorAt(pixels, x, y), paper) / full);
+      return most;
+    };
+    for (let x = bar.x0 + 2; x < bar.x1 - 2; x += 1) {
+      if (!below(x)) continue;
+      const side = !below(x - 1) ? -1 : !below(x + 1) ? 1 : 0;
+      if (side && Math.min(covered(x + side), covered(x + side * 2)) < 0.55) return true;
+    }
+    return false;
+  };
   return [
     ...fills,
     ...bars
       // A dash is as solid as a strikethrough, but no longer than a letter is tall.
       .filter((bar) => (low(bar) ? bar.longest >= size * 0.9 && clear(bar) : bar.longest >= size * 1.4))
-      .map(({ x0, x1, y0, y1, ...bar }) => ({ x0, x1, y0, y1, color: colorOf({ x0, x1, y0, y1, ...bar }), fill: false })),
+      .map(({ x0, x1, y0, y1, ...bar }) => ({ x0, x1, y0, y1, color: colorOf({ x0, x1, y0, y1, ...bar }), fill: false }))
+      .map((bar) => (low(bar) && broken(bar) ? { ...bar, skips: true } : bar)),
   ];
 }
 

@@ -41,6 +41,8 @@ export type FontChoice = {
   italic: boolean;
   /** Read from a picture, so the font is an estimate. */
   ocr?: boolean;
+  /** Printed with kerning, which the PDF's copy of the font doesn't carry. */
+  kerned?: boolean;
   /** The block as it was imported. */
   original?: { fontFamily: string } | null;
 };
@@ -167,7 +169,16 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
 
 export function resolveFont(choice: FontChoice, text: string, fonts: DocumentFont[]): ResolvedFont {
   const documentFont = choice.docFont ? fonts.find((font) => font.key === choice.docFont) : undefined;
-  if (documentFont) return fromDocument(choice, text, documentFont, fonts);
+  if (documentFont) {
+    const twin = choice.kerned ? libraryFamily(documentFont.twin ?? "") : null;
+    if (!twin) return fromDocument(choice, text, documentFont, fonts);
+    // The PDF's own copy stays behind it, for any letter ours doesn't have.
+    const own = fonts.filter(
+      (font) => font.embedded && font.family === documentFont.family && font.bold === choice.bold && font.italic === choice.italic,
+    );
+    const note = "The font in your PDF, set from Unfold's copy of it so its letters stay kerned.";
+    return libraryResult(twin, choice.bold, choice.italic, note, own.map((font): Face => ({ type: "document", font })));
+  }
 
   const family = libraryFamilyForKey(choice.fontFamily, choice.fontName);
   if (family) {

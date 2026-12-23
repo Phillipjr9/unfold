@@ -1,17 +1,22 @@
 "use client";
 
 /**
- * Set new words in a picture's own lettering. Each letter is cut out of the
- * picture where it already appears in the same style, and placed the way its
- * font places it. A letter the picture doesn't have is drawn from the closest
- * library font, fitted to match the ones it does.
+ * Set new words in a picture's own lettering. Where a library font proves to be
+ * the one the picture was set in, they are typeset in it and placed by its own
+ * metrics. Otherwise each letter is cut out of the picture where it already
+ * appears in the same style, and placed the way its font places it; a letter
+ * the picture doesn't have is drawn from the closest library font, fitted to
+ * match the ones it does.
  */
 import { libraryCssName, loadLibraryFace, type FontWeight, type LibraryFamily } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock, TextLine } from "@/lib/types";
 import type { Rgb } from "./erase";
+import { measureType } from "./calibrate";
 import { strokeRuns } from "./match";
+import { coloursOf, patchOf, sharp, softened, type Patch } from "./patch";
+import { faceOf, paintType, printOf, seatLines, shadesOf, type Print, type Seated } from "./print";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -61,17 +66,29 @@ type Type = { family: LibraryFamily; weight: FontWeight; italic: boolean; spacin
 
 export type Lettering = {
   /** Where `text` lies from its pen position, in picture pixels, like canvas text metrics. */
-  measure(text: string): { advance: number; left: number; right: number };
+  measure(text: string, style?: Seated): { advance: number; left: number; right: number };
   /** Clear space between words, in picture pixels. */
   space: number;
   /** Paint `text` with its pen at (x, baseline), running `angle` degrees below level, in `color` if it has its own. */
-  paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number, color?: string): void;
+  paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number, color?: string, style?: Seated): void;
   /** The characters of `text` the picture doesn't have in this style. */
   missing(text: string): string[];
+  /** How a colour read from some of the block's words shows in print. */
+  shade(color: string): string;
+  /**
+   * Set when the picture's font is known, so that positions follow from its
+   * metrics: the block with its words where the font puts them, the styles of
+   * words unlike the block's, and the name of the font.
+   */
+  exact?: { block: TextBlock; styles: Seated[]; font: string };
+  /** The font's name, where all new words are typeset in it. */
+  matched?: string;
 };
 
 /** Font size in picture pixels below which letters aren't cut out and used again. */
-const SMALLEST_REUSED = 18;
+const SMALLEST_REUSED = 12;
+/** How near a font must come for typesetting in it to beat reusing the picture's letters. */
+const EXACT = 0.09;
 
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -88,6 +105,7 @@ const TALL = /[A-Z0-9bdfhklÀ-ÖØ-Þ]/;
 /** Kinds of character that stand one height within a font: capitals with lining figures, and short letters. */
 const HEIGHTS = [/^[0-9A-IK-PR-Z]$/, /^[acemnorsuvwxz]$/];
 const SHORT = /[acemnorsuvwxz]/;
+const DOTTED = /[ij]/;
 /** Characters that look alike enough to lend each other their shape. */
 const ALIKE: Record<string, string> = { "’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "−": "-", "‐": "-", "'": "’", "-": "–" };
 
@@ -140,30 +158,6 @@ function libraryGap(type: Type, size: number, before: string, after: string): nu
   const b = inkOf(type, size, after);
   const start = inkOf(type, size, before + after).advance - b.advance + type.spacing * size;
   return start - b.left - a.right;
-}
-
-function softened(data: Float32Array, width: number, height: number, sigma: number): Float32Array {
-  const radius = Math.ceil(sigma * 2.5);
-  const kernel = Array.from({ length: radius * 2 + 1 }, (_, i) => Math.exp(-((i - radius) ** 2) / (2 * sigma * sigma)));
-  const total = kernel.reduce((sum, value) => sum + value, 0);
-  const across = new Float32Array(data.length);
-  const output = new Float32Array(data.length);
-  for (let pass = 0; pass < 2; pass += 1) {
-    const from = pass === 0 ? data : across;
-    const to = pass === 0 ? across : output;
-    for (let y = 0; y < height; y += 1) {
-      for (let x = 0; x < width; x += 1) {
-        let sum = 0;
-        for (let k = -radius; k <= radius; k += 1) {
-          const u = pass === 0 ? x + k : x;
-          const v = pass === 0 ? y : y + k;
-          if (u >= 0 && v >= 0 && u < width && v < height) sum += from[v * width + u] * kernel[k + radius];
-        }
-        to[y * width + x] = sum / total;
-      }
-    }
-  }
-  return output;
 }
 
 type Shape = { kx: number; ky: number; bold: number; blur: number };
@@ -318,120 +312,6 @@ function fitTo(type: Type, letters: Letter[]): Fit {
 // Cutting letters out of the picture.
 // ---------------------------------------------------------------------------
 
-/**
- * The four pixels round a point `f` past the second, weighted to keep edges
- * sharp: turning lettering level and back by plain blending smears it.
- */
-function cubic(f: number): [number, number, number, number] {
-  const g = f * f;
-  return [(-f * g + 2 * g - f) / 2, (3 * f * g - 5 * g + 2) / 2, (-3 * f * g + 4 * g + f) / 2, (f * g - g) / 2];
-}
-
-/** `value(i, j)` read at (x, y), no darker or lighter than the four pixels nearest. */
-function sharp(x: number, y: number, value: (i: number, j: number) => number): number {
-  const left = Math.floor(x);
-  const top = Math.floor(y);
-  const across = cubic(x - left);
-  const down = cubic(y - top);
-  let sum = 0;
-  let low = Infinity;
-  let high = -Infinity;
-  for (let j = 0; j < 4; j += 1) {
-    for (let i = 0; i < 4; i += 1) {
-      const found = value(left + i - 1, top + j - 1);
-      sum += found * across[i] * down[j];
-      if (i === 1 || i === 2) {
-        if (j !== 1 && j !== 2) continue;
-        low = Math.min(low, found);
-        high = Math.max(high, found);
-      }
-    }
-  }
-  return Math.min(high, Math.max(low, sum));
-}
-
-/** A word's part of the picture, turned level, with the baseline at row `asc`. */
-type Patch = { data: Float32Array; width: number; height: number; res: number; pad: number; asc: number };
-
-function patchOf(
-  region: ImageData,
-  origin: { x: number; y: number },
-  start: { x: number; y: number },
-  angle: number,
-  length: number,
-  size: number,
-): Patch {
-  const res = angle === 0 ? 1 : 2;
-  const pad = Math.ceil(size * 0.25);
-  const asc = Math.ceil(size * 1.15);
-  const width = Math.ceil((length + pad * 2) * res);
-  const height = Math.ceil((asc + size * 0.45) * res);
-  const data = new Float32Array(width * height * 3);
-  const cos = Math.cos(angle);
-  const sin = Math.sin(angle);
-  const x0 = Math.floor(start.x);
-  const y0 = Math.round(start.y);
-  const at = (x: number, y: number) =>
-    (Math.min(region.height - 1, Math.max(0, y)) * region.width + Math.min(region.width - 1, Math.max(0, x))) * 4;
-  for (let j = 0; j < height; j += 1) {
-    for (let i = 0; i < width; i += 1) {
-      const out = (j * width + i) * 3;
-      if (angle === 0) {
-        const from = at(x0 - pad + i - origin.x, y0 - asc + j - origin.y);
-        for (let c = 0; c < 3; c += 1) data[out + c] = region.data[from + c];
-        continue;
-      }
-      const s = (i + 0.5) / res - pad;
-      const t = (j + 0.5) / res - asc;
-      const x = start.x + s * cos - t * sin - origin.x - 0.5;
-      const y = start.y + s * sin + t * cos - origin.y - 0.5;
-      for (let c = 0; c < 3; c += 1) data[out + c] = sharp(x, y, (a, b) => region.data[at(a, b) + c]);
-    }
-  }
-  return { data, width, height, res, pad, asc };
-}
-
-/** The commonest colour is the paper; what differs most from it is the ink. */
-function coloursOf({ data, width, height }: Patch): { ink: Rgb; paper: Rgb } | null {
-  const buckets = new Map<number, [number, number, number, number]>();
-  for (let i = 0; i < width * height * 3; i += 3) {
-    const key = ((data[i] >> 4) << 8) | ((data[i + 1] >> 4) << 4) | (data[i + 2] >> 4);
-    const bucket = buckets.get(key) ?? [0, 0, 0, 0];
-    bucket[0] += data[i];
-    bucket[1] += data[i + 1];
-    bucket[2] += data[i + 2];
-    bucket[3] += 1;
-    buckets.set(key, bucket);
-  }
-  const common = [...buckets.values()].sort((a, b) => b[3] - a[3])[0];
-  const paper: Rgb = [common[0] / common[3], common[1] / common[3], common[2] / common[3]];
-
-  const away = new Float32Array(width * height);
-  for (let i = 0; i < away.length; i += 1) {
-    away[i] = Math.abs(data[i * 3] - paper[0]) + Math.abs(data[i * 3 + 1] - paper[1]) + Math.abs(data[i * 3 + 2] - paper[2]);
-  }
-  const strongest = [...away].sort((a, b) => b - a)[Math.floor(away.length * 0.01)];
-  if (strongest < 40) return null;
-  const average = (pick: (i: number) => boolean): { colour: Rgb; count: number } => {
-    const sum: Rgb = [0, 0, 0];
-    let count = 0;
-    for (let i = 0; i < away.length; i += 1) {
-      if (!pick(i)) continue;
-      for (let c = 0; c < 3; c += 1) sum[c] += data[i * 3 + c];
-      count += 1;
-    }
-    return { colour: [sum[0] / count, sum[1] / count, sum[2] / count], count };
-  };
-  // The middles of strokes, where the paper's colour hasn't bled in.
-  const inside = average((i) => {
-    const x = i % width;
-    if (x < 1 || x >= width - 1 || i < width || i >= away.length - width) return false;
-    for (const near of [0, -1, 1, -width, width]) if (away[i + near] < strongest * 0.75) return false;
-    return true;
-  });
-  return { ink: inside.count >= 8 ? inside.colour : average((i) => away[i] >= strongest * 0.85).colour, paper };
-}
-
 type Piece = { pixels: number[]; left: number; right: number; top: number; bottom: number };
 
 function pieceOf(pixels: number[], width: number): Piece {
@@ -518,9 +398,10 @@ function cutWord(patch: Patch, text: string, type: Type, size: number): Cut[] {
   const chars = [...text];
   let typed = "";
   const planned = chars.map((char, index) => {
-    const start = inkOf(type, size, typed).advance + index * type.spacing * size;
     typed += char;
     const own = inkOf(type, size, char);
+    // Where the pen is for this letter, pulled back by any kerning with the last.
+    const start = inkOf(type, size, typed).advance - own.advance + index * type.spacing * size;
     return { left: start - own.left, right: start + own.right };
   });
   const first = Math.min(...marks.map((mark) => mark.left));
@@ -627,15 +508,28 @@ function cutWord(patch: Patch, text: string, type: Type, size: number): Cut[] {
     }
     const inner = { x: core.left - all.left, y: core.top - all.top, width: core.right - core.left, height: core.bottom - core.top };
 
+    // Where the ink's edges really fall, between pixels, from how far the
+    // columns at each side are covered.
+    const column = (x: number) => {
+      const u = x - all.left;
+      if (u < 0 || u >= w) return 0;
+      let most = 0;
+      for (let v = 0; v < h; v += 1) most = Math.max(most, cover[v * w + u]);
+      return most;
+    };
+    const from = Math.min(core.left + 0.5, core.left + 1 - column(core.left) - column(core.left - 1));
+    const to = Math.max(core.right - 0.5, core.right - 1 + column(core.right - 1) + column(core.right));
     const model = drawLetter(type, char, size, res, { kx: 1, ky: 1, bold: 0, blur: 0 });
     const shape = solidBox(model.alpha, model.width, model.height);
     const alike = shape ? likeness(cover, w, inner, model.alpha, model.width, shape) : 0;
     if (alike < (cut[index] ? 0.4 : 0.28)) return [];
+    // A small dot is faint enough to be missed, and the letter is no use without it.
+    if (DOTTED.test(char) && shape && inner.height < shape.height * 0.86) return [];
     return [
       {
         index,
-        left: core.left / res - pad,
-        right: core.right / res - pad,
+        left: from / res - pad,
+        right: to / res - pad,
         bottom: core.bottom / res - asc,
         letter: {
           char,
@@ -644,7 +538,7 @@ function cutWord(patch: Patch, text: string, type: Type, size: number): Cut[] {
           width: w,
           height: h,
           res,
-          core: { x: inner.x / res, y: inner.y / res, width: inner.width / res, height: inner.height / res },
+          core: { x: (from - all.left) / res, y: inner.y / res, width: (to - from) / res, height: inner.height / res },
           top: core.top / res - asc,
           size,
           ink,
@@ -750,6 +644,10 @@ export async function letteringFor(
   if (!type) return null;
   const canvas = context.canvas;
   const size = (block.fontSize * canvas.height) / page.height;
+  const like = printedLike(page, block);
+  const print = like ? await printOf(context, picture, page, like) : null;
+  const matched = like && print ? typeset(context, page, block, like, print) : null;
+  if (matched && (print!.error < EXACT || size < SMALLEST_REUSED)) return matched;
   // Lettering this small loses its dots and fine strokes when cut apart, and its
   // spacing when set letter by letter. Type in the matched font reads truer.
   if (size < SMALLEST_REUSED) return null;
@@ -778,7 +676,7 @@ export async function letteringFor(
   }
   const same = sources.filter((source) => source.type.family.id === type.family.id);
   const own = same.flatMap((source) => source.letters);
-  if (own.length < 2) return null;
+  if (own.length < 2) return matched;
 
   // Text matched to another family may still be the same font; its letters say.
   const others = sources.filter((source) => {
@@ -803,20 +701,27 @@ export async function letteringFor(
   for (const source of lenders) {
     for (const letter of source.letters) pool.set(letter.char, [...(pool.get(letter.char) ?? []), letter]);
   }
-  const strokes = [...pool.values()].flat().map((letter) => letter.stroke).filter((stroke) => stroke > 0);
+  const printedHere = same.find((source) => source.letters[0]?.block === block.id)?.letters;
+  // The block's own letters say how heavy and what colour it was printed.
+  const measured = printedHere && printedHere.length >= 4 ? printedHere : [...pool.values()].flat();
+  const strokes = measured.map((letter) => letter.stroke).filter((stroke) => stroke > 0);
   const usualStroke = strokes.length ? median(strokes) : 0;
+  const usualInk = middle((printedHere ?? own).map((letter) => letter.ink));
   const worth = (letter: Letter) =>
     letter.likeness +
     (letter.block === block.id ? 0.35 : 0) +
     (letter.whole ? 0.3 : 0) -
     Math.abs(Math.log(letter.size / size)) * 2 -
-    (usualStroke && letter.stroke && Math.abs(Math.log(letter.stroke / usualStroke)) > 0.22 ? 1 : 0);
+    (usualStroke && letter.stroke && Math.abs(Math.log(letter.stroke / usualStroke)) > 0.22 ? 1 : 0) -
+    (distance(letter.ink, usualInk) > 90 ? 0.4 : 0);
   for (const letters of pool.values()) letters.sort((a, b) => worth(b) - worth(a));
 
-  const printedHere = same.find((source) => source.letters[0]?.block === block.id)?.letters;
   const recoloured = Boolean(block.original && block.color !== block.original.color);
-  const ink = recoloured ? rgb(block.color) : middle((printedHere ?? own).map((letter) => letter.ink));
+  const ink = recoloured ? rgb(block.color) : usualInk;
   const paper = printedHere ? middle(printedHere.map((letter) => letter.paper)) : rgb(block.background);
+  // Thin coloured strokes read paler than they were printed, so a letter drawn
+  // from scratch takes a colour between what was measured and the block's own.
+  const drawnInk = recoloured ? ink : ([0, 1, 2].map((c) => (ink[c] + rgb(block.color)[c]) / 2) as Rgb);
 
   const gaps = new Map<string, number[]>();
   for (const source of lenders) {
@@ -859,7 +764,7 @@ export async function letteringFor(
     const shape = solidBox(made.alpha, made.width, made.height) ?? { x: 0, y: 0, width: made.width, height: made.height };
     const delta = new Int16Array(made.width * made.height * 3);
     for (let i = 0; i < made.alpha.length; i += 1) {
-      for (let c = 0; c < 3; c += 1) delta[i * 3 + c] = Math.round(made.alpha[i] * (ink[c] - paper[c]));
+      for (let c = 0; c < 3; c += 1) delta[i * 3 + c] = Math.round(made.alpha[i] * (drawnInk[c] - paper[c]));
     }
     letter = {
       char,
@@ -871,7 +776,7 @@ export async function letteringFor(
       core: { x: shape.x / res, y: shape.y / res, width: shape.width / res, height: shape.height / res },
       top: (shape.y - made.originY) / res,
       size,
-      ink,
+      ink: drawnInk,
       paper,
       likeness: 1,
       whole: true,
@@ -918,6 +823,11 @@ export async function letteringFor(
     return near && off(near) < size * 0.25 ? baseline + near.by : baseline;
   };
 
+  const scaleOf = (letter: Letter) => {
+    const scale = likeOwn(letter) ?? factors.get(letter.block) ?? size / letter.size;
+    return Math.abs(scale - 1) < 0.04 ? 1 : scale;
+  };
+
   /** Letters in place, their ink measured from the pen. */
   const compose = (text: string) => {
     const set: Placing[] = [];
@@ -930,8 +840,7 @@ export async function letteringFor(
         continue;
       }
       const letter = found(char) ?? draw(char);
-      let scale = likeOwn(letter) ?? factors.get(letter.block) ?? size / letter.size;
-      if (Math.abs(scale - 1) < 0.04) scale = 1;
+      const scale = scaleOf(letter);
       let x: number;
       if (set.length === 0) {
         x = -inkOf(type, size, char).left + spaced * space;
@@ -951,7 +860,47 @@ export async function letteringFor(
     return { set, advance, left: set.length ? -set[0].x : 0, right: end };
   };
 
+  // Where the font is known closely enough to say where letters go, but not so
+  // closely that its shapes are surely the print's: the picture's own letters,
+  // each where the font's pen puts it, and the font's for any it lacks.
+  if (matched) {
+    const usable = (letter: Letter | undefined): letter is Letter =>
+      Boolean(letter && letter.whole && letter.likeness > 0.55 && Math.abs(Math.log(scaleOf(letter))) < 0.08);
+    return {
+      ...matched,
+      matched: undefined,
+      missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !usable(found(char))))],
+      paint: (target, text, x, baseline, turned, color, style) => {
+        // A word unlike the rest of the block has no letters to lend it.
+        if (style && (style.bold !== undefined || style.italic !== undefined)) {
+          matched.paint(target, text, x, baseline, turned, color, style);
+          return;
+        }
+        const angle = (turned * Math.PI) / 180;
+        let before = "";
+        for (const char of text.normalize("NFC")) {
+          if (!/\s/.test(char)) {
+            const glyph = matched.measure(char);
+            // Measured with the letters before it, so that pairs are kerned.
+            const pen = before ? matched.measure(before + char).advance - glyph.advance : 0;
+            const letter = found(char);
+            if (usable(letter)) {
+              const scale = scaleOf(letter);
+              const along = pen + (glyph.right - glyph.left - letter.core.width * scale) / 2;
+              paintLetter(target, { letter, x: along, top: letter.top * scale, scale }, x, baseline, angle, color ? rgb(color) : ink);
+            } else {
+              matched.paint(target, char, x + pen * Math.cos(angle), baseline + pen * Math.sin(angle), turned, color);
+            }
+          }
+          before += char;
+        }
+      },
+    };
+  }
+
+  const shades = block.isNew ? new Map<string, string>() : shadesOf(context, page, block, null);
   return {
+    shade: (color) => shades.get(color) ?? color,
     measure: (text) => {
       const { advance, left, right } = compose(text);
       return { advance, left, right };
@@ -961,8 +910,55 @@ export async function letteringFor(
     paint: (target, text, x, baseline, turned, color) => {
       const angle = (turned * Math.PI) / 180;
       const level = block.isNew ? baseline : settled(x, baseline, angle);
-      for (const item of compose(text).set) paintLetter(target, item, x, level, angle, color ? rgb(color) : ink);
+      for (const item of compose(text).set) {
+        const own = drawn.get(item.letter.char) === item.letter ? drawnInk : ink;
+        paintLetter(target, item, x, level, angle, color ? rgb(color) : own);
+      }
     },
+  };
+}
+
+/**
+ * The block whose printed font a block's text should be set in: its own, while
+ * its typeface is as read, or for added text the nearest one set alike.
+ */
+function printedLike(page: PageState, block: TextBlock): TextBlock | null {
+  const same = (style: { fontFamily: string; bold: boolean; italic: boolean }) =>
+    style.fontFamily === block.fontFamily && style.bold === block.bold && style.italic === block.italic;
+  if (!block.isNew) return block.original && same(block.original) ? block : null;
+  return (
+    page.blocks
+      .filter((other) => other.ocr && !other.isNew && other.original && same(other.original))
+      .sort((a, b) => Math.abs(a.y - block.y) - Math.abs(b.y - block.y))[0] ?? null
+  );
+}
+
+/** New words typeset in the font the picture was set in. */
+function typeset(
+  context: CanvasRenderingContext2D,
+  page: PageState,
+  block: TextBlock,
+  like: TextBlock,
+  print: Print,
+): Lettering {
+  const original = like.original!;
+  const at: Print = {
+    ...print,
+    size: print.size * (block.fontSize / original.fontSize),
+    spacing: print.spacing + (block.letterSpacing ?? 0) - (original.letterSpacing ?? 0),
+  };
+  const ink = block.color === original.color ? print.ink : rgb(block.color);
+  const seats = block.isNew ? null : seatLines(context, page, block, print);
+  const shades = block.isNew ? new Map<string, string>() : shadesOf(context, page, block, print);
+  return {
+    shade: (color) => shades.get(color) ?? color,
+    exact: { block: seats ? { ...block, lines: seats.lines } : block, styles: seats?.styles ?? [], font: print.family.name },
+    matched: print.family.name,
+    measure: (text, style) => measureType(faceOf(at, style), text, at.size),
+    space: measureType(faceOf(at), " ", at.size).advance + 2 * at.spacing * at.size,
+    missing: () => [],
+    paint: (target, text, x, baseline, turned, color, style) =>
+      paintType(target, at, text, x, baseline, (turned * Math.PI) / 180, style ?? {}, color ? rgb(color) : ink),
   };
 }
 
@@ -974,10 +970,10 @@ function paintLetter(context: CanvasRenderingContext2D, { letter, x, top, scale 
   const down = top - letter.core.y * scale;
   let originX = penX + along * cos - down * sin;
   let originY = baseline + along * sin + down * cos;
-  const exact = angle === 0 && scale === 1 && letter.res === 1;
-  // Whole pixels keep a cut letter as sharp as it was printed.
-  if (exact) {
-    originX = Math.round(originX);
+  // A whole row keeps a level letter as sharp as it was printed; along the
+  // line, a quarter of a pixel matters more to its spacing than to its edges.
+  if (angle === 0 && scale === 1 && letter.res === 1) {
+    originX = Math.round(originX * 4) / 4;
     originY = Math.round(originY);
   }
   const w = (letter.width / letter.res) * scale;
@@ -991,31 +987,15 @@ function paintLetter(context: CanvasRenderingContext2D, { letter, x, top, scale 
   if (width < 1 || height < 1) return;
   const image = context.getImageData(left, topEdge, width, height);
 
-  /** Coverage and colour change at a picture pixel, blended between bitmap pixels. */
+  /** Coverage and colour change at a picture pixel, read between bitmap pixels. */
   const read = (px: number, py: number, out: number[]) => {
     const dx = px - originX;
     const dy = py - originY;
     const u = ((dx * cos + dy * sin) / scale) * letter.res - 0.5;
     const v = ((-dx * sin + dy * cos) / scale) * letter.res - 0.5;
-    if (angle !== 0) {
-      const inside = (a: number, b: number) => a >= 0 && b >= 0 && a < letter.width && b < letter.height;
-      out[0] += sharp(u, v, (a, b) => (inside(a, b) ? letter.alpha[b * letter.width + a] : 0));
-      for (let c = 0; c < 3; c += 1) out[c + 1] += sharp(u, v, (a, b) => (inside(a, b) ? letter.delta[(b * letter.width + a) * 3 + c] : 0));
-      return;
-    }
-    const u0 = Math.floor(u);
-    const v0 = Math.floor(v);
-    for (let j = 0; j < 2; j += 1) {
-      for (let i = 0; i < 2; i += 1) {
-        const weight = (i ? u - u0 : 1 - u + u0) * (j ? v - v0 : 1 - v + v0);
-        const a = u0 + i;
-        const b = v0 + j;
-        if (weight < 1e-6 || a < 0 || b < 0 || a >= letter.width || b >= letter.height) continue;
-        const at = b * letter.width + a;
-        out[0] += letter.alpha[at] * weight;
-        for (let c = 0; c < 3; c += 1) out[c + 1] += letter.delta[at * 3 + c] * weight;
-      }
-    }
+    const inside = (a: number, b: number) => a >= 0 && b >= 0 && a < letter.width && b < letter.height;
+    out[0] += sharp(u, v, (a, b) => (inside(a, b) ? letter.alpha[b * letter.width + a] : 0));
+    for (let c = 0; c < 3; c += 1) out[c + 1] += sharp(u, v, (a, b) => (inside(a, b) ? letter.delta[(b * letter.width + a) * 3 + c] : 0));
   };
   // Shrinking takes several readings per pixel, so thin strokes don't break up.
   // A bitmap made finer for a tilted line holds nothing that needs it.

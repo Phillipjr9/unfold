@@ -65,6 +65,8 @@ export type InspectorProps = {
    * the picture and were drawn to match.
    */
   drawnLetters?: string[];
+  /** The font a picture was found to be set in, when new words are typeset in it. */
+  matchedFont?: string;
   overflowWarning: boolean;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
@@ -128,6 +130,7 @@ export function Inspector({
   selectedBlock,
   fonts,
   drawnLetters,
+  matchedFont,
   overflowWarning,
   aiStatus,
   aiBusy,
@@ -173,7 +176,9 @@ export function Inspector({
 
   const families = documentFamilies(fonts);
   const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
-  const fontNote = drawnLetters
+  const fontNote = matchedFont
+    ? `Set in ${matchedFont}, which matches this picture’s lettering.`
+    : drawnLetters
     ? drawnLetters.length === 0
       ? "Set in this picture’s own letters."
       : `Set in this picture’s own letters. ${drawnLetters.slice(0, 8).join(" ")} ${

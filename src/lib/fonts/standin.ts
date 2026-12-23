@@ -5,6 +5,7 @@
 import type { InkWord } from "@/lib/image/match";
 import type { DocumentFont } from "./document";
 import {
+  availableStyle,
   closestFamily,
   libraryFamily,
   libraryFiles,
@@ -79,8 +80,38 @@ export async function lookalikeFor(font: DocumentFont): Promise<string | undefin
 
 type Outlines = {
   unitsPerEm: number;
-  glyphForCodePoint(code: number): { bbox: { height: number } };
+  glyphForCodePoint(code: number): { bbox: { height: number }; advanceWidth: number };
+  hasGlyphForCodePoint(code: number): boolean;
 };
+
+/** A shipped font file, opened to be measured. */
+async function outlinesOf(url: string): Promise<{ open: (bytes: Uint8Array) => Outlines; file: Outlines } | null> {
+  const response = await fetch(url);
+  if (!response.ok) return null;
+  const { default: fontkit } = await import("@pdf-lib/fontkit");
+  const open = (bytes: Uint8Array) => fontkit.create(bytes) as unknown as Outlines;
+  return { open, file: open(await woffToSfnt(new Uint8Array(await response.arrayBuffer()))) };
+}
+
+/**
+ * The shipped family that is this font itself, going by its name and by every
+ * letter it has being the same width. A PDF's copy has usually lost its
+ * kerning; the shipped one still has it.
+ */
+export async function twinOf(font: DocumentFont): Promise<string | undefined> {
+  const family = matchLibraryFamily(font.family);
+  if (!font.bytes || !family || family.files || family.name !== font.family) return undefined;
+  const style = availableStyle(family, font.bold ? 700 : 400, font.italic);
+  if ((style.weight === 700) !== font.bold || style.italic !== font.italic) return undefined;
+  const [file] = libraryFiles(family, style.weight, style.italic);
+  const loaded = await outlinesOf(file.url);
+  if (!loaded) return undefined;
+  const own = loaded.open(font.bytes);
+  const widthIn = (of: Outlines, code: number) => of.glyphForCodePoint(code).advanceWidth / of.unitsPerEm;
+  const shared = [...font.chars].filter((code) => loaded.file.hasGlyphForCodePoint(code));
+  if (shared.length < 8) return undefined;
+  return shared.every((code) => Math.abs(widthIn(own, code) - widthIn(loaded.file, code)) < 0.0015) ? family.id : undefined;
+}
 
 /**
  * How much to scale the stand-in's letters to match the height of this font's:
@@ -93,12 +124,10 @@ export async function standInScales(font: DocumentFont): Promise<{ standScale: n
     const family = standInFor(font);
     const weight = font.bold ? 700 : 400;
     const [file] = libraryFiles(family, weight, font.italic);
-    const response = await fetch(file.url);
-    if (!response.ok) return { standScale: 1 };
-    const { default: fontkit } = await import("@pdf-lib/fontkit");
-    const open = (bytes: Uint8Array) => fontkit.create(bytes) as unknown as Outlines;
-    const own = open(font.bytes);
-    const other = open(await woffToSfnt(new Uint8Array(await response.arrayBuffer())));
+    const loaded = await outlinesOf(file.url);
+    if (!loaded) return { standScale: 1 };
+    const own = loaded.open(font.bytes);
+    const other = loaded.file;
     /** The scale that brings these letters to this font's height, if it has any of them. */
     const scaleOf = (letters: string) => {
       const ratios = [...letters].flatMap((letter) => {

@@ -1975,6 +1975,7 @@ export function Workspace() {
             selectedBlock={selectedBlock}
             fonts={fonts}
             drawnLetters={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.drawn : undefined}
+            matchedFont={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.matched : undefined}
             overflowWarning={overflowWarning}
             aiStatus={aiStatus}
             aiBusy={aiBusy}

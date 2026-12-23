@@ -55,8 +55,12 @@ export type TextBlock = BlockStyle & {
   ocr?: boolean;
   /** How far a line read from a picture is tilted, in degrees clockwise. */
   angle?: number;
-  /** A PDF paragraph printed flush on both sides, so changed lines are set that way. */
+  /** A paragraph printed flush on both sides, so changed lines are set that way. */
   justified?: boolean;
+  /** Where the column the text wraps in ends, when it is wider than what was printed. */
+  column?: number;
+  /** A PDF's text set with kerning, which the PDF's own copy of the font has lost. */
+  kerned?: boolean;
   /**
    * The text as printed, line by line, for placing selectable text on export.
    */
@@ -88,7 +92,15 @@ export type TextLine = {
  * A bar or a fill along a printed line, from one x to another. `top` and
  * `bottom` are measured down from the baseline, in ems.
  */
-export type TextRule = { from: number; to: number; top: number; bottom: number; color: string };
+export type TextRule = {
+  from: number;
+  to: number;
+  top: number;
+  bottom: number;
+  color: string;
+  /** An underline that was broken where descenders cross it. */
+  skips?: boolean;
+};
 
 export type PageState = {
   id: string;

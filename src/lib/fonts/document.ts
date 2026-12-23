@@ -6,7 +6,7 @@
 import { unicodeOfGlyphName } from "./encoding";
 import { familyNameOf, styleOfName } from "./library";
 import { remapFont, unicodeGlyphs } from "./sfnt";
-import { lookalikeFor, standInScales } from "./standin";
+import { lookalikeFor, standInScales, twinOf } from "./standin";
 
 export type StandardFontName = "Helvetica" | "Times" | "Courier";
 
@@ -31,6 +31,8 @@ export type DocumentFont = {
   capScale?: number;
   /** The library family shaped most like this one, for a font not known by name. */
   lookalike?: string;
+  /** The library family that is this very font, with every letter the same width. */
+  twin?: string;
 };
 
 type PdfFontObject = {
@@ -280,7 +282,8 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
       continue;
     }
     const lookalike = await lookalikeFor(font).catch(() => undefined);
-    matched.push({ ...font, lookalike, ...(await standInScales({ ...font, lookalike })) });
+    const twin = await twinOf(font).catch(() => undefined);
+    matched.push({ ...font, lookalike, twin, ...(await standInScales({ ...font, lookalike })) });
   }
   return matched;
 }

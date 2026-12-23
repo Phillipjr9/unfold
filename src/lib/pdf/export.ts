@@ -3,13 +3,14 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { barsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout, type Rect } from "@/lib/fonts/layout";
+import { barsOf, growthsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout, type Rect } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
-import { canvasFrom, changedBlocks, loadImage, paintCovers } from "@/lib/image/cleanup";
+import { canvasFrom, changedBlocks, jpegQuality, loadImage } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
+import { shiftedBlock, shiftedLayout, type Growth, type Shift } from "@/lib/image/reflow";
 import { decodePicture, drawBitmap } from "@/lib/image/import";
 import { renderScanPage } from "@/lib/pdf/import";
 import { openOriginal } from "@/lib/pdf/original";
@@ -103,7 +104,9 @@ async function pageImage(
   index: number,
   /** Where the PDF's own changed words are. */
   covers: Array<Rect & { color: string }>,
-): Promise<{ bytes: ArrayBuffer; png?: boolean; composed: Map<string, Composed> }> {
+  /** And which of its text now takes more or fewer lines. */
+  grown: Growth[],
+): Promise<{ bytes: ArrayBuffer; png?: boolean; composed: Map<string, Composed>; shifts: Shift[] }> {
   const rendered = input.images[page.sourcePageIndex as number];
   if (!rendered) {
     throw new Error(`The background for page ${index + 1} isn’t ready yet. Give it a second and try again.`);
@@ -126,18 +129,17 @@ async function pageImage(
     // What isn't retyped is seen in this picture, so it is drawn finely enough to print.
     canvas = await renderScanPage(input.source, page.sourcePageIndex as number, 3600, 4);
   }
-  if (!canvas && changed.length === 0 && !added) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
+  if (!canvas && changed.length === 0 && !added) return { bytes: await dataUrlBytes(rendered), composed: new Map(), shifts: [] };
 
   canvas ??= canvasFrom(await loadImage(rendered));
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  paintCovers(context, page, covers);
   // Words that stay are in the image; new ones are set as PDF text on top.
-  const composed = await composePicture(context, page, input.fonts ?? [], { typeset: false });
-  const jpeg = canvas.toDataURL("image/jpeg", 0.95);
+  const { composed, shifts } = await composePicture(context, page, input.fonts ?? [], { typeset: false, covers, grown });
+  const jpeg = canvas.toDataURL("image/jpeg", jpegQuality(canvas));
   // A page of flat colour and type is exact as PNG and no bigger; a photograph isn't.
   const png = picture ? undefined : canvas.toDataURL("image/png");
   const exact = png !== undefined && png.length < jpeg.length * 1.2;
-  return { bytes: await dataUrlBytes(exact ? png : jpeg), png: exact, composed };
+  return { bytes: await dataUrlBytes(exact ? png : jpeg), png: exact, composed, shifts };
 }
 
 /** Set the new words of a block read from a picture, where the picture has them. */
@@ -290,14 +292,17 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
     for (const block of retypedBlocks(page)) typed.set(block.id, await setText(writer, block, page, fonts));
     for (const [id, layout] of layoutRetyped(page, (block) => typed.get(block.id)!)) typed.get(id)!.layout = layout;
     let composed = new Map<string, Composed>();
+    let shifts: Shift[] = [];
     if (page.sourcePageIndex === null) {
       pdfPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: pdfLib.rgb(...unit(page.background)) });
     } else {
       const covers = page.blocks.flatMap((block) =>
         (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })),
       );
-      const background = await pageImage(input, page, index, covers);
+      const grown = growthsOf(page, new Map([...typed].map(([id, set]) => [id, set.layout])));
+      const background = await pageImage(input, page, index, covers, grown);
       composed = background.composed;
+      shifts = background.shifts;
       const image = await (background.png ? output.embedPng(background.bytes) : output.embedJpg(background.bytes));
       pdfPage.drawImage(image, { x: 0, y: 0, width: page.width, height: page.height });
     }
@@ -309,6 +314,7 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
         simplified += await drawComposedText(writer, pdfPage, block, redrawn, Boolean(input.selectableText));
       } else if (block.isNew || block.edited || typed.has(block.id)) {
         const set = typed.get(block.id) ?? (await setText(writer, block, page, fonts));
+        if (!block.isNew) set.layout = shiftedLayout(shifts, block, set.layout);
         if (set.layout.lines.length) simplified += set.simplified;
         await drawText(writer, pdfPage, block, set);
         // Lines left as printed are in the image; they stay findable.
@@ -316,7 +322,7 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
           await drawHiddenText(writer, pdfPage, { ...block, lines: set.layout.kept }, page, fonts);
         }
       } else if (input.selectableText) {
-        await drawHiddenText(writer, pdfPage, block, page, fonts);
+        await drawHiddenText(writer, pdfPage, shiftedBlock(shifts, block), page, fonts);
       }
     }
   }

@@ -32,6 +32,8 @@ export const textBlockSchema = blockStyleSchema.extend({
   ocr: z.boolean().optional(),
   angle: z.number().min(-15).max(15).optional(),
   justified: z.boolean().optional(),
+  column: z.number().min(-2000).max(20000).optional(),
+  kerned: z.boolean().optional(),
   lines: z
     .array(
       z.object({
@@ -61,6 +63,7 @@ export const textBlockSchema = blockStyleSchema.extend({
               top: z.number().min(-3).max(3),
               bottom: z.number().min(-3).max(3),
               color: rgbColor,
+              skips: z.boolean().optional(),
             }),
           )
           .max(100)

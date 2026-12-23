@@ -4,13 +4,14 @@
  * Save an edited page as a picture: the original at full size, changed words
  * replaced, and everything else left as it was.
  */
-import { barsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout } from "@/lib/fonts/layout";
+import { barsOf, growthsOf, layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import type { ExportInput } from "@/lib/pdf/export";
 import type { PageState, TextBlock } from "@/lib/types";
-import { canvasFrom, loadImage, paintCovers } from "./cleanup";
+import { canvasFrom, jpegQuality, loadImage } from "./cleanup";
 import { canvasFont, composePicture, loadFonts } from "./compose";
 import { decodePicture, drawBitmap } from "./import";
+import { shiftedLayout } from "./reflow";
 
 /** A changed or added block, wrapped and placed with its font. */
 async function setText(context: CanvasRenderingContext2D, block: TextBlock, page: PageState, input: ExportInput) {
@@ -100,14 +101,16 @@ export async function renderPicture(
   for (const [id, layout] of layoutRetyped(page, (block) => typed.get(block.id)!)) typed.get(id)!.layout = layout;
   let composed = new Map<string, unknown>();
   if (page.sourcePageIndex !== null) {
-    paintCovers(
-      context,
-      page,
-      page.blocks.flatMap((block) =>
-        (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })),
-      ),
+    const covers = page.blocks.flatMap((block) =>
+      (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })),
     );
-    composed = await composePicture(context, page, input.fonts ?? []);
+    const grown = growthsOf(page, new Map([...typed].map(([id, set]) => [id, set.layout])));
+    const result = await composePicture(context, page, input.fonts ?? [], { covers, grown });
+    composed = result.composed;
+    for (const block of page.blocks) {
+      const set = typed.get(block.id);
+      if (set) set.layout = shiftedLayout(result.shifts, block, set.layout);
+    }
   }
   context.scale(canvas.width / page.width, canvas.height / page.height);
 
@@ -118,7 +121,7 @@ export async function renderPicture(
   }
 
   const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, format === "png" ? "image/png" : "image/jpeg", 0.95),
+    canvas.toBlob(resolve, format === "png" ? "image/png" : "image/jpeg", jpegQuality(canvas)),
   );
   if (!blob) throw new Error("This browser couldn’t save the picture.");
   // The browser fills in missing letters from device fonts, so nothing is lost.

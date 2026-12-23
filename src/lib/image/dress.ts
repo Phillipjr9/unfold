@@ -106,7 +106,11 @@ export function dress(
     for (const part of parts) {
       const next = new Map<string, Bar>();
       // A line left as printed still has its own.
-      for (const rule of piece.printed ? [] : (part.mark?.rules ?? [])) {
+      for (const read of piece.printed ? [] : (part.mark?.rules ?? [])) {
+        // An underline in much the colour of its word is that colour: a line
+        // so thin is read paler than it is.
+        const word = part.mark?.color;
+        const rule = word && !isFill(read) && alike(read.color, word) ? { ...read, color: word } : read;
         // The same bar measured twice may differ a little in colour.
         const key = `${isFill(rule)} ${Math.round(rule.top * 5)}`;
         let bar = running.get(key);
@@ -139,17 +143,72 @@ export function dress(
   return { placed: result, bars };
 }
 
-/** Draw bars on a canvas whose units are page points; highlights let the words show. */
-export function paintBars(context: CanvasRenderingContext2D, block: TextBlock, bars: Bar[]): void {
+/**
+ * The stretches of an underline, in pixels along it, that keep clear of the
+ * letters already drawn across it.
+ */
+function clearOf(context: CanvasRenderingContext2D, block: TextBlock, bar: Bar): Array<[number, number]> {
+  const { a: sx, d: sy } = context.getTransform();
+  const angle = ((block.angle ?? 0) * Math.PI) / 180;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const length = Math.round((bar.width / cos) * sx);
+  const top = bar.rule.top * block.fontSize * sy;
+  const bottom = bar.rule.bottom * block.fontSize * sy;
+  const start = { x: bar.x * sx, y: bar.baseline * sy };
+  const at = (along: number, down: number) => [start.x + along * cos - down * sin, start.y + along * sin + down * cos];
+  const corners = [at(0, top), at(length, top), at(0, bottom), at(length, bottom)];
+  const left = Math.floor(Math.min(...corners.map(([x]) => x)));
+  const upper = Math.floor(Math.min(...corners.map(([, y]) => y)));
+  const width = Math.ceil(Math.max(...corners.map(([x]) => x))) - left + 1;
+  const height = Math.ceil(Math.max(...corners.map(([, y]) => y))) - upper + 1;
+  if (length < 1 || width < 1 || height < 1) return [];
+  const image = context.getImageData(left, upper, width, height);
+  const paper = rgb(block.background);
+  const least = Math.max(80, rgb(bar.rule.color).reduce((sum, value, c) => sum + Math.abs(value - paper[c]), 0) * 0.45);
+  const inked = (along: number) => {
+    for (let down = top + 0.5; down < Math.max(top + 1, bottom); down += 1) {
+      const [x, y] = at(along + 0.5, down);
+      const i = ((Math.floor(y) - upper) * width + Math.floor(x) - left) * 4;
+      if ([0, 1, 2].reduce((sum, c) => sum + Math.abs(image.data[i + c] - paper[c]), 0) > least) return true;
+    }
+    return false;
+  };
+  const crossed = Array.from({ length }, (_, along) => inked(along));
+  // As much room is left either side of a letter as the line is thick.
+  const room = Math.max(1, Math.round(bottom - top));
+  const clear: Array<[number, number]> = [];
+  for (let along = 0, from = -1; along <= length; along += 1) {
+    const free = along < length && !crossed.slice(Math.max(0, along - room), along + room + 1).some(Boolean);
+    if (free && from < 0) from = along;
+    if (!free && from >= 0) {
+      clear.push([from, along]);
+      from = -1;
+    }
+  }
+  return clear;
+}
+
+/**
+ * Draw bars on a canvas whose units are page points; highlights let the words
+ * show. With `skips`, underlines break around descenders, as they were printed.
+ */
+export function paintBars(context: CanvasRenderingContext2D, block: TextBlock, bars: Bar[], skips = false): void {
   const angle = ((block.angle ?? 0) * Math.PI) / 180;
   // Highlights first, so an underline crossing one stays on top.
   for (const bar of [...bars].sort((a, b) => Number(isFill(b.rule)) - Number(isFill(a.rule)))) {
+    // Only a line under the letters breaks; a strikethrough runs through them.
+    const clear = skips && !isFill(bar.rule) && bar.rule.top > 0 ? clearOf(context, block, bar) : null;
+    const scale = context.getTransform().a;
+    const stretches = clear?.map(([from, to]) => [from / scale, (to - from) / scale]) ?? [[0, bar.width / Math.cos(angle)]];
     context.save();
     if (isFill(bar.rule)) context.globalCompositeOperation = "multiply";
     context.fillStyle = bar.rule.color;
     context.translate(bar.x, bar.baseline);
     context.rotate(angle);
-    context.fillRect(0, bar.rule.top * block.fontSize, bar.width / Math.cos(angle), (bar.rule.bottom - bar.rule.top) * block.fontSize);
+    for (const [from, width] of stretches) {
+      context.fillRect(from, bar.rule.top * block.fontSize, width, (bar.rule.bottom - bar.rule.top) * block.fontSize);
+    }
     context.restore();
   }
 }
