@@ -191,6 +191,21 @@ function settleFonts(lines: ReadLine[]): void {
     if (near) line.match = near;
   }
 
+  // A short line that carries on a sentence is in that sentence's font, however
+  // little its few letters say about it.
+  for (const line of ranked) {
+    const height = line.box.y1 - line.box.y0;
+    const above = ranked.find(
+      (other) =>
+        other.ocr.text.length > line.ocr.text.length &&
+        /[\p{Ll}\p{N},]$/u.test(other.ocr.text.trim()) && /^\p{Ll}/u.test(line.ocr.text.trim()) &&
+        line.box.y0 > other.box.y0 && line.box.y0 - other.box.y0 < height * 3.5 &&
+        Math.abs(line.box.x0 - other.box.x0) < height && distance(line.ink, other.ink) < 90,
+    );
+    const same = above && line.ranked.find((match) => faceKey(match) === faceKey(above.match!));
+    if (same && line.ranked[0].score - same.score < 0.12) line.match = same;
+  }
+
   for (const group of groups) {
     // Lines of one style are one size; measured alone, each wobbles a little.
     for (const face of new Set(group.map((line) => faceKey(line.match!)))) {
