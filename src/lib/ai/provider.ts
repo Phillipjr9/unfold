@@ -15,7 +15,12 @@ export type ModelProvider = {
   apiKey: string;
   style: "openai" | "anthropic";
   extraHeaders?: Record<string, string>;
+  /** Extra request fields that keep replies quick and limit what one costs. */
+  tuning: Record<string, unknown>;
 };
+
+/** Thinking counts against this too, so it leaves room for both. */
+const MAX_OUTPUT_TOKENS = 8000;
 
 function envValue(name: string): string {
   return (process.env[name] ?? "").trim();
@@ -31,6 +36,7 @@ function openAiCompatible(
   apiKey: string,
   baseUrl: string,
   model: string,
+  tuning: Record<string, unknown>,
   extraHeaders?: Record<string, string>,
 ): ModelProvider {
   return {
@@ -41,6 +47,7 @@ function openAiCompatible(
     apiKey,
     style: "openai",
     extraHeaders,
+    tuning,
   };
 }
 
@@ -57,7 +64,8 @@ export function getProvider(): ModelProvider | null {
       "OpenAI",
       openaiKey,
       envValue("OPENAI_BASE_URL") || "https://api.openai.com/v1",
-      envValue("OPENAI_MODEL") || "gpt-4o-mini",
+      envValue("OPENAI_MODEL") || "gpt-6-luna",
+      { max_completion_tokens: MAX_OUTPUT_TOKENS, reasoning_effort: "low" },
     );
   }
 
@@ -68,7 +76,8 @@ export function getProvider(): ModelProvider | null {
       "OpenRouter",
       openrouterKey,
       envValue("OPENROUTER_BASE_URL") || "https://openrouter.ai/api/v1",
-      envValue("OPENROUTER_MODEL") || "openai/gpt-4o-mini",
+      envValue("OPENROUTER_MODEL") || "openai/gpt-6-luna",
+      { max_tokens: MAX_OUTPUT_TOKENS, reasoning: { effort: "low" } },
       {
         "HTTP-Referer": envValue("OPENROUTER_SITE_URL") || "http://localhost:3000",
         "X-Title": "Unfold PDF",
@@ -83,7 +92,8 @@ export function getProvider(): ModelProvider | null {
       "Groq",
       groqKey,
       envValue("GROQ_BASE_URL") || "https://api.groq.com/openai/v1",
-      envValue("GROQ_MODEL") || "llama-3.3-70b-versatile",
+      envValue("GROQ_MODEL") || "openai/gpt-oss-120b",
+      { max_completion_tokens: MAX_OUTPUT_TOKENS, reasoning_effort: "low" },
     );
   }
 
@@ -95,7 +105,8 @@ export function getProvider(): ModelProvider | null {
       geminiKey,
       envValue("GEMINI_BASE_URL") ||
         "https://generativelanguage.googleapis.com/v1beta/openai",
-      envValue("GEMINI_MODEL") || "gemini-2.0-flash",
+      envValue("GEMINI_MODEL") || "gemini-3.5-flash-lite",
+      { max_tokens: MAX_OUTPUT_TOKENS, reasoning_effort: "low" },
     );
   }
 
@@ -104,11 +115,12 @@ export function getProvider(): ModelProvider | null {
     return {
       kind: "anthropic",
       engineLabel: "Anthropic",
-      model: envValue("ANTHROPIC_MODEL") || "claude-3-5-haiku-latest",
+      model: envValue("ANTHROPIC_MODEL") || "claude-haiku-5-5",
       endpoint:
         envValue("ANTHROPIC_BASE_URL") || "https://api.anthropic.com/v1/messages",
       apiKey: anthropicKey,
       style: "anthropic",
+      tuning: { max_tokens: MAX_OUTPUT_TOKENS, output_config: { effort: "low" } },
     };
   }
 
@@ -160,45 +172,33 @@ export async function callModel(
 ): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 40_000);
+  const messages = [{ role: "user", content: user }];
+  const headers: Record<string, string> =
+    provider.style === "anthropic"
+      ? { "x-api-key": provider.apiKey, "anthropic-version": "2023-06-01" }
+      : { Authorization: `Bearer ${provider.apiKey}`, ...provider.extraHeaders };
+
+  const send = (tuning: Record<string, unknown>) =>
+    fetch(provider.endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(
+        provider.style === "anthropic"
+          ? { model: provider.model, max_tokens: 4096, system, messages, ...tuning }
+          : {
+              model: provider.model,
+              messages: [{ role: "system", content: system }, ...messages],
+              ...tuning,
+            },
+      ),
+      signal: controller.signal,
+      cache: "no-store",
+    });
 
   try {
-    let response: Response;
-    if (provider.style === "anthropic") {
-      response = await fetch(provider.endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": provider.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model: provider.model,
-          max_tokens: 3000,
-          system,
-          messages: [{ role: "user", content: user }],
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-      });
-    } else {
-      response = await fetch(provider.endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${provider.apiKey}`,
-          ...(provider.extraHeaders ?? {}),
-        },
-        body: JSON.stringify({
-          model: provider.model,
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: user },
-          ],
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-      });
-    }
+    let response = await send(provider.tuning);
+    // A model chosen with *_MODEL may not take every setting, so try without.
+    if (response.status === 400) response = await send({});
 
     if (!response.ok) {
       throw new Error(`${provider.engineLabel} responded with ${response.status}`);

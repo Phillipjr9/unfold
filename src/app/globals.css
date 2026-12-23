@@ -21,6 +21,10 @@
   --color-sage: #dde5d4;
   --color-butter: #f1d879;
   --color-sky: #d3e2e6;
+  /* The homepage's dark surfaces. */
+  --color-night: #0c1310;
+  --color-night-2: #131c18;
+  --color-night-3: #1a2420;
 
   --animate-float: float 7s ease-in-out infinite;
   --animate-float-slow: float 9.5s ease-in-out infinite;

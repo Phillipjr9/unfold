@@ -230,6 +230,8 @@ export async function askUnfold(input: {
   instruction: string;
   scope: AiScope;
   blocks: AiBlockInput[];
+  /** Asked before a connected model is used, with how many calls it will take. */
+  mayCallModel?: (calls: number) => boolean;
 }): Promise<AskResponse> {
   const { instruction, scope } = input;
   const blocks = input.blocks.filter((block) => block.text.trim().length > 0);
@@ -243,19 +245,23 @@ export async function askUnfold(input: {
     };
   }
 
+  const builtIn = (fallbackReason: string | null): AskResponse => ({
+    ...localAsk(instruction, blocks, scope),
+    engine: "local",
+    engineLabel: "Local engine",
+    fallbackReason,
+  });
+
   const provider = getProvider();
-  if (!provider) {
-    const local = localAsk(instruction, blocks, scope);
-    return {
-      ...local,
-      engine: "local",
-      engineLabel: "Local engine",
-      fallbackReason: null,
-    };
-  }
+  if (!provider) return builtIn(null);
 
   const batches = batchBlocks(blocks);
   const modelBatches = batches.slice(0, MODEL_MAX_BATCHES);
+  if (input.mayCallModel && !input.mayCallModel(modelBatches.length)) {
+    return builtIn(
+      "The AI model has had a lot of requests, so the built-in engine handled this one. Try again in a few minutes.",
+    );
+  }
   const overflowBlocks = batches
     .slice(MODEL_MAX_BATCHES)
     .flatMap((batch) => batch);
@@ -277,6 +283,8 @@ export async function askUnfold(input: {
       allEdits.push(...result.value.edits);
       if (result.value.summary) summaries.push(result.value.summary);
     } else {
+      // The status code is enough to spot a bad key or a retired model.
+      console.error("[unfold] model call failed", result.reason);
       failedBatches.push(modelBatches[index]);
     }
   });

@@ -21,11 +21,14 @@ export function Brand({
   className,
   compact = false,
   responsive = false,
+  light = false,
 }: {
   href?: string;
   className?: string;
   compact?: boolean;
   responsive?: boolean;
+  /** For dark backgrounds. */
+  light?: boolean;
 }) {
   return (
     <Link
@@ -36,7 +39,8 @@ export function Brand({
       <LogoMark className="transition-transform duration-300 group-hover:-rotate-3" />
       <span
         className={cn(
-          "font-serif text-[22px] font-semibold leading-none tracking-[-0.02em] text-ink",
+          "font-serif text-[22px] font-semibold leading-none tracking-[-0.02em]",
+          light ? "text-paper" : "text-ink",
           compact && "text-[20px]",
           responsive && "hidden sm:inline",
         )}

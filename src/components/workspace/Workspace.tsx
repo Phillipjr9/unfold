@@ -27,7 +27,7 @@ import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
-import { takePendingPdf } from "@/lib/pending-file";
+import { takeHandoff } from "@/lib/pending-file";
 import {
   type AiScope,
   type AiStatus,
@@ -383,6 +383,8 @@ export function Workspace() {
   const [aiMessage, setAiMessage] = useState<AiMessage | null>(null);
   const [aiScope, setAiScope] = useState<AiScope>("document");
   const [aiInstruction, setAiInstruction] = useState("");
+  /** An edit typed on the home page, waiting for its document to open. */
+  const [queuedEdit, setQueuedEdit] = useState<{ projectId: string; instruction: string } | null>(null);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
@@ -690,6 +692,7 @@ export function Workspace() {
       } else {
         showNotice("success", `${fileName} is ready to edit.`);
       }
+      return project.id;
     } finally {
       setBusy(null);
       setLoadingWorkspace(false);
@@ -728,33 +731,35 @@ export function Workspace() {
     await removeFont(id);
   };
 
-  const handleFile = async (file: File) => {
+  /** Opens a file, and resolves to its project id if it became a document. */
+  const handleFile = async (file: File): Promise<string | null> => {
     if (isFontFile(file.name)) {
       await addFontFiles([file]);
-      return;
+      return null;
     }
     const type = sourceTypeOf(file);
     if (!type) {
       showNotice("error", "That file type isn’t supported. Choose a PDF, JPEG, or PNG.");
-      return;
+      return null;
     }
     if (file.size === 0) {
       showNotice("error", "That file is empty.");
-      return;
+      return null;
     }
     if (file.size > MAX_FILE_BYTES) {
       showNotice(
         "error",
         `That file is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
       );
-      return;
+      return null;
     }
 
     try {
       const buffer = await file.arrayBuffer();
-      await importBuffer(buffer, file.name, titleFromFileName(file.name), type);
+      return await importBuffer(buffer, file.name, titleFromFileName(file.name), type);
     } catch (error) {
       showNotice("error", getErrorMessage(error));
+      return null;
     }
   };
 
@@ -763,10 +768,11 @@ export function Workspace() {
     setBusy({ label: "Setting up a sample brief…", percent: 1 });
     try {
       const buffer = await buildSamplePdf();
-      await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
+      return await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
     } catch (error) {
       setLoadingWorkspace(false);
       showNotice("error", getErrorMessage(error));
+      return null;
     } finally {
       setBusy(null);
     }
@@ -1092,7 +1098,7 @@ export function Workspace() {
     instructionOverride?: string,
     scopeOverride?: AiScope,
     idsOverride?: string[],
-  ) => {
+  ): Promise<{ failed: boolean; text: string } | undefined> => {
     if (!projectId || aiBusy) return;
     const activeProjectId = projectIdRef.current;
     if (!activeProjectId) return;
@@ -1202,6 +1208,7 @@ export function Workspace() {
         });
         setAiInstruction("");
         await createRevision(`AI · ${instruction}`, activeProjectId);
+        return { failed: false, text: response.message };
       } else {
         setAiMessage({
           role: "assistant",
@@ -1211,6 +1218,7 @@ export function Workspace() {
           note: response.fallbackReason ?? null,
           at: stampNow(),
         });
+        return { failed: false, text: response.message };
       }
     } catch (error) {
       if (projectIdRef.current === activeProjectId) {
@@ -1219,6 +1227,7 @@ export function Workspace() {
           text: getErrorMessage(error),
           at: stampNow(),
         });
+        return { failed: true, text: getErrorMessage(error) };
       }
     } finally {
       setAiBusy(false);
@@ -1489,6 +1498,23 @@ export function Workspace() {
   }, [pages, projectId]);
 
   useEffect(() => {
+    if (!queuedEdit || queuedEdit.projectId !== projectId) return;
+    const timer = window.setTimeout(() => {
+      const { instruction } = queuedEdit;
+      setQueuedEdit(null);
+      setAiInstruction(instruction);
+      // Said on the page too: on a phone the AI panel is below the fold.
+      showNotice("info", `Unfold AI is working on “${instruction}”…`);
+      void runAi(instruction, "document").then((reply) => {
+        if (reply) showNotice(reply.failed ? "error" : "info", reply.text);
+      });
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // Runs once, when the queued document is the one on screen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedEdit, projectId]);
+
+  useEffect(() => {
     let cancelled = false;
     const boot = async () => {
       try {
@@ -1502,20 +1528,20 @@ export function Workspace() {
         setProjects(list.projects);
         setInBrowser(savesInBrowser());
 
-        // A PDF chosen on the homepage takes priority over reopening.
-        const handedOver = takePendingPdf();
-        if (handedOver) {
-          setLoadingWorkspace(false);
-          await handleFile(handedOver);
-          return;
-        }
-
+        // Work sent from another page takes priority over reopening.
+        const handoff = takeHandoff();
         const wantsSample =
+          Boolean(handoff?.sample) ||
           new URLSearchParams(window.location.search).get("sample") === "1";
-        if (wantsSample) {
-          window.history.replaceState({}, "", "/workspace");
+        if (handoff?.file || wantsSample) {
+          if (wantsSample) window.history.replaceState({}, "", "/workspace");
           setLoadingWorkspace(false);
-          await createSampleDocument();
+          const opened = handoff?.file
+            ? await handleFile(handoff.file)
+            : await createSampleDocument();
+          if (opened && handoff?.instruction) {
+            setQueuedEdit({ projectId: opened, instruction: handoff.instruction });
+          }
           return;
         }
 
@@ -1526,7 +1552,7 @@ export function Workspace() {
         setLoadingWorkspace(false);
       } catch (error) {
         if (!cancelled) {
-          takePendingPdf(); // Don't let it resurface on a later visit.
+          takeHandoff(); // Don't let it resurface on a later visit.
           showNotice("error", getErrorMessage(error));
           setLoadingWorkspace(false);
         }

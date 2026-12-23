@@ -8,7 +8,7 @@ import { Icon } from "@/components/Icon";
 import { ShareDialog } from "@/components/ShareDialog";
 import { fileIcon, sourceTypeOf, type NamedFile } from "@/lib/files";
 import { cn, fileStem, formatBytes, plural } from "@/lib/format";
-import { setPendingPdf } from "@/lib/pending-file";
+import { setHandoff } from "@/lib/pending-file";
 import { exportDocument } from "@/lib/pdf/export";
 import { createOcrWorker } from "@/lib/image/ocr";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
@@ -230,7 +230,7 @@ export function ToolsHub() {
           if (!first) throw new Error("Choose a JPG or PNG first.");
           if (!type || type === "application/pdf") throw new Error("Choose a JPG or PNG picture.");
           if (first.size > MAX_FILE_BYTES) throw new Error(`That picture is ${formatBytes(first.size)}. The editor handles files up to 12 MB.`);
-          setPendingPdf(first);
+          setHandoff({ file: first });
           router.push("/workspace");
           break;
         }
