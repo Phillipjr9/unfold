@@ -1,32 +1,14 @@
 "use client";
 
 import { PDFDocument, degrees, rgb, StandardFonts } from "pdf-lib";
+import type { NamedFile } from "@/lib/files";
 
-export type SavedFile = { blob: Blob; name: string };
-
-export function downloadBlob(blob: Blob, filename: string): SavedFile {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-  return { blob, name: filename };
+export function bytesFile(bytes: Uint8Array | ArrayBuffer, name: string, type = "application/pdf"): NamedFile {
+  return { blob: new Blob([bytes as BlobPart], { type }), name };
 }
 
-export function downloadBytes(
-  bytes: Uint8Array | ArrayBuffer,
-  filename: string,
-  mime = "application/pdf",
-): SavedFile {
-  return downloadBlob(new Blob([bytes as BlobPart], { type: mime }), filename);
-}
-
-export function downloadText(text: string, filename: string, mime = "text/plain;charset=utf-8"): SavedFile {
-  return downloadBytes(new TextEncoder().encode(text), filename, mime);
+export function textFile(text: string, name: string, type = "text/plain;charset=utf-8"): NamedFile {
+  return bytesFile(new TextEncoder().encode(text), name, type);
 }
 
 export async function readFileBuffer(file: File): Promise<ArrayBuffer> {

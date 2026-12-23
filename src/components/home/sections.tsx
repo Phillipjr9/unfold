@@ -115,7 +115,7 @@ const FAQS = [
   {
     question: "What happens to my files?",
     answer:
-      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and if a model is connected it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser, except Share, which saves a copy to your workspace.",
+      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and if a model is connected it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser. Share hands a finished file to the app you pick; this site doesn’t upload it.",
   },
 ];
 

@@ -207,7 +207,7 @@ export default function HomePage() {
                 title={<>{TOOLS.length} tools for everything <em>around</em> the edit.</>}
               >
                 Merge, split, sign, compress and convert. They run in your
-                browser, except Share, which saves to your workspace.
+                browser, and every result has a Share button.
               </SectionHeading>
               <Spotlight className="mt-12">
                 <ToolExplorer />

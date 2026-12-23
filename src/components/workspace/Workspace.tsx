@@ -16,6 +16,7 @@ import {
   PanelLeft,
   Plus,
   Redo2,
+  Share2,
   Sparkles,
   Trash2,
   Type,
@@ -26,6 +27,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { ShareDialog, type ToShare } from "@/components/ShareDialog";
 import {
   clamp,
   cn,
@@ -38,14 +40,14 @@ import {
   plural,
   timeAgo,
 } from "@/lib/format";
-import { ACCEPTED_FILES, sourceTypeOf } from "@/lib/files";
+import { ACCEPTED_FILES, downloadFile, sourceTypeOf, type NamedFile } from "@/lib/files";
 import { releaseDocumentFonts, restandFonts, type DocumentFont } from "@/lib/fonts/document";
 import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
 import type { Composed } from "@/lib/image/compose";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
-import { exportDocument, type ExportedFile, type ExportFormat } from "@/lib/pdf/export";
+import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takePendingPdf } from "@/lib/pending-file";
@@ -398,6 +400,7 @@ export function Workspace() {
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
   const [exportOpen, setExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState<ExportFormat | null>(null);
+  const [sharing, setSharing] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [availWidth, setAvailWidth] = useState(0);
   const [addTextMode, setAddTextMode] = useState(false);
@@ -460,7 +463,7 @@ export function Workspace() {
     });
   };
 
-  const showNotice = (kind: NoticeKind, text: string, made?: ExportedFile) => {
+  const showNotice = (kind: NoticeKind, text: string, made?: NamedFile) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
@@ -1327,12 +1330,32 @@ export function Workspace() {
     }
   };
 
+  const simplifiedNote = (count: number) =>
+    `${plural(count, "character")} in edited text had no match in its fonts and ${count === 1 ? "was" : "were"} simplified or shown as “?”.`;
+
+  const makeFile = (format: ExportFormat) =>
+    exportDocument({
+      pages: pagesRef.current,
+      images: pageImages,
+      title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
+      format,
+      selectableText: true,
+      source: sourceRef.current,
+      sourceType,
+      fonts,
+    });
+
+  /** A picture is shared as the picture it was; anything else as a PDF. */
+  const prepareShare = async (): Promise<ToShare> => {
+    const { simplified, file, pages } = await makeFile(PICTURE_OPTIONS[sourceType]?.format ?? "pdf");
+    return { files: pages ?? [file], note: simplified > 0 ? simplifiedNote(simplified) : undefined };
+  };
+
   const handleExport = async (format: ExportFormat) => {
     setExportOpen(false);
     if (!projectId || exportBusy) return;
     setExportBusy(format);
     try {
-      const current = pagesRef.current;
       const names: Record<ExportFormat, string> = {
         pdf: "PDF",
         jpg: "JPEG",
@@ -1341,22 +1364,10 @@ export function Workspace() {
         md: "Markdown",
         txt: "text",
       };
-      const { simplified, file } = await exportDocument({
-        pages: current,
-        images: pageImages,
-        title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
-        format,
-        selectableText: true,
-        source: sourceRef.current,
-        sourceType,
-        fonts,
-      });
+      const { simplified, file } = await makeFile(format);
+      downloadFile(file);
       if (simplified > 0) {
-        showNotice(
-          "info",
-          `Your ${names[format]} file is ready. ${plural(simplified, "character")} in edited text had no match in its fonts and ${simplified === 1 ? "was" : "were"} simplified or shown as “?”.`,
-          file,
-        );
+        showNotice("info", `Your ${names[format]} file is ready. ${simplifiedNote(simplified)}`, file);
       } else {
         showNotice("success", `Your ${names[format]} file is ready.`, file);
       }
@@ -1370,6 +1381,8 @@ export function Workspace() {
   // Effects ----------------------------------------------------------------
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      // The share dialog has the keyboard while it's open.
+      if (document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         setAddTextMode(false);
         setExportOpen(false);
@@ -1671,6 +1684,21 @@ export function Workspace() {
                 <Redo2 className="h-4 w-4" aria-hidden="true" />
               </IconButton>
 
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  setSharing(true);
+                }}
+                disabled={exportBusy !== null}
+                aria-label="Share"
+                title="Share"
+                className="inline-flex h-9 min-w-9 flex-none items-center justify-center gap-1.5 rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px] sm:font-semibold"
+              >
+                <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Share</span>
+              </button>
+
               <div className="relative">
                 {exportOpen ? (
                   <button
@@ -1693,7 +1721,8 @@ export function Workspace() {
                   ) : (
                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  <span>{exportBusy ? "Preparing…" : "Download"}</span>
+                  {/* On the narrowest phones the icon stands alone, to leave room for Share. */}
+                  <span className="max-[359px]:sr-only">{exportBusy ? "Preparing…" : "Download"}</span>
                   <ChevronDown
                     className="h-3.5 w-3.5 opacity-60"
                     aria-hidden="true"
@@ -2212,6 +2241,7 @@ export function Workspace() {
       ) : null}
 
       {busy ? <BusyOverlay busy={busy} /> : null}
+      {sharing && hasDocument ? <ShareDialog prepare={prepareShare} onClose={() => setSharing(false)} /> : null}
       {notice ? (
         <Toast notice={notice} onDismiss={() => setNotice(null)} />
       ) : null}

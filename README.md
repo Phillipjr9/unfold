@@ -118,10 +118,30 @@ photographed at an angle) isn't corrected.
 
 ## Tools
 
-Each tool on `/tools` saves its result and keeps a Download button for it.
+Each tool on `/tools` gives its result with a **Share** and a **Download**
+button; nothing is saved to the device until you press Download.
 Rotate, Add Watermark, Annotate, Add Image, and eSign also take a JPEG or PNG
 and give the same kind of picture back. **Edit Image** opens a picture in the
-editor to change its text.
+editor to change its text, and **Share File** sends a PDF or picture as it is.
+
+## Sharing
+
+**Share**, in the editor and on every tool result, hands the finished file to
+other apps through the Web Share API, without saving it first and without
+uploading it from this site. The device's own share menu lists the apps that
+take the file.
+
+- A PDF can be shared as it is or as pictures of its pages (the first 10), for
+  posts on Instagram, Facebook, or X, which don't take PDFs.
+- Browsers differ. Safari, and Chrome or Edge on Android, Windows, macOS, and
+  ChromeOS, can hand over files; Firefox and Chrome on Linux can't. Chrome and
+  Edge only hand over PDFs, pictures, and text, not Word, PowerPoint, Markdown,
+  or ZIP files.
+- On a computer, pictures can also be copied and pasted into WhatsApp,
+  Facebook, X, LinkedIn, Telegram, or Gmail; the dialog copies and opens them.
+- Sharing needs HTTPS (or localhost), and is blocked inside another site's
+  frame unless that frame allows it.
+- A public link to a file isn't offered, since it would mean uploading it.
 
 ## Picture export
 
@@ -200,4 +220,5 @@ Documents live in a workspace namespace keyed by a random id in the browser's
 local storage — there is no account. Without a database, the documents
 themselves stay in that browser too. Page previews and exports are rendered on
 the client, and fonts you add stay there too. If a model is connected, only the text of the blocks in scope is
-sent to that provider for the edit, never the file itself.
+sent to that provider for the edit, never the file itself. Sharing hands a file
+from your browser to the app you choose.

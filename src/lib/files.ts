@@ -10,3 +10,18 @@ export function sourceTypeOf(file: { name: string; type: string }): SourceType |
   if (file.type === "image/png" || /\.png$/i.test(file.name)) return "image/png";
   return null;
 }
+
+/** A finished file, ready to download or share. */
+export type NamedFile = { blob: Blob; name: string };
+
+export function downloadFile({ blob, name }: NamedFile): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}

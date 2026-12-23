@@ -803,11 +803,33 @@ export async function analyzePdf(
   }
 }
 
-/**
- * Re-render selected original pages as JPEG data URLs and read their fonts.
- * Used when a saved workspace document is reopened; the editable page state
- * lives in Postgres, while pixels and fonts come from the stored PDF.
- */
+/** The first `limit` pages as JPEGs whose longer side is `edge` pixels. */
+export async function drawPageImages(data: ArrayBuffer, limit: number, edge: number): Promise<{ images: Blob[]; pages: number }> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    const images: Blob[] = [];
+    const pages = opened.document.numPages;
+    for (let number = 1; number <= Math.min(pages, limit); number += 1) {
+      const page = await opened.document.getPage(number);
+      const { width, height } = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: edge / Math.max(width, height, 1) });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      await page.render({ canvas, viewport }).promise;
+      const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+      if (!image) throw new Error("Your browser couldn’t draw that page.");
+      images.push(image);
+      page.cleanup();
+      await yieldToBrowser();
+    }
+    return { images, pages };
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
+}
+
 /** Draws a PDF's first page at `scale` pixels per point, on `background`. */
 export async function drawFirstPage(data: ArrayBuffer, scale: number, background: string): Promise<HTMLCanvasElement> {
   const pdfjs = await loadPdfjs();
@@ -827,6 +849,11 @@ export async function drawFirstPage(data: ArrayBuffer, scale: number, background
   }
 }
 
+/**
+ * Re-render selected original pages as JPEG data URLs and read their fonts.
+ * Used when a saved workspace document is reopened; the editable page state
+ * lives in Postgres, while pixels and fonts come from the stored PDF.
+ */
 export async function renderPdfPages(
   data: ArrayBuffer,
   pageIndices: number[],

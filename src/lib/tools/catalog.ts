@@ -58,7 +58,7 @@ export const TOOLS: ToolDef[] = [
   { id: "excel2pdf", title: "Excel to PDF", blurb: "Convert XLSX to PDF.", category: "Convert" },
   { id: "jpg2pdf", title: "JPG to PDF", blurb: "Make a PDF from JPGs.", category: "Convert" },
   { id: "png2pdf", title: "PNG to PDF", blurb: "Make a PDF from PNGs.", category: "Convert" },
-  { id: "share", title: "Share PDF", blurb: "Save and copy a workspace link.", category: "Share" },
+  { id: "share", title: "Share File", blurb: "Send a PDF, JPG, or PNG to your apps.", category: "Share" },
 ];
 
 /** Tools that take a JPG or PNG as well as a PDF, and give the same back. */

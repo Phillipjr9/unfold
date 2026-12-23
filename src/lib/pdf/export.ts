@@ -6,6 +6,7 @@ import type { DocumentFont } from "@/lib/fonts/document";
 import { placeLines } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
+import type { NamedFile } from "@/lib/files";
 import { canvasFrom, changedBlocks, coverChangedBlocks, loadImage } from "@/lib/image/cleanup";
 import { composePicture, type Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
@@ -31,27 +32,14 @@ export type ExportInput = {
   fonts?: DocumentFont[];
 };
 
-export type ExportedFile = { blob: Blob; name: string };
-
 export type ExportResult = {
   /** Characters in edited text that the fonts couldn't write as typed. */
   simplified: number;
-  /** What was saved, for offering it again. */
-  file: ExportedFile;
+  /** The finished file. Nothing is downloaded: that's the caller's choice. */
+  file: NamedFile;
+  /** Each page's picture, when `file` is a ZIP of them. */
+  pages?: NamedFile[];
 };
-
-function downloadBlob(blob: Blob, filename: string): ExportedFile {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-  return { blob, name: filename };
-}
 
 function hexToRgb(hex: string): [number, number, number] {
   const normalized = normalizeHexColor(hex, "#17211c").slice(1);
@@ -319,11 +307,8 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
 
   await writer.finish();
   const bytes = await output.save();
-  const file = downloadBlob(
-    new Blob([bytes as BlobPart], { type: "application/pdf" }),
-    exportFilename(input.title, "pdf", "-edited"),
-  );
-  return { simplified, file };
+  const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
+  return { simplified, file: { blob, name: exportFilename(input.title, "pdf", "-edited") } };
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +354,7 @@ function headingDepth(
   return 0;
 }
 
-async function exportDocx(input: ExportInput): Promise<ExportedFile> {
+async function exportDocx(input: ExportInput): Promise<NamedFile> {
   const {
     AlignmentType,
     Document,
@@ -459,7 +444,7 @@ async function exportDocx(input: ExportInput): Promise<ExportedFile> {
   });
 
   const blob = await Packer.toBlob(doc);
-  return downloadBlob(blob, exportFilename(input.title, "docx"));
+  return { blob, name: exportFilename(input.title, "docx") };
 }
 
 function blockToMarkdown(block: TextBlock, bodySize: number): string {
@@ -490,7 +475,7 @@ function blockToMarkdown(block: TextBlock, bodySize: number): string {
   return chunks.join("\n\n");
 }
 
-function exportMarkdown(input: ExportInput): ExportedFile {
+function exportMarkdown(input: ExportInput): NamedFile {
   const bodySize = weightedBodySize(input.pages);
   const pageChunks = input.pages.map((page) =>
     page.blocks
@@ -499,15 +484,11 @@ function exportMarkdown(input: ExportInput): ExportedFile {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n---\n\n").trim();
-  return downloadBlob(
-    new Blob([content ? `${content}\n` : ""], {
-      type: "text/markdown;charset=utf-8",
-    }),
-    exportFilename(input.title, "md"),
-  );
+  const blob = new Blob([content ? `${content}\n` : ""], { type: "text/markdown;charset=utf-8" });
+  return { blob, name: exportFilename(input.title, "md") };
 }
 
-function exportTxt(input: ExportInput): ExportedFile {
+function exportTxt(input: ExportInput): NamedFile {
   const pageChunks = input.pages.map((page) =>
     page.blocks
       .map((block) => block.text.trim())
@@ -515,12 +496,8 @@ function exportTxt(input: ExportInput): ExportedFile {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n").trim();
-  return downloadBlob(
-    new Blob([content ? `${content}\n` : ""], {
-      type: "text/plain;charset=utf-8",
-    }),
-    exportFilename(input.title, "txt"),
-  );
+  const blob = new Blob([content ? `${content}\n` : ""], { type: "text/plain;charset=utf-8" });
+  return { blob, name: exportFilename(input.title, "txt") };
 }
 
 /** Each page as a picture, zipped when there is more than one. */
@@ -533,14 +510,17 @@ async function exportPicture(input: ExportInput, format: "jpg" | "png"): Promise
     files.push(rendered.blob);
     simplified += rendered.simplified;
   }
-  if (files.length === 1) {
-    return { simplified, file: downloadBlob(files[0], exportFilename(input.title, format, "-edited")) };
-  }
+  const name = exportFilename(input.title, format, "-edited");
+  if (files.length === 1) return { simplified, file: { blob: files[0], name } };
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   files.forEach((file, index) => zip.file(`page-${index + 1}.${format}`, file));
   const archive = await zip.generateAsync({ type: "blob" });
-  return { simplified, file: downloadBlob(archive, exportFilename(input.title, "zip", "-edited")) };
+  return {
+    simplified,
+    file: { blob: archive, name: exportFilename(input.title, "zip", "-edited") },
+    pages: files.map((blob, index) => ({ blob, name: name.replace(/\.(\w+)$/, `-page-${index + 1}.$1`) })),
+  };
 }
 
 export async function exportDocument(input: ExportInput): Promise<ExportResult> {
