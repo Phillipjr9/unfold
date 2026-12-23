@@ -88,15 +88,17 @@ export function Toolkit() {
           Keep the layout as a PDF, send a picture back as a JPEG or PNG, or take
           a clean reflow as Word, Markdown, or plain text.
         </p>
-        <ul className="mt-auto flex justify-center pt-9">
-          {FORMATS.map(([format, hint, icon, tilt]) => (
+        <ul className="isolate mt-auto flex justify-center pt-9">
+          {FORMATS.map(([format, hint, icon, tilt], index) => (
             <li
               key={format}
-              className={`-mx-1.5 flex h-28 w-[76px] flex-col items-center justify-between rounded-xl border border-ink/10 bg-paper p-2 text-ink shadow-md transition-[margin,transform] duration-300 group-hover:mx-0.5 group-hover:rotate-0 ${tilt}`}
+              // Each card lies over the next one, so no hint is covered.
+              style={{ zIndex: FORMATS.length - index }}
+              className={`relative -mx-[5px] flex h-28 w-[76px] flex-col items-center justify-between rounded-xl border border-ink/10 bg-paper p-2 text-ink shadow-md transition-[margin,transform] duration-300 group-hover:mx-0.5 group-hover:rotate-0 max-[340px]:mx-px max-[340px]:w-[55px] max-[340px]:px-1 ${tilt}`}
             >
               <Icon name={icon} size={40} />
               <span className="font-mono text-[12px] font-semibold">{format}</span>
-              <span className="text-[10px] leading-3 opacity-70">{hint}</span>
+              <span className="text-center text-[10px] leading-3 opacity-70">{hint}</span>
             </li>
           ))}
         </ul>
