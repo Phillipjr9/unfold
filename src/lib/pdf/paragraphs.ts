@@ -1,0 +1,118 @@
+/**
+ * Group printed lines into the paragraphs people edit. Used for PDF text and
+ * for text read from pictures.
+ */
+import type { BlockAlign, FontKey } from "@/lib/types";
+
+export type RawLine = {
+  raw: string;
+  x: number;
+  y: number;
+  height: number;
+  fontSize: number;
+  fontFamily: FontKey;
+  fontName?: string;
+  docFont?: string;
+  bold: boolean;
+  italic: boolean;
+  align: BlockAlign;
+  endX: number;
+  cy: number;
+  /** For text read from a picture: `y` with the page's tilt taken out. */
+  level?: number;
+  /** The printed width of each run of text, for measuring letter spacing. */
+  pieces?: Array<{ text: string; width: number }>;
+};
+
+export type ParagraphDraft = {
+  lines: RawLine[];
+  align: BlockAlign;
+};
+
+const BULLET_START = /^\s*(?:[•▪◦‣·●○]|[-–—]\s|\d{1,2}[.)]\s)/;
+const PAGE_NUMBER_ONLY = /^(?:page\s*)?\d{1,3}(?:\s*(?:of|\/)\s*\d{1,3})?$/i;
+
+export function weightedMedianSize(lines: RawLine[]): number {
+  const entries = lines
+    .map((line) => ({ value: line.fontSize, weight: Math.max(1, line.raw.length) }))
+    .sort((a, b) => a.value - b.value);
+  if (entries.length === 0) return 11;
+  const total = entries.reduce((sum, entry) => sum + entry.weight, 0);
+  let running = 0;
+  for (const entry of entries) {
+    running += entry.weight;
+    if (running >= total / 2) return entry.value;
+  }
+  return entries[entries.length - 1].value;
+}
+
+/** Whether `line` carries on the paragraph so far. */
+export function canJoinParagraph(
+  draft: ParagraphDraft,
+  line: RawLine,
+  bodySize: number,
+): boolean {
+  const last = draft.lines[draft.lines.length - 1];
+  if (!last) return false;
+  if (line.align !== last.align) return false;
+  if (
+    line.fontFamily !== last.fontFamily ||
+    line.bold !== last.bold ||
+    line.italic !== last.italic
+  ) {
+    return false;
+  }
+
+  const size = last.fontSize;
+  if (Math.abs(line.fontSize - size) > Math.max(0.7, size * 0.09)) return false;
+  if (BULLET_START.test(line.raw)) return false;
+  if (PAGE_NUMBER_ONLY.test(last.raw) || PAGE_NUMBER_ONLY.test(line.raw)) return false;
+
+  const gap = (line.level ?? line.y) - ((last.level ?? last.y) + last.height);
+  if (gap < -size * 0.35) return false;
+
+  const heading = size > bodySize * 1.18;
+  // Positions measured from a picture wobble a little, so allow a bit more.
+  const maxGap = heading ? size * 0.45 : size * (line.level === undefined ? 0.62 : 0.7);
+  if (gap > maxGap) return false;
+
+  if (line.align === "center") {
+    const lastCenter = last.x + (last.endX - last.x) / 2;
+    const lineCenter = line.x + (line.endX - line.x) / 2;
+    return Math.abs(lineCenter - lastCenter) <= Math.max(5, size * 1.1);
+  }
+
+  const tolerance = Math.max(3, size * (heading ? 3 : 1.2));
+  return Math.abs(line.x - last.x) <= tolerance;
+}
+
+export function groupParagraphs(lines: RawLine[], bodySize: number): ParagraphDraft[] {
+  const drafts: ParagraphDraft[] = [];
+  for (const line of lines) {
+    const previous = drafts[drafts.length - 1];
+    if (previous && canJoinParagraph(previous, line, bodySize)) {
+      previous.lines.push(line);
+    } else {
+      drafts.push({ lines: [line], align: line.align });
+    }
+  }
+  return drafts;
+}
+
+export function joinParagraphLines(lines: RawLine[]): string {
+  let text = "";
+  for (const line of lines) {
+    const piece = line.raw.trim();
+    if (!piece) continue;
+    if (!text) {
+      text = piece;
+      continue;
+    }
+    if (/[-‐‑]$/.test(text) && /^[a-zà-ÿ]/.test(piece)) {
+      text = `${text.slice(0, -1)}${piece}`;
+    } else {
+      text = `${text} ${piece}`;
+    }
+  }
+  return text.replace(/\s+/g, " ").trim();
+}

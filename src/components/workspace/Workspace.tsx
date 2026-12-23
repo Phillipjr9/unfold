@@ -1,58 +1,49 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Copy,
-  Download,
-  FileText,
-  Maximize,
-  PanelLeft,
-  Plus,
-  Redo2,
-  Sparkles,
-  Trash2,
-  Type,
-  Undo2,
-  Upload,
-  X,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Brand } from "@/components/Brand";
+import { Icon } from "@/components/Icon";
+import { ShareDialog, type ToShare } from "@/components/ShareDialog";
 import {
   clamp,
   cn,
   fileStem,
   formatBytes,
+  getFontLabel,
   isTypingTarget,
   newId,
   normalizeHexColor,
+  plural,
   timeAgo,
 } from "@/lib/format";
+import { ACCEPTED_FILES, downloadFile, fileIcon, sourceTypeOf, type NamedFile } from "@/lib/files";
+import { releaseDocumentFonts, restandFonts, type DocumentFont } from "@/lib/fonts/document";
+import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts } from "@/lib/fonts/library";
+import { resolveFont } from "@/lib/fonts/resolve";
+import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
+import type { Composed } from "@/lib/image/compose";
+import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
+import { takePendingPdf } from "@/lib/pending-file";
 import {
   type AiScope,
   type AiStatus,
   type AskResponse,
+  type BlockStyle,
   type PageState,
   type ProjectDetail,
   type ProjectSummary,
   type RevisionDetail,
   type RevisionSummary,
+  type SourceType,
   type TextBlock,
   MAX_FILE_BYTES,
   MAX_PAGES,
 } from "@/lib/types";
-import { apiFetch, apiJson } from "@/lib/workspace-client";
+import { apiFetch, apiJson, createProject, savesInBrowser } from "@/lib/workspace-client";
 import { Inspector } from "./Inspector";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -60,7 +51,8 @@ import type { AiMessage, BlockStylePatch } from "./types";
 
 type BusyState = { label: string; percent?: number };
 type NoticeKind = "success" | "error" | "info";
-type Notice = { kind: NoticeKind; text: string };
+/** `file` offers what was just made, in case the browser didn't save it by itself. */
+type Notice = { kind: NoticeKind; text: string; file?: { url: string; name: string } };
 
 const FALLBACK_AI_STATUS: AiStatus = {
   engine: "local",
@@ -70,34 +62,51 @@ const FALLBACK_AI_STATUS: AiStatus = {
   hint: "Built-in editing handles polish, tone, tightening, plain language, bullets, and find-and-replace. Connect a model key on the server for freeform rewrites and translation.",
 };
 
-const EXPORT_OPTIONS: Array<{
+type ExportOption = {
   format: ExportFormat;
   label: string;
-  badge: string;
+  icon: string;
   hint: string;
-}> = [
+};
+
+const PICTURE_OPTIONS: Partial<Record<SourceType, ExportOption>> = {
+  "image/jpeg": {
+    format: "jpg",
+    label: "JPEG image",
+    icon: "file-jpg.svg",
+    hint: "Your picture at full size, with the edits set in place.",
+  },
+  "image/png": {
+    format: "png",
+    label: "PNG image",
+    icon: "file-png.svg",
+    hint: "Your picture at full size, with the edits set in place.",
+  },
+};
+
+const EXPORT_OPTIONS: ExportOption[] = [
   {
     format: "pdf",
     label: "PDF",
-    badge: "PDF",
-    hint: "Layout preserved; edited blocks are repainted in place.",
+    icon: "file-pdf.svg",
+    hint: "Layout preserved, and text stays selectable.",
   },
   {
     format: "docx",
     label: "Word document",
-    badge: "DOCX",
+    icon: "file-word.svg",
     hint: "A clean, reflowable .docx for editing in Word.",
   },
   {
     format: "md",
     label: "Markdown",
-    badge: "MD",
+    icon: "file-md.svg",
     hint: "Headings, bullets, and paragraphs kept simple.",
   },
   {
     format: "txt",
     label: "Plain text",
-    badge: "TXT",
+    icon: "file-txt.svg",
     hint: "Just the words, with no styling at all.",
   },
 ];
@@ -112,6 +121,55 @@ function getErrorMessage(error: unknown): string {
     : "Something went wrong. Please try again.";
 }
 
+const sameFamily = (a: string, b: string | undefined) =>
+  a.toLowerCase().replace(/[^a-z0-9]/g, "") === (b ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * Slight letter spacing only fits a block's printed font to its printed width,
+ * so it is dropped with that font. Wide spacing is part of the design.
+ */
+function spacingFor(block: TextBlock, next: Pick<TextBlock, "fontFamily" | "docFont">) {
+  const same = (font: Pick<TextBlock, "fontFamily" | "docFont">) =>
+    font.docFont || next.docFont ? font.docFont === next.docFont : font.fontFamily === next.fontFamily;
+  if (block.original && same(block.original)) return block.original.letterSpacing;
+  if (same(block)) return block.letterSpacing;
+  return Math.abs(block.letterSpacing ?? 0) < 0.05 ? undefined : block.letterSpacing;
+}
+
+/**
+ * Apply a font the AI asked for, using the document's own face when it has
+ * that family, and leaving the block alone when it is already set in it.
+ */
+function withRequestedFont(block: TextBlock, style: Partial<BlockStyle>, fonts: DocumentFont[]) {
+  const wanted = style.fontName ?? getFontLabel(style.fontFamily);
+  if (sameFamily(wanted, block.fontName)) {
+    return { fontFamily: block.fontFamily, fontName: block.fontName, docFont: block.docFont };
+  }
+  const own = fonts.find((font) => sameFamily(font.family, wanted));
+  const next = {
+    fontFamily: style.fontFamily as string,
+    fontName: own?.family ?? style.fontName,
+    docFont: own?.key,
+  };
+  return { ...next, letterSpacing: spacingFor(block, next) };
+}
+
+/** New text starts out looking like the body of the page it is added to. */
+function bodyStyle(page: PageState) {
+  const body = page.blocks
+    .filter((block) => !block.isNew && block.originalText.trim())
+    .sort((a, b) => b.originalText.length - a.originalText.length)[0];
+  if (!body) return null;
+  const style = body.original ?? body;
+  return {
+    fontFamily: style.fontFamily,
+    fontName: style.fontName,
+    docFont: style.docFont,
+    fontSize: clamp(style.fontSize, 8, 32),
+    color: style.color,
+  };
+}
+
 function syncBlock(block: TextBlock): TextBlock {
   if (block.isNew) return { ...block, edited: true };
   const origin = block.original;
@@ -120,6 +178,8 @@ function syncBlock(block: TextBlock): TextBlock {
     (block.fontSize === origin.fontSize &&
       block.fontFamily === origin.fontFamily &&
       (block.fontName ?? "") === (origin.fontName ?? "") &&
+      (block.docFont ?? "") === (origin.docFont ?? "") &&
+      (block.letterSpacing ?? 0) === (origin.letterSpacing ?? 0) &&
       block.bold === origin.bold &&
       block.italic === origin.italic &&
       block.color === origin.color &&
@@ -147,16 +207,6 @@ function titleFromFileName(name: string): string {
   const base = fileStem(name).replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
   if (!base) return "Untitled document";
   return base.charAt(0).toUpperCase() + base.slice(1);
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  }
-  return btoa(binary);
 }
 
 function IconButton({
@@ -240,8 +290,7 @@ function Toast({
   notice: Notice;
   onDismiss: () => void;
 }) {
-  const Icon =
-    notice.kind === "error" ? AlertTriangle : notice.kind === "success" ? Check : Sparkles;
+  const picture = notice.kind === "error" ? "warning.webp" : notice.kind === "success" ? "check.webp" : "sparkles.webp";
   return (
     <div
       role={notice.kind === "error" ? "alert" : "status"}
@@ -252,26 +301,27 @@ function Toast({
           : "border-ink/12 bg-paper-3 text-ink",
       )}
     >
-      <span
-        className={cn(
-          "mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-full",
-          notice.kind === "error"
-            ? "bg-flame text-paper"
-            : notice.kind === "success"
-              ? "bg-moss text-paper"
-              : "bg-butter text-ink",
-        )}
-      >
-        <Icon className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
-      </span>
-      <p className="min-w-0 flex-1">{notice.text}</p>
+      <Icon name={picture} size={22} className="mt-px" />
+      <p className="min-w-0 flex-1">
+        {notice.text}
+        {notice.file ? (
+          <a
+            href={notice.file.url}
+            download={notice.file.name}
+            className="mt-2 flex w-fit max-w-full items-center gap-1.5 rounded-full bg-ink px-3.5 py-1.5 text-xs font-semibold text-paper hover:bg-flame"
+          >
+            <Icon name="download.webp" size={18} />
+            <span className="truncate">Download {notice.file.name}</span>
+          </a>
+        ) : null}
+      </p>
       <button
         type="button"
         onClick={onDismiss}
         aria-label="Dismiss notification"
         className="mt-0.5 rounded-full p-0.5 text-soft transition-colors hover:text-ink"
       >
-        <X className="h-3.5 w-3.5" aria-hidden="true" />
+        <Icon name="close.webp" size={14} />
       </button>
     </div>
   );
@@ -284,6 +334,11 @@ export function Workspace() {
   const [pages, setPages] = useState<PageState[]>([]);
   const pagesRef = useRef<PageState[]>([]);
   const projectIdRef = useRef<string | null>(null);
+  // The imported file: untouched PDF pages are copied from it, and pictures
+  // are exported at its full size.
+  const sourceRef = useRef<ArrayBuffer | null>(null);
+  const [sourceType, setSourceType] = useState<SourceType>("application/pdf");
+  const [fonts, setFonts] = useState<DocumentFont[]>([]);
   const [pageImages, setPageImages] = useState<Record<number, string>>({});
   const [activePageId, setActivePageId] = useState<string | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
@@ -305,14 +360,20 @@ export function Workspace() {
   const [busy, setBusy] = useState<BusyState | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const noticeFileRef = useRef<string | null>(null);
+  const [inBrowser, setInBrowser] = useState(false);
   const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
   const [exportOpen, setExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState<ExportFormat | null>(null);
+  const [sharing, setSharing] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [availWidth, setAvailWidth] = useState(0);
   const [addTextMode, setAddTextMode] = useState(false);
+  // How the changed text of a picture was last drawn, for the font note.
+  const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mobileFilesOpen, setMobileFilesOpen] = useState(false);
+  // Something worth knowing about how the file on screen was read.
   const [docNotice, setDocNotice] = useState<string | null>(null);
   const [overflowWarning, setOverflowWarning] = useState(false);
 
@@ -326,6 +387,11 @@ export function Workspace() {
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fontInputRef = useRef<HTMLInputElement | null>(null);
+  // Set when the font picker was opened from a block's font list.
+  const fontForBlockRef = useRef(false);
+  // Changes when the user adds or removes a font, which redraws the screen.
+  const userFontsVersion = useSyncExternalStore(subscribeFonts, fontsVersion, () => 0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const suppressSaveRef = useRef(false);
 
@@ -362,17 +428,19 @@ export function Workspace() {
     });
   };
 
-  const showNotice = (kind: NoticeKind, text: string) => {
+  const showNotice = (kind: NoticeKind, text: string, made?: NamedFile) => {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
-    setNotice({ kind, text });
+    if (noticeFileRef.current) URL.revokeObjectURL(noticeFileRef.current);
+    noticeFileRef.current = made ? URL.createObjectURL(made.blob) : null;
+    setNotice({ kind, text, file: made && { url: noticeFileRef.current!, name: made.name } });
     noticeTimerRef.current = window.setTimeout(
       () => {
         setNotice(null);
         noticeTimerRef.current = null;
       },
-      kind === "error" ? 7000 : 5000,
+      made ? 30000 : kind === "error" ? 7000 : 5000,
     );
   };
 
@@ -458,7 +526,14 @@ export function Workspace() {
   const adoptProject = (
     project: ProjectDetail,
     images: Record<number, string>,
+    source: ArrayBuffer,
+    type: SourceType,
+    documentFonts: DocumentFont[],
   ) => {
+    sourceRef.current = source;
+    setSourceType(type);
+    setFonts(documentFonts);
+    releaseDocumentFonts(documentFonts);
     pastRef.current = [];
     futureRef.current = [];
     txRef.current = false;
@@ -499,6 +574,9 @@ export function Workspace() {
   const clearEditor = () => {
     pagesRef.current = [];
     projectIdRef.current = null;
+    sourceRef.current = null;
+    setFonts([]);
+    releaseDocumentFonts([]);
     pastRef.current = [];
     futureRef.current = [];
     txRef.current = false;
@@ -538,15 +616,25 @@ export function Workspace() {
       const response = await apiFetch(`/api/projects/${targetId}/file`);
       if (!response.ok) {
         throw new Error(
-          "The original PDF couldn’t be loaded, so page previews are unavailable.",
+          "The original file couldn’t be loaded, so page previews are unavailable.",
         );
       }
+      const stored = response.headers.get("content-type")?.split(";")[0];
+      const type: SourceType = stored === "image/jpeg" || stored === "image/png" ? stored : "application/pdf";
       const buffer = await response.arrayBuffer();
-      const indices = Array.from({ length: MAX_PAGES }, (_, index) => index);
-      const images = await renderPdfPages(buffer, indices, (percent, label) =>
-        setBusy({ percent, label }),
-      );
-      adoptProject(project, images);
+      let images: Record<number, string>;
+      let documentFonts: DocumentFont[] = [];
+      if (type === "application/pdf") {
+        const indices = Array.from({ length: MAX_PAGES }, (_, index) => index);
+        ({ images, fonts: documentFonts } = await renderPdfPages(buffer, indices, (percent, label) =>
+          setBusy({ percent, label }),
+        ));
+      } else {
+        const bitmap = await decodePicture(buffer, type);
+        images = { 0: displayImage(bitmap) };
+        bitmap.close();
+      }
+      adoptProject(project, images, buffer, type, documentFonts);
     } catch (error) {
       showNotice("error", getErrorMessage(error));
     } finally {
@@ -559,48 +647,48 @@ export function Workspace() {
     buffer: ArrayBuffer,
     fileName: string,
     title: string,
+    type: SourceType = "application/pdf",
   ) => {
     if (buffer.byteLength === 0) throw new Error("That file is empty.");
     if (buffer.byteLength > MAX_FILE_BYTES) {
-      throw new Error("That PDF is larger than the 12 MB limit.");
+      throw new Error("That file is larger than the 12 MB limit.");
     }
 
-    setBusy({ label: "Opening the PDF…", percent: 2 });
+    const picture = type !== "application/pdf";
+    setBusy({ label: picture ? "Opening the picture…" : "Opening the PDF…", percent: 2 });
     try {
-      const analyzed = await analyzePdf(buffer, (percent, label) =>
-        setBusy({ percent, label }),
-      );
+      const progress = (percent: number, label: string) => setBusy({ percent, label });
+      const analyzed = picture
+        ? { ...(await analyzeImage(buffer, type, progress)), fonts: [], scannedPages: 0, unreadScans: 0 }
+        : await analyzePdf(buffer, progress);
       if (analyzed.pages.length === 0) {
-        throw new Error("No pages were found in that PDF.");
+        throw new Error("No pages were found in that file.");
       }
       const hasText = analyzed.pages.some((page) => page.blocks.length > 0);
 
       setBusy({ percent: 97, label: "Saving to your workspace…" });
-      const created = await apiJson<{ project: ProjectSummary }>(
-        "/api/projects",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            title,
-            fileName,
-            fileSize: buffer.byteLength,
-            mimeType: "application/pdf",
-            fileBase64: arrayBufferToBase64(buffer),
-            pages: analyzed.pages,
-          }),
-        },
+      const project = await createProject(
+        { title, fileName, mimeType: type, pages: analyzed.pages },
+        buffer,
       );
 
-      const detail: ProjectDetail = { ...created.project, pages: analyzed.pages };
-      adoptProject(detail, analyzed.images);
+      const detail: ProjectDetail = { ...project, pages: analyzed.pages };
+      adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
-      if (hasText) {
+      if (!hasText) {
+        setDocNotice(
+          `No text could be read from this ${picture ? "picture" : "file"}. You can still add text on top and download it.`,
+        );
+        showNotice("info", "No text found — you can still add text and download it.");
+      } else if (picture || analyzed.scannedPages > 0) {
+        setDocNotice(
+          `${picture ? "This is a picture" : "This file has scanned pages"}, so Unfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
+            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""
+          }`,
+        );
         showNotice("success", `${fileName} is ready to edit.`);
       } else {
-        const message =
-          "This PDF has no text layer, so there are no paragraphs to edit yet. You can still add text blocks over the pages and export a PDF. OCR is not included.";
-        setDocNotice(message);
-        showNotice("info", "No text layer found — you can still add text and export.");
+        showNotice("success", `${fileName} is ready to edit.`);
       }
     } finally {
       setBusy(null);
@@ -608,11 +696,46 @@ export function Workspace() {
     }
   };
 
+  const chooseFontFiles = (forBlock = false) => {
+    fontForBlockRef.current = forBlock;
+    fontInputRef.current?.click();
+  };
+
+  const addFontFiles = async (files: File[]) => {
+    const forBlock = fontForBlockRef.current;
+    fontForBlockRef.current = false;
+    const added: Array<{ id: string; name: string }> = [];
+    try {
+      for (const file of files) added.push(await addFont(file));
+    } catch (error) {
+      showNotice("error", getErrorMessage(error));
+    }
+    const last = added[added.length - 1];
+    if (!last) return;
+    // Text already in the PDF's copy of this font keeps it; the file fills in.
+    const embedded = fonts.find((font) => font.key === selectedBlock?.docFont);
+    if (forBlock && matchLibraryFamily(embedded?.family)?.id !== last.id) {
+      updateSelectedStyle({ fontFamily: last.id, fontName: last.name });
+    }
+    if (added.length === files.length) {
+      const names = [...new Set(added.map((font) => font.name))].join(", ");
+      showNotice("success", `${names} added. It stays in this browser.`);
+    }
+  };
+
+  const deleteFont = async (id: string, name: string) => {
+    if (!window.confirm(`Remove ${name} from this browser? Text set in it will use another font.`)) return;
+    await removeFont(id);
+  };
+
   const handleFile = async (file: File) => {
-    const isPdf =
-      file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-    if (!isPdf) {
-      showNotice("error", "That’s not a PDF. Choose a .pdf file to import.");
+    if (isFontFile(file.name)) {
+      await addFontFiles([file]);
+      return;
+    }
+    const type = sourceTypeOf(file);
+    if (!type) {
+      showNotice("error", "That file type isn’t supported. Choose a PDF, JPEG, or PNG.");
       return;
     }
     if (file.size === 0) {
@@ -622,14 +745,14 @@ export function Workspace() {
     if (file.size > MAX_FILE_BYTES) {
       showNotice(
         "error",
-        `That PDF is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
+        `That file is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
       );
       return;
     }
 
     try {
       const buffer = await file.arrayBuffer();
-      await importBuffer(buffer, file.name, titleFromFileName(file.name));
+      await importBuffer(buffer, file.name, titleFromFileName(file.name), type);
     } catch (error) {
       showNotice("error", getErrorMessage(error));
     }
@@ -812,8 +935,10 @@ export function Workspace() {
 
       if (patch.fontSize !== undefined) next.fontSize = clamp(patch.fontSize, 4, 200);
       if (patch.fontFamily !== undefined) {
+        next.letterSpacing = spacingFor(block, { fontFamily: patch.fontFamily, docFont: patch.docFont });
         next.fontFamily = patch.fontFamily;
         next.fontName = patch.fontName;
+        next.docFont = patch.docFont;
       }
       if (patch.fontName !== undefined) next.fontName = patch.fontName;
       if (patch.bold !== undefined) next.bold = patch.bold;
@@ -907,12 +1032,13 @@ export function Workspace() {
       x: clamp(x, 0, Math.max(0, activePage.width - width)),
       y: clamp(y, 0, Math.max(0, activePage.height - 24)),
       width,
-      height: Math.max(16, 13 * 1.25),
+      height: Math.max(16, (bodyStyle(activePage)?.fontSize ?? 13) * 1.25),
       fontSize: 13,
       fontFamily: "sans",
       bold: false,
       italic: false,
       color: "#16211c",
+      ...bodyStyle(activePage),
       background: activePage.background,
       align: "left",
       lineHeight: 1.25,
@@ -1011,6 +1137,7 @@ export function Workspace() {
             fontSize: block.fontSize,
             fontFamily: block.fontFamily,
             fontName: block.fontName,
+            font: resolveFont(block, block.text, fonts).label,
             bold: block.bold,
             italic: block.italic,
             color: block.color,
@@ -1054,6 +1181,9 @@ export function Workspace() {
                 ...(typeof edit.text === "string" ? { text: edit.text } : {}),
                 ...(edit.style ?? {}),
               };
+              if (edit.style?.fontFamily !== undefined) {
+                Object.assign(next, withRequestedFont(block, edit.style, fonts));
+              }
               return syncBlock(next);
             }),
           })),
@@ -1165,20 +1295,47 @@ export function Workspace() {
     }
   };
 
+  const simplifiedNote = (count: number) =>
+    `${plural(count, "character")} in edited text had no match in its fonts and ${count === 1 ? "was" : "were"} simplified or shown as “?”.`;
+
+  const makeFile = (format: ExportFormat) =>
+    exportDocument({
+      pages: pagesRef.current,
+      images: pageImages,
+      title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
+      format,
+      selectableText: true,
+      source: sourceRef.current,
+      sourceType,
+      fonts,
+    });
+
+  /** A picture is shared as the picture it was; anything else as a PDF. */
+  const prepareShare = async (): Promise<ToShare> => {
+    const { simplified, file, pages } = await makeFile(PICTURE_OPTIONS[sourceType]?.format ?? "pdf");
+    return { files: pages ?? [file], note: simplified > 0 ? simplifiedNote(simplified) : undefined };
+  };
+
   const handleExport = async (format: ExportFormat) => {
     setExportOpen(false);
     if (!projectId || exportBusy) return;
     setExportBusy(format);
     try {
-      const current = pagesRef.current;
-      const detail = format === "pdf" ? "PDF" : format === "docx" ? "Word" : format === "md" ? "Markdown" : "text";
-      await exportDocument({
-        pages: current,
-        images: pageImages,
-        title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
-        format,
-      });
-      showNotice("success", `Your ${detail} file is downloading.`);
+      const names: Record<ExportFormat, string> = {
+        pdf: "PDF",
+        jpg: "JPEG",
+        png: "PNG",
+        docx: "Word",
+        md: "Markdown",
+        txt: "text",
+      };
+      const { simplified, file } = await makeFile(format);
+      downloadFile(file);
+      if (simplified > 0) {
+        showNotice("info", `Your ${names[format]} file is ready. ${simplifiedNote(simplified)}`, file);
+      } else {
+        showNotice("success", `Your ${names[format]} file is ready.`, file);
+      }
     } catch (error) {
       showNotice("error", getErrorMessage(error));
     } finally {
@@ -1189,6 +1346,8 @@ export function Workspace() {
   // Effects ----------------------------------------------------------------
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      // The share dialog has the keyboard while it's open.
+      if (document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         setAddTextMode(false);
         setExportOpen(false);
@@ -1268,12 +1427,12 @@ export function Workspace() {
         setOverflowWarning(false);
         return;
       }
-      // The block's original height is measured from the PDF text layer, so
-      // allow a fraction of a line for CSS/PDF line-height differences before
-      // calling a replacement "too tall".
-      const limit = selectedBlock.height * displayScale;
-      const tolerance = Math.max(3, selectedBlock.fontSize * displayScale * 0.25);
-      setOverflowWarning(element.scrollHeight > limit + tolerance);
+      // The block's original height is measured from the printed text, so
+      // allow part of a line for line-height differences before calling a
+      // replacement "too tall".
+      const limit = (selectedBlock.y + selectedBlock.height) * displayScale;
+      const tolerance = Math.max(3, selectedBlock.fontSize * displayScale * 0.45);
+      setOverflowWarning(element.offsetTop + element.scrollHeight > limit + tolerance);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [pages, selectedBlock, selectedBlockId, displayScale]);
@@ -1336,10 +1495,20 @@ export function Workspace() {
         const [status, list] = await Promise.all([
           apiJson<AiStatus>("/api/ai/status").catch(() => null),
           apiJson<{ projects: ProjectSummary[] }>("/api/projects"),
+          restoreFonts(), // saved text may be set in them
         ]);
         if (cancelled) return;
         setAiStatus(status ?? FALLBACK_AI_STATUS);
         setProjects(list.projects);
+        setInBrowser(savesInBrowser());
+
+        // A PDF chosen on the homepage takes priority over reopening.
+        const handedOver = takePendingPdf();
+        if (handedOver) {
+          setLoadingWorkspace(false);
+          await handleFile(handedOver);
+          return;
+        }
 
         const wantsSample =
           new URLSearchParams(window.location.search).get("sample") === "1";
@@ -1357,6 +1526,7 @@ export function Workspace() {
         setLoadingWorkspace(false);
       } catch (error) {
         if (!cancelled) {
+          takePendingPdf(); // Don't let it resurface on a later visit.
           showNotice("error", getErrorMessage(error));
           setLoadingWorkspace(false);
         }
@@ -1370,6 +1540,19 @@ export function Workspace() {
     // read changing state, so it runs once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => registerLibraryFaces(), []);
+
+  useEffect(() => {
+    if (userFontsVersion === 0) return;
+    let stale = false;
+    void restandFonts(fonts).then((next) => {
+      if (next && !stale) setFonts(next);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [userFontsVersion, fonts]);
 
   useEffect(
     () => () => {
@@ -1391,7 +1574,7 @@ export function Workspace() {
             aria-label="Open files and pages"
             className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 lg:hidden"
           >
-            <PanelLeft className="h-4 w-4" aria-hidden="true" />
+            <Icon name="files.webp" size={22} />
           </button>
         ) : null}
 
@@ -1455,7 +1638,7 @@ export function Workspace() {
                 onClick={undo}
                 disabled={!canUndo || isBusy || aiBusy}
               >
-                <Undo2 className="h-4 w-4" aria-hidden="true" />
+                <Icon name="undo.webp" size={20} />
               </IconButton>
               <IconButton
                 label="Redo"
@@ -1463,14 +1646,29 @@ export function Workspace() {
                 onClick={redo}
                 disabled={!canRedo || isBusy || aiBusy}
               >
-                <Redo2 className="h-4 w-4" aria-hidden="true" />
+                <Icon name="redo.webp" size={20} />
               </IconButton>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  setSharing(true);
+                }}
+                disabled={exportBusy !== null}
+                aria-label="Share"
+                title="Share"
+                className="inline-flex h-9 min-w-9 flex-none items-center justify-center gap-1.5 rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px] sm:font-semibold"
+              >
+                <Icon name="share.webp" size={20} />
+                <span className="hidden sm:inline">Share</span>
+              </button>
 
               <div className="relative">
                 {exportOpen ? (
                   <button
                     type="button"
-                    aria-label="Close export menu"
+                    aria-label="Close download menu"
                     onClick={() => setExportOpen(false)}
                     className="fixed inset-0 z-40 cursor-default"
                   />
@@ -1486,25 +1684,25 @@ export function Workspace() {
                   {exportBusy ? (
                     <span className="spinner" aria-hidden="true" />
                   ) : (
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Icon name="download.webp" size={20} />
                   )}
-                  <span>{exportBusy ? "Exporting…" : "Export"}</span>
-                  <ChevronDown
-                    className="h-3.5 w-3.5 opacity-60"
-                    aria-hidden="true"
-                  />
+                  {/* On the narrowest phones the icon stands alone, to leave room for Share. */}
+                  <span className="max-[359px]:sr-only">{exportBusy ? "Preparing…" : "Download"}</span>
+                  <span className="flex max-[374px]:hidden">
+                    <Icon name="dropdown.webp" size={16} />
+                  </span>
                 </button>
 
                 {exportOpen ? (
                   <div
                     role="menu"
-                    aria-label="Export format"
+                    aria-label="Download as"
                     className="absolute right-0 top-full z-50 mt-2 w-[292px] max-w-[calc(100vw-1.5rem)] rounded-2xl border border-ink/10 bg-paper-3 p-2 shadow-2xl"
                   >
                     <p className="px-2 pb-1.5 pt-1 font-mono text-[9.5px] uppercase tracking-[0.18em] text-soft">
                       Take it with you
                     </p>
-                    {EXPORT_OPTIONS.map((option) => (
+                    {[PICTURE_OPTIONS[sourceType], ...EXPORT_OPTIONS].map((option) => option && (
                       <button
                         key={option.format}
                         type="button"
@@ -1512,9 +1710,7 @@ export function Workspace() {
                         onClick={() => void handleExport(option.format)}
                         className="flex w-full items-start gap-3 rounded-xl px-2 py-2.5 text-left transition-colors hover:bg-paper-2/80"
                       >
-                        <span className="mt-0.5 inline-flex h-8 w-9 flex-none items-center justify-center rounded-lg border border-ink/10 bg-paper font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-flame">
-                          {option.badge}
-                        </span>
+                        <Icon name={option.icon} size={34} className="mt-0.5" />
                         <span className="min-w-0">
                           <span className="block text-[13px] font-semibold text-ink">
                             {option.label}
@@ -1526,9 +1722,9 @@ export function Workspace() {
                       </button>
                     ))}
                     <p className="mt-1 border-t border-ink/10 px-2 pb-1 pt-2 text-[10.5px] leading-5 text-soft">
-                      PDF keeps the original page and repaints only edited
-                      blocks. Word, Markdown, and text reflow your edits
-                      cleanly.
+                      PDF copies untouched pages as they are. Edited pages keep
+                      their picture, with new text set in the matching font.
+                      Word, Markdown, and text reflow your edits.
                     </p>
                   </div>
                 ) : null}
@@ -1555,6 +1751,7 @@ export function Workspace() {
         <div className="flex min-h-0 flex-1 flex-col lg:grid lg:h-[calc(100dvh-4rem)] lg:grid-cols-[264px_minmax(0,1fr)_376px] lg:overflow-hidden">
           <aside className="hidden min-h-0 border-r border-ink/10 bg-paper-3/60 lg:block">
             <ProjectSidebar
+              inBrowser={inBrowser}
               projects={projects}
               currentProjectId={projectId}
               pages={pages}
@@ -1567,6 +1764,8 @@ export function Workspace() {
                 fileInputRef.current?.click();
               }}
               onSelectPage={selectPage}
+              onAddFont={() => chooseFontFiles()}
+              onRemoveFont={(id, name) => void deleteFont(id, name)}
               disabled={isBusy}
             />
           </aside>
@@ -1579,7 +1778,7 @@ export function Workspace() {
                   onClick={() => stepPage(-1)}
                   disabled={activePageIndex <= 0}
                 >
-                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="prev.webp" size={20} />
                 </IconButton>
                 <span className="min-w-[86px] text-center font-mono text-[10.5px] uppercase tracking-[0.14em] text-soft">
                   Page {activePageIndex + 1} / {pages.length}
@@ -1589,7 +1788,7 @@ export function Workspace() {
                   onClick={() => stepPage(1)}
                   disabled={activePageIndex >= pages.length - 1}
                 >
-                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="next.webp" size={20} />
                 </IconButton>
               </div>
 
@@ -1604,7 +1803,7 @@ export function Workspace() {
                   onClick={() => setZoom((value) => clamp(value - 0.1, 0.5, 2))}
                   disabled={zoom <= 0.5}
                 >
-                  <ZoomOut className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="zoom-out.webp" size={22} />
                 </IconButton>
                 <span className="w-11 text-center font-mono text-[10.5px] text-soft">
                   {Math.round(zoom * 100)}%
@@ -1614,14 +1813,14 @@ export function Workspace() {
                   onClick={() => setZoom((value) => clamp(value + 0.1, 0.5, 2))}
                   disabled={zoom >= 2}
                 >
-                  <ZoomIn className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="zoom-in.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Fit page to width"
                   onClick={() => setZoom(1)}
                   disabled={zoom === 1}
                 >
-                  <Maximize className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="fit.webp" size={20} />
                 </IconButton>
               </div>
 
@@ -1644,35 +1843,35 @@ export function Workspace() {
                   onClick={() => setAddTextMode((value) => !value)}
                   disabled={aiBusy}
                 >
-                  <Type className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="text.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Add a blank page"
                   onClick={addBlankPage}
                   disabled={aiBusy}
                 >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="page-add.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Duplicate this page"
                   onClick={duplicatePage}
                   disabled={aiBusy}
                 >
-                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="duplicate.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Move this page earlier"
                   onClick={() => movePage(-1)}
                   disabled={activePageIndex <= 0 || aiBusy}
                 >
-                  <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="up.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Move this page later"
                   onClick={() => movePage(1)}
                   disabled={activePageIndex >= pages.length - 1 || aiBusy}
                 >
-                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="down.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Delete this page"
@@ -1680,17 +1879,14 @@ export function Workspace() {
                   disabled={pages.length <= 1 || aiBusy}
                   className="hover:border-flame/40 hover:text-flame"
                 >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="trash.webp" size={20} />
                 </IconButton>
               </div>
             </div>
 
             {docNotice ? (
               <div className="flex shrink-0 items-start gap-2 border-b border-butter/60 bg-butter/25 px-4 py-2 text-[12px] leading-5 text-ink">
-                <AlertTriangle
-                  className="mt-0.5 h-3.5 w-3.5 flex-none text-flame"
-                  aria-hidden="true"
-                />
+                <Icon name="warning.webp" size={16} className="mt-0.5" />
                 <p className="flex-1">{docNotice}</p>
                 <button
                   type="button"
@@ -1698,14 +1894,14 @@ export function Workspace() {
                   aria-label="Dismiss notice"
                   className="mt-0.5 text-soft transition-colors hover:text-ink"
                 >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name="close.webp" size={14} />
                 </button>
               </div>
             ) : null}
 
             {addTextMode ? (
               <div className="flex shrink-0 items-center gap-2 border-b border-flame/20 bg-flame/[0.06] px-4 py-2 text-[12px] leading-5 text-ink">
-                <Type className="h-3.5 w-3.5 flex-none text-flame" aria-hidden="true" />
+                <Icon name="text.webp" size={18} />
                 Click anywhere on the page to place a new text block. Press Esc
                 to cancel.
               </div>
@@ -1722,6 +1918,7 @@ export function Workspace() {
                 >
                   <PageCanvas
                     page={activePage}
+                    fonts={fonts}
                     imageUrl={
                       activePage.sourcePageIndex !== null
                         ? pageImages[activePage.sourcePageIndex]
@@ -1735,11 +1932,12 @@ export function Workspace() {
                       if (blockId) setAddTextMode(false);
                     }}
                     onPlaceText={addTextAt}
+                    onComposed={setComposed}
                   />
                 </div>
                 <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
                   Click text on the page to edit it. Only changed blocks are
-                  repainted; untouched lines stay crisp in the original layout.
+                  repainted; everything else stays as it was.
                 </p>
               </div>
             </div>
@@ -1748,6 +1946,8 @@ export function Workspace() {
           <Inspector
             projectId={projectId}
             selectedBlock={selectedBlock}
+            fonts={fonts}
+            drawnLetters={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.drawn : undefined}
             overflowWarning={overflowWarning}
             aiStatus={aiStatus}
             aiBusy={aiBusy}
@@ -1766,6 +1966,7 @@ export function Workspace() {
             }
             onUpdateText={updateSelectedText}
             onUpdateStyle={updateSelectedStyle}
+            onAddFont={() => chooseFontFiles(true)}
             onBeginTextEdit={beginTransaction}
             onEndTextEdit={endTransaction}
             onResetBlock={resetSelectedBlock}
@@ -1796,12 +1997,13 @@ export function Workspace() {
                 />
                 <span className="relative">flattest</span>
               </span>{" "}
-              PDF.
+              file.
             </h1>
             <p className="mx-auto mt-5 max-w-xl text-[16px] leading-[1.75] text-soft sm:text-[17px]">
-              Drop in a text-based PDF and Unfold will turn its text layer into
-              paragraphs you can edit on the page. You can also start with a
-              short sample brief if you would rather look around first.
+              Drop in a PDF, JPEG, or PNG and Unfold will turn its text into
+              paragraphs you can edit on the page, in matching fonts. You can
+              also start with a short sample brief if you would rather look
+              around first.
             </p>
 
             <div
@@ -1823,9 +2025,10 @@ export function Workspace() {
               onDrop={(event) => {
                 event.preventDefault();
                 setDragActive(false);
-                const file = event.dataTransfer.files?.[0];
-                if (file) void handleFile(file);
-                else showNotice("error", "That drop didn’t include a file.");
+                const files = [...(event.dataTransfer.files ?? [])];
+                if (files.length === 0) showNotice("error", "That drop didn’t include a file.");
+                else if (files.every((file) => isFontFile(file.name))) void addFontFiles(files);
+                else void handleFile(files[0]);
               }}
               className={cn(
                 "mx-auto mt-9 w-full max-w-2xl rounded-[28px] border-2 border-dashed p-6 text-center transition-colors sm:p-10",
@@ -1842,14 +2045,14 @@ export function Workspace() {
                     : "border-ink/10 bg-paper text-flame",
                 )}
               >
-                <Upload className="h-5 w-5" aria-hidden="true" />
+                <Icon name="folder.webp" size={32} />
               </span>
               <p className="mt-4 font-serif text-2xl tracking-[-0.02em] text-ink">
-                {dragActive ? "Drop it right here." : "Drop a PDF here."}
+                {dragActive ? "Drop it right here." : "Drop a PDF or image here."}
               </p>
               <p className="mx-auto mt-1.5 max-w-sm text-sm leading-6 text-soft">
-                Up to 40 pages and 12 MB. Text-based PDFs work best; scanned
-                images have no text layer to edit yet.
+                PDF, JPEG, or PNG up to 12 MB (PDFs up to 40 pages). Words in
+                pictures and scans are read in your browser, English only.
               </p>
               <div className="mt-6 flex flex-col items-center justify-center gap-3 sm:flex-row">
                 <button
@@ -1857,30 +2060,38 @@ export function Workspace() {
                   onClick={() => fileInputRef.current?.click()}
                   className="inline-flex h-11 items-center justify-center rounded-full bg-ink px-5 text-sm font-semibold text-paper transition-colors hover:bg-flame"
                 >
-                  Choose a PDF
+                  Choose a file
                 </button>
                 <button
                   type="button"
                   onClick={() => void createSampleDocument()}
                   className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-ink/20 bg-paper-3/60 px-5 text-sm font-medium text-ink transition-colors hover:border-ink/50 hover:bg-paper-3"
                 >
-                  <Sparkles className="h-4 w-4 text-flame" aria-hidden="true" />
+                  <Icon name="sparkles.webp" size={20} />
                   Try a sample brief
                 </button>
               </div>
+              <p className="mt-5 text-xs leading-5 text-soft">
+                Have the font your file was made with?{" "}
+                <button
+                  type="button"
+                  onClick={() => chooseFontFiles()}
+                  className="font-medium text-ink underline underline-offset-2 hover:text-flame"
+                >
+                  Add it first
+                </button>{" "}
+                and Unfold can use the real letters.
+              </p>
             </div>
 
             <div className="mx-auto mt-7 grid max-w-2xl gap-x-6 gap-y-2.5 text-left text-[13px] leading-6 text-soft sm:grid-cols-3">
               {[
                 "Edit any paragraph in place",
                 "Repaint only what changed",
-                "Export to PDF, Word, Markdown, or text",
+                "Download as PDF, Word, Markdown, or text",
               ].map((item) => (
                 <span key={item} className="flex items-start gap-2">
-                  <Check
-                    className="mt-1 h-3.5 w-3.5 flex-none text-flame"
-                    aria-hidden="true"
-                  />
+                  <Icon name="check.webp" size={16} className="mt-1" />
                   {item}
                 </span>
               ))}
@@ -1899,9 +2110,7 @@ export function Workspace() {
                         onClick={() => void openProject(project.id)}
                         className="flex w-full items-center gap-3 rounded-2xl border border-ink/10 bg-paper-3 px-3.5 py-3 text-left transition-colors hover:border-flame/45"
                       >
-                        <span className="flex h-9 w-9 flex-none items-center justify-center rounded-[10px] border border-ink/10 bg-paper text-flame">
-                          <FileText className="h-4 w-4" aria-hidden="true" />
-                        </span>
+                        <Icon name={fileIcon(project.fileName)} size={36} />
                         <span className="min-w-0">
                           <span className="block truncate font-serif text-[16px] leading-5 text-ink">
                             {project.title}
@@ -1920,8 +2129,10 @@ export function Workspace() {
             ) : null}
 
             <p className="mx-auto mt-10 max-w-lg text-xs leading-5 text-soft/80">
-              Files stay in a private workspace keyed to this browser. Nothing
-              is public, and there is no account to verify.
+              {inBrowser
+                ? "Your files are saved in this browser."
+                : "Files stay in a private workspace keyed to this browser."}{" "}
+              Nothing is public, and there is no account to verify.
             </p>
           </div>
         </div>
@@ -1930,12 +2141,24 @@ export function Workspace() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="application/pdf,.pdf"
+        accept={ACCEPTED_FILES}
         className="hidden"
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
           if (file) void handleFile(file);
+        }}
+      />
+      <input
+        ref={fontInputRef}
+        type="file"
+        accept={FONT_FILES}
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          const files = [...(event.target.files ?? [])];
+          event.target.value = "";
+          if (files.length > 0) void addFontFiles(files);
         }}
       />
 
@@ -1949,6 +2172,7 @@ export function Workspace() {
           />
           <div className="absolute inset-y-0 left-0 w-[86%] max-w-sm border-r border-ink/10 bg-paper-3 shadow-2xl">
             <ProjectSidebar
+              inBrowser={inBrowser}
               projects={projects}
               currentProjectId={projectId}
               pages={pages}
@@ -1961,6 +2185,8 @@ export function Workspace() {
                 fileInputRef.current?.click();
               }}
               onSelectPage={selectPage}
+              onAddFont={() => chooseFontFiles()}
+              onRemoveFont={(id, name) => void deleteFont(id, name)}
               onClose={() => setMobileFilesOpen(false)}
               disabled={isBusy}
             />
@@ -1969,6 +2195,7 @@ export function Workspace() {
       ) : null}
 
       {busy ? <BusyOverlay busy={busy} /> : null}
+      {sharing && hasDocument ? <ShareDialog prepare={prepareShare} onClose={() => setSharing(false)} /> : null}
       {notice ? (
         <Toast notice={notice} onDismiss={() => setNotice(null)} />
       ) : null}

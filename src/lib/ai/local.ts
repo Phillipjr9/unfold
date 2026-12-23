@@ -675,18 +675,18 @@ export function localAsk(
         trimmedInstruction,
       ),
     formal: /\b(formal|professional|business|corporate|official)\b/i.test(trimmedInstruction),
-    friendly: /\b(friendly|warm|casual|conversational|approachable|less formal)\b/i.test(
+    friendly: /\b(friendly|friendlier|warm|warmer|casual|conversational|approachable|less formal)\b/i.test(
       trimmedInstruction,
     ),
     confident: /\b(confident|assertive|decisive|direct|bold|punchy|stronger)\b/i.test(
       trimmedInstruction,
     ),
     concise:
-      /\b(concise|shorten|shorter|brief|tighten|trim|less wordy|condense|summari[sz]e|summary|too long|cut)\b/i.test(
+      /\b(concise|shorten|shorter|brief|tighten|tighter|trim|less wordy|condense|summari[sz]e|summary|too long|cut)\b/i.test(
         trimmedInstruction,
       ),
     simplify:
-      /\b(simplif\w*|plain\s+(english|language)|easy\s+to\s+(read|understand)|less complex|jargon)\b/i.test(
+      /\b(simplif\w*|simpler|plain\s+(english|language)|easy\s+to\s+(read|understand)|less complex|jargon)\b/i.test(
         trimmedInstruction,
       ),
     bullets:

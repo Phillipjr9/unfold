@@ -8,7 +8,7 @@ export const metadata: Metadata = {
     template: "%s · Unfold",
   },
   description:
-    "Unfold turns flat, text-based PDFs into living documents. Edit any paragraph in place, direct changes in plain English, and export to PDF, Word, Markdown, or text.",
+    "Unfold turns PDFs and pictures into living documents. Edit any paragraph in place in its own font, direct changes in plain English, and export to PDF, JPG, PNG, Word, Markdown, or text.",
   applicationName: "Unfold",
   keywords: [
     "PDF editor",
@@ -31,7 +31,7 @@ const GOOGLE_FONTS_URL =
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" data-scroll-behavior="smooth">
       <head>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />

@@ -1,35 +1,45 @@
 "use client";
 
 import type { Paragraph as DocxParagraph } from "docx";
-import {
-  clamp,
-  fileStem,
-  getDocxFontName,
-  getPdfFontName,
-  normalizeHexColor,
-} from "@/lib/format";
-import type { PageState, TextBlock } from "@/lib/types";
+import type { PDFPage } from "pdf-lib";
+import type { DocumentFont } from "@/lib/fonts/document";
+import { placeLines } from "@/lib/fonts/layout";
+import { resolveFont } from "@/lib/fonts/resolve";
+import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
+import type { NamedFile } from "@/lib/files";
+import { canvasFrom, changedBlocks, coverChangedBlocks, loadImage } from "@/lib/image/cleanup";
+import { composePicture, type Composed } from "@/lib/image/compose";
+import { renderPicture } from "@/lib/image/export";
+import { decodePicture, drawBitmap } from "@/lib/image/import";
+import { renderScanPage } from "@/lib/pdf/import";
+import { openOriginal } from "@/lib/pdf/original";
+import { measureRuns, PdfTextWriter, prepare } from "@/lib/pdf/text";
+import type { PageState, SourceType, TextBlock } from "@/lib/types";
 
-export type ExportFormat = "pdf" | "docx" | "md" | "txt";
+export type ExportFormat = "pdf" | "jpg" | "png" | "docx" | "md" | "txt";
 
 export type ExportInput = {
   pages: PageState[];
   images: Record<number, string>;
   title: string;
   format: ExportFormat;
+  /** PDF only: lay invisible text over page images so it can be selected. */
+  selectableText?: boolean;
+  /** The imported file. Unchanged PDF pages are copied from it. */
+  source?: ArrayBuffer | null;
+  sourceType?: SourceType;
+  /** The fonts read from an imported PDF. */
+  fonts?: DocumentFont[];
 };
 
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-}
+export type ExportResult = {
+  /** Characters in edited text that the fonts couldn't write as typed. */
+  simplified: number;
+  /** The finished file. Nothing is downloaded: that's the caller's choice. */
+  file: NamedFile;
+  /** Each page's picture, when `file` is a ZIP of them. */
+  pages?: NamedFile[];
+};
 
 function hexToRgb(hex: string): [number, number, number] {
   const normalized = normalizeHexColor(hex, "#17211c").slice(1);
@@ -38,13 +48,6 @@ function hexToRgb(hex: string): [number, number, number] {
     parseInt(normalized.slice(2, 4), 16),
     parseInt(normalized.slice(4, 6), 16),
   ];
-}
-
-function jsPdfFontStyle(block: Pick<TextBlock, "bold" | "italic">): string {
-  if (block.bold && block.italic) return "bolditalic";
-  if (block.bold) return "bold";
-  if (block.italic) return "italic";
-  return "normal";
 }
 
 function weightedBodySize(pages: PageState[]): number {
@@ -72,93 +75,240 @@ function exportFilename(title: string, extension: string, suffix = ""): string {
 }
 
 // ---------------------------------------------------------------------------
-// PDF: keep the original page as a raster underlay and repaint only the blocks
-// that changed. Unedited text is untouched, so the page keeps its layout.
+// PDF: pages with no changes are copied from the imported file. The rest keep
+// the original page as an image with the changed words painted out of it, set
+// the new text in the document's fonts, and lay invisible text over everything
+// else so it can still be selected.
 // ---------------------------------------------------------------------------
 
-async function exportPdf(input: ExportInput): Promise<void> {
-  const { jsPDF } = await import("jspdf");
+/** Ascent and descent when the font file doesn't say. */
+const METRICS = { ascent: 0.9, descent: 0.23 };
+
+const unit = (hex: string): [number, number, number] => {
+  const [r, g, b] = hexToRgb(hex);
+  return [r / 255, g / 255, b / 255];
+};
+
+async function dataUrlBytes(url: string): Promise<ArrayBuffer> {
+  return (await fetch(url)).arrayBuffer();
+}
+
+/**
+ * The page image to put behind a rebuilt page, with changed words removed, and
+ * where the new text of blocks read from a picture goes.
+ */
+async function pageImage(
+  input: ExportInput,
+  page: PageState,
+  index: number,
+): Promise<{ bytes: ArrayBuffer; composed: Map<string, Composed> }> {
+  const rendered = input.images[page.sourcePageIndex as number];
+  if (!rendered) {
+    throw new Error(`The background for page ${index + 1} isn’t ready yet. Give it a second and try again.`);
+  }
+  const changed = changedBlocks(page);
+  const picture = input.sourceType !== undefined && input.sourceType !== "application/pdf";
+  // Text added to a scan is set in the scan's lettering too.
+  const added = page.blocks.some((block) => block.ocr) && page.blocks.some((block) => block.isNew);
+
+  let canvas: HTMLCanvasElement | null = null;
+  if (picture && input.source) {
+    // The editor shows a smaller copy; export the picture at full size.
+    const bitmap = await decodePicture(input.source, input.sourceType as string);
+    canvas = drawBitmap(bitmap, 1);
+    bitmap.close();
+  } else if (input.source && (added || changed.some((block) => block.ocr))) {
+    // Scans are only previewed at screen resolution.
+    canvas = await renderScanPage(input.source, page.sourcePageIndex as number);
+  }
+  if (!canvas && changed.length === 0 && !added) return { bytes: await dataUrlBytes(rendered), composed: new Map() };
+
+  canvas ??= canvasFrom(await loadImage(rendered));
+  const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  coverChangedBlocks(context, page);
+  // Words that stay are in the image; new ones are set as PDF text on top.
+  const composed = await composePicture(context, page, input.fonts ?? [], { typeset: false });
+  return { bytes: await dataUrlBytes(canvas.toDataURL("image/jpeg", 0.95)), composed };
+}
+
+/** Set the new words of a block read from a picture, where the picture has them. */
+async function drawComposedText(
+  writer: PdfTextWriter,
+  pdfPage: PDFPage,
+  block: TextBlock,
+  { resolved, placed }: Composed,
+  selectable: boolean,
+): Promise<number> {
+  const faces = await writer.chain(resolved);
+  const size = clamp(block.fontSize, 4, 300);
+  const spacing = (block.letterSpacing ?? 0) * size;
+  let simplified = 0;
+  for (const piece of placed) {
+    // Words shown by the picture only need to be findable, and new ones always.
+    if (!piece.typeset && !piece.fresh && !selectable) continue;
+    const prepared = prepare(piece.text, faces);
+    const natural = measureRuns(prepared.runs, size, spacing);
+    if (piece.typeset) simplified += prepared.simplified;
+    await writer.draw(pdfPage, prepared.runs, piece.x, piece.baseline, {
+      size,
+      spacing,
+      angle: block.angle,
+      color: unit(block.color),
+      squeeze: !piece.typeset && natural > 0 ? clamp(piece.width / natural, 0.2, 5) : 1,
+      invisible: !piece.typeset,
+    });
+  }
+  return simplified;
+}
+
+/** Unseen text over the page image, so copying and searching still work. */
+async function drawHiddenText(
+  writer: PdfTextWriter,
+  pdfPage: PDFPage,
+  block: TextBlock,
+  page: PageState,
+  fonts: DocumentFont[],
+): Promise<void> {
+  if (!block.text.trim()) return;
+  const resolved = resolveFont(block, block.text, fonts);
+  const faces = await writer.chain(resolved);
+  const spacing = (block.letterSpacing ?? 0) * block.fontSize;
+  const measure = (value: string) => measureRuns(prepare(value, faces).runs, block.fontSize, spacing);
+  // Documents saved before lines were recorded get estimated positions.
+  const lines = block.lines ?? placeLines(block, page, block.text, measure, METRICS);
+  for (const line of lines) {
+    const { runs } = prepare(line.text, faces);
+    const natural = measureRuns(runs, block.fontSize, spacing);
+    await writer.draw(pdfPage, runs, line.x, line.baseline, {
+      size: block.fontSize,
+      spacing,
+      color: [0, 0, 0],
+      angle: block.angle,
+      // Stretch to the printed width so selection highlights land on the words.
+      squeeze: natural > 0 ? clamp(line.width / natural, 0.2, 5) : 1,
+      invisible: true,
+    });
+  }
+}
+
+/** Set one changed block. Returns how many characters were simplified. */
+async function drawChangedText(
+  writer: PdfTextWriter,
+  pdfPage: PDFPage,
+  block: TextBlock,
+  page: PageState,
+  fonts: DocumentFont[],
+  fill: (x: number, y: number, width: number, height: number, color: string) => void,
+): Promise<number> {
+  const value = block.text.trim();
+  if (!value) return 0;
+  const resolved = resolveFont(block, value, fonts);
+  const faces = await writer.chain(resolved);
+  const size = clamp(block.fontSize, 4, 300);
+  const spacing = (block.letterSpacing ?? 0) * size;
+
+  let simplified = 0;
+  const writable = value
+    .split("\n")
+    .map((paragraph) => {
+      const prepared = prepare(paragraph, faces);
+      simplified += prepared.simplified;
+      return prepared.runs.map((run) => run.text).join("");
+    })
+    .join("\n");
+  const measure = (text: string) => measureRuns(prepare(text, faces).runs, size, spacing);
+  const metrics = {
+    ascent: faces[0].ascent ?? faces[1]?.ascent ?? METRICS.ascent,
+    descent: faces[0].descent ?? faces[1]?.descent ?? METRICS.descent,
+  };
+  const lines = placeLines(block, page, writable, measure, metrics);
+
+  // A replacement that runs longer than its box covers what it runs over,
+  // as it does on screen.
+  const bottom = (lines[lines.length - 1]?.baseline ?? 0) + size * 0.3;
+  if (!block.isNew && !block.ocr && bottom > block.y + block.height + size * 0.35) {
+    fill(block.x, block.y + block.height, block.width, bottom - block.y - block.height, block.background);
+  }
+
+  for (const line of lines) {
+    await writer.draw(pdfPage, prepare(line.text, faces).runs, line.x, line.baseline, {
+      size,
+      spacing,
+      color: unit(block.color),
+    });
+  }
+  return simplified;
+}
+
+async function exportPdf(input: ExportInput): Promise<ExportResult> {
   const pages = input.pages;
   if (pages.length === 0) throw new Error("There are no pages to export.");
+  const pdfLib = await import("pdf-lib");
+  const { default: fontkit } = await import("@pdf-lib/fontkit");
 
-  const first = pages[0];
-  const doc = new jsPDF({
-    orientation: first.width > first.height ? "landscape" : "portrait",
-    unit: "pt",
-    format: [first.width, first.height],
-    compress: true,
-  });
+  const picture = input.sourceType !== undefined && input.sourceType !== "application/pdf";
+  const unchanged = (page: PageState) =>
+    page.sourcePageIndex !== null && page.blocks.every((block) => !block.isNew && !block.edited);
+  const original =
+    input.source && !picture
+      ? await openOriginal(input.source, pages.filter(unchanged).map((page) => page.sourcePageIndex as number))
+      : null;
+  const plan = pages.map((page) =>
+    original && unchanged(page) && original.copyable.has(page.sourcePageIndex as number)
+      ? page.sourcePageIndex
+      : null,
+  );
 
-  for (let index = 0; index < pages.length; index += 1) {
-    const page = pages[index];
-    if (index > 0) {
-      doc.addPage(
-        [page.width, page.height],
-        page.width > page.height ? "landscape" : "portrait",
+  const output = await pdfLib.PDFDocument.create();
+  const writer = new PdfTextWriter(pdfLib, output, fontkit);
+  // One pass for the originals, so shared fonts and images are stored once.
+  const wanted = [...new Set(plan.filter((index): index is number => index !== null))];
+  const copies = original ? await output.copyPages(original.document, wanted) : [];
+  const placed = new Set<number>();
+  const fonts = input.fonts ?? [];
+  let simplified = 0;
+
+  for (const [index, page] of pages.entries()) {
+    const source = plan[index];
+    if (source !== null && original) {
+      // A duplicated page needs its own page object.
+      output.addPage(
+        placed.has(source) ? (await output.copyPages(original.document, [source]))[0] : copies[wanted.indexOf(source)],
       );
+      placed.add(source);
+      continue;
     }
 
-    if (page.sourcePageIndex !== null) {
-      const image = input.images[page.sourcePageIndex];
-      if (!image) {
-        throw new Error(
-          `The background for page ${index + 1} isn’t ready yet. Give it a second and try again.`,
-        );
-      }
-      doc.addImage(image, "JPEG", 0, 0, page.width, page.height, undefined, "FAST");
+    const pdfPage = output.addPage([page.width, page.height]);
+    const fill = (x: number, y: number, width: number, height: number, color: string) =>
+      pdfPage.drawRectangle({ x, y: page.height - y - height, width, height, color: pdfLib.rgb(...unit(color)) });
+    let composed = new Map<string, Composed>();
+    if (page.sourcePageIndex === null) {
+      fill(0, 0, page.width, page.height, page.background);
     } else {
-      const [r, g, b] = hexToRgb(page.background);
-      doc.setFillColor(r, g, b);
-      doc.rect(0, 0, page.width, page.height, "F");
+      const background = await pageImage(input, page, index);
+      composed = background.composed;
+      const image = await output.embedJpg(background.bytes);
+      pdfPage.drawImage(image, { x: 0, y: 0, width: page.width, height: page.height });
     }
 
+    // In reading order, so copied text comes out in the right sequence.
     for (const block of page.blocks) {
-      if (!block.isNew && !block.edited) continue;
-      const text = block.text.trim();
-      if (!text && block.isNew) continue;
-
-      const fontSize = clamp(block.fontSize, 4, 300);
-      const fontName = getPdfFontName(block.fontFamily, block.fontName);
-      const style = jsPdfFontStyle(block);
-      const width = clamp(block.width, 8, page.width);
-      doc.setFont(fontName, style);
-      doc.setFontSize(fontSize);
-      const lines = text
-        ? (doc.splitTextToSize(text, width) as string[])
-        : [];
-      const lineHeight = clamp(block.lineHeight, 1, 2.4);
-      const x =
-        block.align === "center"
-          ? block.x + width / 2
-          : block.align === "right"
-            ? block.x + width
-            : block.x;
-
-      if (!block.isNew) {
-        // Paint over the original text with the sampled page colour before
-        // writing the replacement. An empty replacement acts as a deletion.
-        const [br, bg, bb] = hexToRgb(block.background);
-        const paintedHeight = Math.max(
-          block.height,
-          lines.length * fontSize * lineHeight,
-        );
-        doc.setFillColor(br, bg, bb);
-        doc.rect(block.x - 1, block.y - 1, width + 2, paintedHeight + 2.5, "F");
+      const redrawn = composed.get(block.id);
+      if (redrawn) {
+        simplified += await drawComposedText(writer, pdfPage, block, redrawn, Boolean(input.selectableText));
+      } else if (block.isNew || block.edited) {
+        simplified += await drawChangedText(writer, pdfPage, block, page, fonts, fill);
+      } else if (input.selectableText) {
+        await drawHiddenText(writer, pdfPage, block, page, fonts);
       }
-
-      if (lines.length === 0) continue;
-
-      const [tr, tg, tb] = hexToRgb(block.color);
-      doc.setTextColor(tr, tg, tb);
-      doc.text(lines, x, block.y, {
-        align: block.align,
-        baseline: "top",
-        lineHeightFactor: lineHeight,
-      });
     }
   }
 
-  downloadBlob(doc.output("blob"), exportFilename(input.title, "pdf", "-edited"));
+  await writer.finish();
+  const bytes = await output.save();
+  const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
+  return { simplified, file: { blob, name: exportFilename(input.title, "pdf", "-edited") } };
 }
 
 // ---------------------------------------------------------------------------
@@ -204,7 +354,7 @@ function headingDepth(
   return 0;
 }
 
-async function exportDocx(input: ExportInput): Promise<void> {
+async function exportDocx(input: ExportInput): Promise<NamedFile> {
   const {
     AlignmentType,
     Document,
@@ -294,7 +444,7 @@ async function exportDocx(input: ExportInput): Promise<void> {
   });
 
   const blob = await Packer.toBlob(doc);
-  downloadBlob(blob, exportFilename(input.title, "docx"));
+  return { blob, name: exportFilename(input.title, "docx") };
 }
 
 function blockToMarkdown(block: TextBlock, bodySize: number): string {
@@ -325,7 +475,7 @@ function blockToMarkdown(block: TextBlock, bodySize: number): string {
   return chunks.join("\n\n");
 }
 
-function exportMarkdown(input: ExportInput): void {
+function exportMarkdown(input: ExportInput): NamedFile {
   const bodySize = weightedBodySize(input.pages);
   const pageChunks = input.pages.map((page) =>
     page.blocks
@@ -334,15 +484,11 @@ function exportMarkdown(input: ExportInput): void {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n---\n\n").trim();
-  downloadBlob(
-    new Blob([content ? `${content}\n` : ""], {
-      type: "text/markdown;charset=utf-8",
-    }),
-    exportFilename(input.title, "md"),
-  );
+  const blob = new Blob([content ? `${content}\n` : ""], { type: "text/markdown;charset=utf-8" });
+  return { blob, name: exportFilename(input.title, "md") };
 }
 
-function exportTxt(input: ExportInput): void {
+function exportTxt(input: ExportInput): NamedFile {
   const pageChunks = input.pages.map((page) =>
     page.blocks
       .map((block) => block.text.trim())
@@ -350,28 +496,46 @@ function exportTxt(input: ExportInput): void {
       .join("\n\n"),
   );
   const content = pageChunks.filter(Boolean).join("\n\n").trim();
-  downloadBlob(
-    new Blob([content ? `${content}\n` : ""], {
-      type: "text/plain;charset=utf-8",
-    }),
-    exportFilename(input.title, "txt"),
-  );
+  const blob = new Blob([content ? `${content}\n` : ""], { type: "text/plain;charset=utf-8" });
+  return { blob, name: exportFilename(input.title, "txt") };
 }
 
-export async function exportDocument(input: ExportInput): Promise<void> {
+/** Each page as a picture, zipped when there is more than one. */
+async function exportPicture(input: ExportInput, format: "jpg" | "png"): Promise<ExportResult> {
+  if (input.pages.length === 0) throw new Error("There are no pages to export.");
+  const files: Blob[] = [];
+  let simplified = 0;
+  for (const page of input.pages) {
+    const rendered = await renderPicture(input, page, format);
+    files.push(rendered.blob);
+    simplified += rendered.simplified;
+  }
+  const name = exportFilename(input.title, format, "-edited");
+  if (files.length === 1) return { simplified, file: { blob: files[0], name } };
+  const { default: JSZip } = await import("jszip");
+  const zip = new JSZip();
+  files.forEach((file, index) => zip.file(`page-${index + 1}.${format}`, file));
+  const archive = await zip.generateAsync({ type: "blob" });
+  return {
+    simplified,
+    file: { blob: archive, name: exportFilename(input.title, "zip", "-edited") },
+    pages: files.map((blob, index) => ({ blob, name: name.replace(/\.(\w+)$/, `-page-${index + 1}.$1`) })),
+  };
+}
+
+export async function exportDocument(input: ExportInput): Promise<ExportResult> {
   switch (input.format) {
     case "pdf":
-      await exportPdf(input);
-      return;
+      return exportPdf(input);
+    case "jpg":
+    case "png":
+      return exportPicture(input, input.format);
     case "docx":
-      await exportDocx(input);
-      return;
+      return { simplified: 0, file: await exportDocx(input) };
     case "md":
-      exportMarkdown(input);
-      return;
+      return { simplified: 0, file: exportMarkdown(input) };
     case "txt":
-      exportTxt(input);
-      return;
+      return { simplified: 0, file: exportTxt(input) };
     default:
       throw new Error("Unsupported export format.");
   }

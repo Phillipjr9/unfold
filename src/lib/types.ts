@@ -1,5 +1,17 @@
+/** The error code of a server that has nowhere to keep documents. */
+export const NO_DATABASE = "no-database";
+
 export const MAX_PAGES = 40;
 export const MAX_FILE_BYTES = 12 * 1024 * 1024;
+/**
+ * Files upload in pieces this size, so that no request outgrows a serverless
+ * host's limit (4.5 MB on Vercel). It must stay a multiple of 3, so that the
+ * pieces' base64 forms join into the base64 of the whole file.
+ */
+export const UPLOAD_PIECE_BYTES = 3 * 1024 * 1024;
+/** The kinds of file the editor opens. */
+export const SOURCE_TYPES = ["application/pdf", "image/jpeg", "image/png"] as const;
+export type SourceType = (typeof SOURCE_TYPES)[number];
 
 /**
  * A font catalog key. Legacy keys ("sans", "serif", "mono") remain valid, and
@@ -12,8 +24,12 @@ export type BlockAlign = "left" | "center" | "right";
 export type BlockStyle = {
   fontSize: number;
   fontFamily: FontKey;
-  /** Original font name reported by the PDF, when it is not a catalog font. */
+  /** The font's own family name, as the imported file calls it. */
   fontName?: string;
+  /** The imported PDF's font for this text, by its name inside the file. */
+  docFont?: string;
+  /** Extra space between letters, in em, when the original was tracked. */
+  letterSpacing?: number;
   bold: boolean;
   italic: boolean;
   color: string;
@@ -35,6 +51,29 @@ export type TextBlock = BlockStyle & {
   isNew: boolean;
   edited: boolean;
   original: BlockStyle | null;
+  /** The text was read from a picture, so changing it repaints the picture. */
+  ocr?: boolean;
+  /** How far a line read from a picture is tilted, in degrees clockwise. */
+  angle?: number;
+  /**
+   * The text as printed, line by line, for placing selectable text on export.
+   */
+  lines?: TextLine[];
+};
+
+export type TextLine = {
+  text: string;
+  x: number;
+  /** The baseline at `x`. */
+  baseline: number;
+  width: number;
+  /** For a line read from a picture: the bounds of its ink, */
+  top?: number;
+  height?: number;
+  /** where each word's ink is, so unchanged words can keep their own pixels, */
+  words?: Array<{ text: string; x: number; width: number }>;
+  /** and where a row of dot leaders beside it starts and ends. */
+  leader?: [number, number];
 };
 
 export type PageState = {
@@ -80,6 +119,9 @@ export type AiBlockInput = {
   fontSize?: number;
   fontFamily?: string;
   fontName?: string;
+  docFont?: string;
+  /** What the block is drawn in, for example "Lora Bold". */
+  font?: string;
   bold?: boolean;
   italic?: boolean;
   color?: string;

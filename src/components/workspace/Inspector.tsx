@@ -2,44 +2,28 @@
 
 import type { ReactNode } from "react";
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
-  Bold,
-  History,
-  Italic,
-  RotateCcw,
-  Sparkles,
-  Trash2,
-  Type,
-} from "lucide-react";
-import {
   clamp,
   cn,
   FONT_GROUPS,
   FONT_LABELS,
   getFontLabel,
+  resolveFontRequest,
   timeAgo,
 } from "@/lib/format";
+import type { DocumentFont } from "@/lib/fonts/document";
+import { LIBRARY, libraryFamily } from "@/lib/fonts/library";
+import { resolveFont } from "@/lib/fonts/resolve";
 import type {
   AiScope,
   AiStatus,
   BlockAlign,
-  FontKey,
   RevisionSummary,
   TextBlock,
 } from "@/lib/types";
 import { AiAvatar } from "@/components/AiAvatar";
+import { Icon } from "@/components/Icon";
+import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import type { AiMessage, BlockStylePatch } from "./types";
-
-const QUICK_ACTIONS = [
-  { label: "Polish", instruction: "Polish this text and fix any grammar mistakes." },
-  { label: "Shorten", instruction: "Make this shorter and tighter without losing key facts." },
-  { label: "Simplify", instruction: "Simplify this in plain language." },
-  { label: "Formal", instruction: "Make this more formal and professional." },
-  { label: "Friendly", instruction: "Make this friendlier and more conversational." },
-  { label: "Bullets", instruction: "Turn this into bullet points." },
-];
 
 const DOCUMENT_PROMPTS = [
   "Make this more concise.",
@@ -55,9 +39,32 @@ const SELECTION_PROMPTS = [
   "Use a friendlier tone.",
 ];
 
+/** The catalog's other names: fonts Unfold doesn't ship itself. */
+const DEVICE_GROUPS = FONT_GROUPS.map((group) => ({
+  ...group,
+  fonts: group.fonts.filter((entry) => !libraryFamily(entry.key)),
+})).filter((group) => group.fonts.length > 0);
+
+/** One entry per family in the imported PDF, preferring a regular face. */
+function documentFamilies(fonts: DocumentFont[]): DocumentFont[] {
+  const families = new Map<string, DocumentFont>();
+  const rank = (font: DocumentFont) => (font.embedded ? 4 : 0) + (font.bold ? 0 : 2) + (font.italic ? 0 : 1);
+  for (const font of fonts) {
+    const current = families.get(font.family);
+    if (!current || rank(font) > rank(current)) families.set(font.family, font);
+  }
+  return [...families.values()].sort((a, b) => a.family.localeCompare(b.family));
+}
+
 export type InspectorProps = {
   projectId: string | null;
   selectedBlock: TextBlock | null;
+  fonts: DocumentFont[];
+  /**
+   * The block is set in the picture's own lettering; these characters aren't in
+   * the picture and were drawn to match.
+   */
+  drawnLetters?: string[];
   overflowWarning: boolean;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
@@ -70,6 +77,8 @@ export type InspectorProps = {
   onQuickAi: (instruction: string) => void;
   onUpdateText: (text: string) => void;
   onUpdateStyle: (patch: BlockStylePatch) => void;
+  /** Open a font file and set the selected block in it. */
+  onAddFont: () => void;
   onBeginTextEdit: () => void;
   onEndTextEdit: () => void;
   onResetBlock: () => void;
@@ -117,6 +126,8 @@ function ToggleButton({
 export function Inspector({
   projectId,
   selectedBlock,
+  fonts,
+  drawnLetters,
   overflowWarning,
   aiStatus,
   aiBusy,
@@ -129,6 +140,7 @@ export function Inspector({
   onQuickAi,
   onUpdateText,
   onUpdateStyle,
+  onAddFont,
   onBeginTextEdit,
   onEndTextEdit,
   onResetBlock,
@@ -158,6 +170,36 @@ export function Inspector({
         ? "Edited"
         : "Original"
     : null;
+
+  const families = documentFamilies(fonts);
+  const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
+  const fontNote = drawnLetters
+    ? drawnLetters.length === 0
+      ? "Set in this picture’s own letters."
+      : `Set in this picture’s own letters. ${drawnLetters.slice(0, 8).join(" ")} ${
+          drawnLetters.length === 1 ? "isn’t in it in this style, so it’s" : "aren’t in it in this style, so they’re"
+        } drawn to match.`
+    : activeFont?.note;
+  const ownFont = families.find(
+    (family) => family.family === fonts.find((font) => font.key === selectedBlock?.docFont)?.family,
+  );
+  const fontValue = ownFont ? `doc:${ownFont.key}` : (selectedBlock?.fontFamily ?? "");
+  const listed =
+    fontValue.startsWith("doc:") || libraryFamily(fontValue) !== null || Boolean(FONT_LABELS[fontValue]);
+
+  const chooseFont = (value: string) => {
+    if (value.startsWith("doc:")) {
+      const font = fonts.find((entry) => entry.key === value.slice(4));
+      if (!font) return;
+      onUpdateStyle({
+        fontFamily: resolveFontRequest(font.family).fontFamily,
+        fontName: font.family,
+        docFont: font.key,
+      });
+      return;
+    }
+    onUpdateStyle({ fontFamily: value, fontName: libraryFamily(value)?.name });
+  };
 
   return (
     <aside
@@ -209,12 +251,7 @@ export function Inspector({
                 data-overflow-warning="true"
                 className="mt-2.5 flex items-start gap-2 rounded-xl border border-flame/30 bg-flame/[0.07] px-3 py-2 text-[11.5px] leading-5 text-ink"
               >
-                <span
-                  aria-hidden="true"
-                  className="mt-[3px] flex h-3.5 w-3.5 flex-none items-center justify-center rounded-full bg-flame text-[9px] font-bold text-paper"
-                >
-                  !
-                </span>
+                <Icon name="warning.webp" size={16} className="mt-0.5" />
                 <span>
                   This is taller than the original text box and may run over
                   nearby content. Shorten it or reduce the font size — the
@@ -227,21 +264,42 @@ export function Inspector({
               <label className="block">
                 <span className="sr-only">Font family</span>
                 <select
-                  value={selectedBlock.fontFamily}
-                  onChange={(event) =>
-                    onUpdateStyle({
-                      fontFamily: event.target.value as FontKey,
-                    })
-                  }
+                  value={fontValue}
+                  onChange={(event) => chooseFont(event.target.value)}
                   className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
                 >
-                  {!FONT_LABELS[selectedBlock.fontFamily] ? (
-                    <option value={selectedBlock.fontFamily}>
+                  {!listed ? (
+                    <option value={fontValue}>
                       {getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)}
                     </option>
                   ) : null}
-                  {FONT_GROUPS.map((group) => (
-                    <optgroup key={group.category} label={group.category}>
+                  {families.length > 0 ? (
+                    <optgroup label="In this document">
+                      {families.map((font) => (
+                        <option key={font.key} value={`doc:${font.key}`}>
+                          {font.family}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  {LIBRARY.some((family) => family.files) ? (
+                    <optgroup label="Your fonts">
+                      {LIBRARY.filter((family) => family.files).map((family) => (
+                        <option key={family.id} value={family.id}>
+                          {family.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  <optgroup label="Included with Unfold">
+                    {LIBRARY.filter((family) => !family.files).map((family) => (
+                      <option key={family.id} value={family.id}>
+                        {family.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {DEVICE_GROUPS.map((group) => (
+                    <optgroup key={group.category} label={`${group.category} (this device)`}>
                       {group.fonts.map((entry) => (
                         <option key={entry.key} value={entry.key}>
                           {entry.label}
@@ -270,20 +328,36 @@ export function Inspector({
               </label>
             </div>
 
+            {activeFont ? (
+              <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
+                <span className="font-semibold text-ink">{activeFont.label}</span>
+                {". "}
+                {fontNote}
+              </p>
+            ) : null}
+            <button
+              type="button"
+              onClick={onAddFont}
+              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-ink underline underline-offset-2 hover:text-flame"
+            >
+              <Icon name="text.webp" size={16} />
+              Add a font file
+            </button>
+
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <ToggleButton
                 label="Bold"
                 pressed={selectedBlock.bold}
                 onClick={() => onUpdateStyle({ bold: !selectedBlock.bold })}
               >
-                <Bold className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="bold.webp" size={20} />
               </ToggleButton>
               <ToggleButton
                 label="Italic"
                 pressed={selectedBlock.italic}
                 onClick={() => onUpdateStyle({ italic: !selectedBlock.italic })}
               >
-                <Italic className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="italic.webp" size={20} />
               </ToggleButton>
               <span
                 aria-hidden="true"
@@ -291,18 +365,18 @@ export function Inspector({
               />
               {(
                 [
-                  ["left", "Align left", AlignLeft],
-                  ["center", "Align centre", AlignCenter],
-                  ["right", "Align right", AlignRight],
-                ] as Array<[BlockAlign, string, typeof AlignLeft]>
-              ).map(([align, label, Icon]) => (
+                  ["left", "Align left", "align-left.webp"],
+                  ["center", "Align centre", "align-center.webp"],
+                  ["right", "Align right", "align-right.webp"],
+                ] as Array<[BlockAlign, string, string]>
+              ).map(([align, label, picture]) => (
                 <ToggleButton
                   key={align}
                   label={label}
                   pressed={selectedBlock.align === align}
                   onClick={() => onUpdateStyle({ align })}
                 >
-                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name={picture} size={20} />
                 </ToggleButton>
               ))}
               <input
@@ -363,7 +437,7 @@ export function Inspector({
                 disabled={!selectedBlock.isNew && !selectedBlock.edited}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
               >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="reset.webp" size={18} />
                 {selectedBlock.isNew ? "Remove block" : "Reset"}
               </button>
               {!selectedBlock.isNew ? (
@@ -373,7 +447,7 @@ export function Inspector({
                   disabled={selectedBlock.text.length === 0}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-flame disabled:cursor-not-allowed disabled:opacity-35"
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name="trash.webp" size={18} />
                   Delete text
                 </button>
               ) : null}
@@ -381,7 +455,7 @@ export function Inspector({
           </div>
         ) : (
           <div className="mt-3 flex items-start gap-3 rounded-xl border border-dashed border-ink/15 bg-paper/60 p-3">
-            <Type className="mt-0.5 h-4 w-4 flex-none text-flame" aria-hidden="true" />
+            <Icon name="pencil.webp" size={22} />
             <p className="text-[13px] leading-5 text-soft">
               Click any paragraph or line on the page to edit it. Changed blocks
               are repainted in place; everything else stays exactly as it was.
@@ -486,7 +560,7 @@ export function Inspector({
             </>
           ) : (
             <>
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <Icon name="sparkles.webp" size={20} />
               Apply with AI
             </>
           )}
@@ -533,7 +607,7 @@ export function Inspector({
       <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
-            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="history.webp" size={20} />
             Version history
           </h2>
           <button

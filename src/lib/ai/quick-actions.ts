@@ -1,0 +1,9 @@
+/** One-tap edits offered in the editor's inspector and the homepage demo. */
+export const QUICK_ACTIONS = [
+  { label: "Polish", instruction: "Polish this text and fix any grammar mistakes." },
+  { label: "Shorten", instruction: "Make this shorter and tighter without losing key facts." },
+  { label: "Simplify", instruction: "Simplify this in plain language." },
+  { label: "Formal", instruction: "Make this more formal and professional." },
+  { label: "Friendly", instruction: "Make this friendlier and more conversational." },
+  { label: "Bullets", instruction: "Turn this into bullet points." },
+];

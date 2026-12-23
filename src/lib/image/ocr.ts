@@ -1,0 +1,326 @@
+"use client";
+
+/**
+ * Text recognition with Tesseract, served from this app (see
+ * scripts/vendor-assets.mjs) so no page image goes to a third party.
+ */
+import type { Worker } from "tesseract.js";
+import { findClusters, findLeaders, inkMap, type Box, type InkMap } from "./inkmap";
+
+export type OcrBox = Box;
+
+export type OcrWord = { text: string; confidence: number; box: OcrBox };
+
+export type OcrLine = {
+  text: string;
+  confidence: number;
+  box: OcrBox;
+  words: OcrWord[];
+  /** How far the baseline drops per pixel to the right: a tilted scan. */
+  slope: number;
+};
+
+export type Reading = {
+  lines: OcrLine[];
+  /** Rows of dot leaders, which are part of the picture and not the text. */
+  leaders: OcrBox[];
+};
+
+export async function createOcrWorker(onProgress?: (status: string, progress: number) => void): Promise<Worker> {
+  const { createWorker, OEM, PSM } = await import("tesseract.js");
+  const worker = await createWorker("eng", OEM.LSTM_ONLY, {
+    workerPath: "/vendor/tesseract/worker.min.js",
+    corePath: "/vendor/tesseract/core",
+    langPath: "/vendor/tesseract/lang",
+    logger: (message) => onProgress?.(message.status, message.progress),
+  });
+  // Pictures rarely say their resolution; without a figure Tesseract warns.
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, user_defined_dpi: "300" });
+  return worker;
+}
+
+const middle = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
+
+const boxOf = (words: OcrWord[]): OcrBox => ({
+  x0: Math.min(...words.map((word) => word.box.x0)),
+  y0: Math.min(...words.map((word) => word.box.y0)),
+  x1: Math.max(...words.map((word) => word.box.x1)),
+  y1: Math.max(...words.map((word) => word.box.y1)),
+});
+
+/**
+ * A name and its price at opposite ends of a row are two things to edit, so
+ * split a line wherever the gap is far wider than a space.
+ */
+function columns(words: OcrWord[]): OcrWord[][] {
+  const height = middle(words.map((word) => word.box.y1 - word.box.y0));
+  const parts: OcrWord[][] = [[words[0]]];
+  for (const word of words.slice(1)) {
+    const part = parts[parts.length - 1];
+    if (word.box.x0 - part[part.length - 1].box.x1 > height * 1.6) parts.push([word]);
+    else part.push(word);
+  }
+  return parts;
+}
+
+type Symbols = Array<{ text: string; bbox: OcrBox }>;
+
+/** The widest run of columns between `from` and `to` holding nothing but background. */
+function blankRun(pixels: ImageData, from: number, to: number): number {
+  const { data, width, height } = pixels;
+  // The top corner stands in for the background: lines are read with their box.
+  const paper = [data[0], data[1], data[2]];
+  let widest = 0;
+  let run = 0;
+  for (let x = Math.max(0, from); x < Math.min(width, to); x += 1) {
+    let blank = true;
+    for (let y = 0; y < height && blank; y += 1) {
+      const i = (y * width + x) * 4;
+      blank = Math.abs(data[i] - paper[0]) + Math.abs(data[i + 1] - paper[1]) + Math.abs(data[i + 2] - paper[2]) < 96;
+    }
+    run = blank ? run + 1 : 0;
+    widest = Math.max(widest, run);
+  }
+  return widest;
+}
+
+/**
+ * Small print is sometimes read with a space missing ("9to"). Where letters
+ * stand as far apart as this line's words do, they are two words. Recognition
+ * only places letters roughly, so the gap is checked in the picture itself.
+ */
+function parted(words: Array<OcrWord & { symbols: Symbols }>, line: OcrBox, image: HTMLCanvasElement): OcrWord[] {
+  const gaps = words.slice(1).map((word, i) => word.box.x0 - words[i].box.x1);
+  if (gaps.length === 0) return words;
+  const height = line.y1 - line.y0;
+  const wide = Math.max(middle(gaps) * 0.75, height * 0.2);
+  let pixels: ImageData | null = null;
+  const apart = (a: OcrBox, b: OcrBox) => {
+    if (b.x0 - a.x1 < wide) return false;
+    pixels ??= image
+      .getContext("2d", { willReadFrequently: true })!
+      .getImageData(line.x0 - 2, line.y0 - 2, line.x1 - line.x0 + 4, height + 4);
+    return blankRun(pixels, Math.round((a.x0 + a.x1) / 2) - line.x0 + 2, Math.round((b.x0 + b.x1) / 2) - line.x0 + 2) >= wide;
+  };
+  return words.flatMap(({ symbols, ...word }) => {
+    // Letters can only be told apart if they spell the word.
+    if (symbols.map((symbol) => symbol.text).join("") !== word.text) return [word];
+    const parts: Symbols[] = [[symbols[0]]];
+    for (const symbol of symbols.slice(1)) {
+      const part = parts[parts.length - 1];
+      if (apart(part[part.length - 1].bbox, symbol.bbox)) parts.push([symbol]);
+      else part.push(symbol);
+    }
+    if (parts.length === 1) return [word];
+    return parts.map((part) => ({
+      text: part.map((symbol) => symbol.text).join(""),
+      confidence: word.confidence,
+      box: boxOf(part.map((symbol) => ({ text: symbol.text, confidence: word.confidence, box: symbol.bbox }))),
+    }));
+  });
+}
+
+async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrLine[]> {
+  const { data } = await worker.recognize(image, {}, { blocks: true, text: false });
+  const lines: OcrLine[] = [];
+  for (const block of data.blocks ?? []) {
+    for (const group of block.paragraphs) {
+      for (const line of group.lines) {
+        const found = line.words
+          .map((word) => {
+            const box = word.bbox;
+            let text = word.text.trim();
+            // A lone "hyphen" as tall as it is wide is a middle dot.
+            if (text === "-" && box.x1 - box.x0 <= (box.y1 - box.y0) * 1.5) text = "·";
+            return { text, confidence: word.confidence, box, symbols: (word.symbols ?? []) as Symbols };
+          })
+          .filter((word) => word.text);
+        if (found.length === 0) continue;
+        const { x0, y0, x1, y1 } = line.baseline;
+        const slope = x1 > x0 ? (y1 - y0) / (x1 - x0) : 0;
+        for (const words of columns(parted(found, line.bbox, image))) {
+          const text = words.map((word) => word.text).join(" ");
+          const length = words.reduce((sum, word) => sum + word.text.length, 0);
+          const confidence = words.reduce((sum, word) => sum + word.confidence * word.text.length, 0) / length;
+          lines.push({ text, confidence, slope, words, box: boxOf(words) });
+        }
+      }
+    }
+  }
+  return lines;
+}
+
+const readable = (text: string) => text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+
+/** Specks and texture read as very unsure lines; those stay part of the picture. */
+function believable(line: OcrLine): boolean {
+  const letters = readable(line.text);
+  return letters > 0 && !(letters < 3 && line.confidence < 75) && line.confidence >= 50;
+}
+
+/** A copy of the picture with boxes filled in with the background around them. */
+function covered(image: HTMLCanvasElement, map: InkMap, boxes: OcrBox[], pad: (box: OcrBox) => number): HTMLCanvasElement {
+  const copy = document.createElement("canvas");
+  copy.width = image.width;
+  copy.height = image.height;
+  const context = copy.getContext("2d", { willReadFrequently: true })!;
+  context.drawImage(image, 0, 0);
+  for (const box of boxes) {
+    const by = pad(box);
+    const [r, g, b] = map.paper((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2);
+    context.fillStyle = `rgb(${r}, ${g}, ${b})`;
+    context.fillRect(box.x0 - by, box.y0 - by, box.x1 - box.x0 + by * 2, box.y1 - box.y0 + by * 2);
+  }
+  return copy;
+}
+
+/**
+ * The ink alone, black on white. Faint traces of paper grain are cleared, as
+ * they can turn "5.10" into "910".
+ */
+function inkCanvas(map: InkMap): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = map.width;
+  canvas.height = map.height;
+  const context = canvas.getContext("2d")!;
+  const image = context.createImageData(map.width, map.height);
+  for (let i = 0; i < map.ink.length; i += 1) {
+    const shade = map.ink[i] < 40 ? 255 : Math.min(255, (215 - map.ink[i]) * 1.45);
+    image.data[i * 4] = image.data[i * 4 + 1] = image.data[i * 4 + 2] = shade;
+    image.data[i * 4 + 3] = 255;
+  }
+  context.putImageData(image, 0, 0);
+  return canvas;
+}
+
+const overlaps = (a: OcrBox, b: OcrBox) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+
+const sameRow = (a: OcrBox, b: OcrBox) =>
+  Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) > Math.min(a.y1 - a.y0, b.y1 - b.y0) * 0.5;
+
+/**
+ * Read one word or short line on its own: the ink alone, with plenty of room
+ * around it, which recognition needs to make out small figures. Expects the
+ * worker to be set to read a single line.
+ */
+async function readAlone(worker: Worker, ink: HTMLCanvasElement, box: OcrBox, size = 40): Promise<OcrLine[]> {
+  const height = box.y1 - box.y0;
+  const margin = Math.round(height * 0.6);
+  const scale = Math.min(4, size / height);
+  const crop = document.createElement("canvas");
+  crop.width = Math.round((box.x1 - box.x0 + margin * 2) * scale);
+  crop.height = Math.round((height + margin * 2) * scale);
+  const context = crop.getContext("2d")!;
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, crop.width, crop.height);
+  const width = box.x1 - box.x0 + 4;
+  const at = (margin - 2) * scale;
+  context.drawImage(ink, box.x0 - 2, box.y0 - 2, width, height + 4, at, at, width * scale, (height + 4) * scale);
+
+  const back = (found: OcrBox): OcrBox => ({
+    x0: Math.round(box.x0 - margin + found.x0 / scale),
+    y0: Math.round(box.y0 - margin + found.y0 / scale),
+    x1: Math.round(box.x0 - margin + found.x1 / scale),
+    y1: Math.round(box.y0 - margin + found.y1 / scale),
+  });
+  return (await readLines(worker, crop)).map((line) => ({
+    ...line,
+    box: back(line.box),
+    words: line.words.map((word) => ({ ...word, box: back(word.box) })),
+  }));
+}
+
+/** Among leftovers are icons and stray edges, so these have to be surer than the rest. */
+function certain(line: OcrLine): boolean {
+  const characters = readable(line.text);
+  // A lone letter here is nearly always an icon, a sliver or grain; a digit may be a quantity.
+  if (characters === 1 && !/\p{N}/u.test(line.text)) return false;
+  if (characters === 0 || line.confidence < (characters < 3 ? 85 : 70)) return false;
+  return !line.words.some((word) => word.confidence < 50);
+}
+
+/** An odd size can garble small figures, so an unsure reading gets two more tries. */
+async function readLeftover(worker: Worker, ink: HTMLCanvasElement, box: OcrBox): Promise<OcrLine[]> {
+  for (const size of [40, 32, 28]) {
+    const found = (await readAlone(worker, ink, box, size)).filter(certain);
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
+/** The shadow along an edge has a different background to either side of it; a word doesn't. */
+function onAnEdge(pixels: ImageData, box: OcrBox): boolean {
+  const gap = Math.max(3, Math.round((box.y1 - box.y0) * 0.25));
+  const at = (x: number, y: number, c: number) => pixels.data[(y * pixels.width + x) * 4 + c];
+  const differences = [0.25, 0.5, 0.75].map((share) => {
+    const y = Math.round(box.y0 + (box.y1 - box.y0 - 1) * share);
+    const left = Math.max(0, box.x0 - gap);
+    const right = Math.min(pixels.width - 1, box.x1 + gap);
+    return [0, 1, 2].reduce((sum, c) => sum + Math.abs(at(left, y, c) - at(right, y, c)), 0);
+  });
+  return differences.sort((a, b) => a - b)[1] > 80;
+}
+
+/**
+ * A short word gives recognition little to go on. A closer look at each one
+ * on its own catches misreadings such as "1" for "11".
+ */
+async function lookAgain(worker: Worker, ink: HTMLCanvasElement, lines: OcrLine[]): Promise<void> {
+  const short = lines.filter((line) => line.words.length === 1 && [...line.text].length <= 4).slice(0, 24);
+  for (const line of short) {
+    const found = await readAlone(worker, ink, line.box);
+    if (found.length !== 1 || found[0].words.length !== 1) continue;
+    const [second] = found;
+    // Taken only when clearly right: more of the word, or far surer.
+    const more = readable(second.text) > readable(line.text);
+    if (second.confidence < 85 || second.confidence < line.confidence + (more ? -5 : 10)) continue;
+    line.text = second.text;
+    line.confidence = second.confidence;
+    line.words = [{ ...line.words[0], text: second.text }];
+  }
+}
+
+/** The lines of text in a picture, with word boxes in its pixels. */
+export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): Promise<Reading> {
+  const pixelsOf = (canvas: HTMLCanvasElement) =>
+    canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
+  const map = inkMap(pixelsOf(image));
+  const { marks, runs } = findLeaders(map);
+  const clean = marks.length > 0 ? covered(image, map, marks, () => 2) : image;
+  const lines = (await readLines(worker, clean)).filter(believable);
+  const fromPage = [...lines];
+
+  // Reading a whole page can pass over things that stand alone, such as a
+  // column of prices or faint timestamps. Cover what was found and read each
+  // thing that is left.
+  const rest = covered(clean, map, lines.map((line) => line.box), (box) => Math.max(3, (box.y1 - box.y0) * 0.15));
+  const restPixels = pixelsOf(rest);
+  const left = inkMap(restPixels);
+  const leftover = inkCanvas(left);
+  const { PSM } = await import("tesseract.js");
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE });
+  for (const cluster of findClusters(left)) {
+    if (onAnEdge(restPixels, cluster)) continue;
+    const read = await readLeftover(worker, leftover, cluster);
+    // A letter picked out of a button's outline or a shadow is not a word.
+    const spanned = read.reduce((sum, line) => sum + (line.box.x1 - line.box.x0), 0);
+    const tall = read.every((line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * 0.5);
+    if (spanned < (cluster.x1 - cluster.x0) * 0.6 || !tall) continue;
+    for (const line of read) {
+      if (lines.some((other) => overlaps(other.box, line.box))) continue;
+      // Keep reading order: after what is left of it on the row, else before
+      // what is right of it or further down.
+      let at = -1;
+      lines.forEach((other, index) => {
+        if (sameRow(other.box, line.box) && other.box.x0 < line.box.x0) at = index + 1;
+      });
+      if (at < 0) at = lines.findIndex((other) => sameRow(other.box, line.box) || other.box.y0 > line.box.y1);
+      lines.splice(at < 0 ? lines.length : at, 0, line);
+    }
+  }
+  if (fromPage.length > 0) {
+    await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);
+  }
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+  return { lines, leaders: runs };
+}

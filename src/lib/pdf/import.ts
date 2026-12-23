@@ -1,10 +1,21 @@
 "use client";
 
-import { clamp, cleanFontName, newId, resolveFontKey } from "@/lib/format";
+import { clamp, newId, resolveFontKey, resolveFontRequest } from "@/lib/format";
+import { FontCollector, registerDocumentFonts, type DocumentFont } from "@/lib/fonts/document";
+import { libraryCssName } from "@/lib/fonts/library";
+import { resolveFont } from "@/lib/fonts/resolve";
+import { readPicture } from "@/lib/image/import";
+import { createOcrWorker } from "@/lib/image/ocr";
+import {
+  groupParagraphs,
+  joinParagraphLines,
+  weightedMedianSize,
+  type ParagraphDraft,
+  type RawLine,
+} from "@/lib/pdf/paragraphs";
 import type {
   BlockAlign,
   BlockStyle,
-  FontKey,
   PageState,
   TextBlock,
 } from "@/lib/types";
@@ -22,7 +33,7 @@ type ViewportLike = {
 type PdfPageLike = {
   getViewport(params: { scale: number }): ViewportLike;
   getTextContent(): Promise<unknown>;
-  render(params: { canvas: HTMLCanvasElement; viewport: ViewportLike }): {
+  render(params: { canvas: HTMLCanvasElement; viewport: ViewportLike; background?: string }): {
     promise: Promise<void>;
   };
   cleanup(): void;
@@ -52,38 +63,24 @@ type TextContentLike = {
   styles?: Record<string, { fontFamily?: string }>;
 };
 
-type RawLine = {
-  raw: string;
-  x: number;
-  y: number;
-  height: number;
-  fontSize: number;
-  fontFamily: FontKey;
-  fontName?: string;
-  bold: boolean;
-  italic: boolean;
-  align: BlockAlign;
-  endX: number;
-  cy: number;
-};
-
-type ParagraphDraft = {
-  lines: RawLine[];
-  align: BlockAlign;
-};
-
 export type AnalyzedPdf = {
   pages: PageState[];
   images: Record<number, string>;
+  /** The fonts the PDF uses, registered and ready to type with. */
+  fonts: DocumentFont[];
+  /** Pages with no text layer that were read as pictures. */
+  scannedPages: number;
+  /** Such pages that couldn't be read: past the limit, or recognition failed. */
+  unreadScans: number;
 };
+
+/** Reading a scanned page takes a few seconds, so only so many are read. */
+const MAX_SCANNED_PAGES = 20;
 
 const RENDER_SCALE = 2;
 const MAX_RENDER_EDGE = 3200;
 const WHITE = "#ffffff";
 const FALLBACK_INK = "#17211c";
-const BULLET_START = /^\s*(?:[•▪◦‣·●○]|[-–—]\s|\d{1,2}[.)]\s)/;
-const PAGE_NUMBER_ONLY = /^(?:page\s*)?\d{1,3}(?:\s*(?:of|\/)\s*\d{1,3})?$/i;
-
 let pdfjsPromise: Promise<PdfJs> | null = null;
 
 async function loadPdfjs(): Promise<PdfJs> {
@@ -117,6 +114,83 @@ function friendlyPdfError(error: unknown): Error {
   return error instanceof Error ? error : new Error("The PDF couldn’t be opened.");
 }
 
+let systemFonts: Promise<boolean> | undefined;
+
+/**
+ * For a Times or Courier that a PDF names but doesn't carry, pdf.js uses the
+ * device's copy, and misplaces the letters when there is none (Android, most
+ * Linux). Only then should it use the stand-ins in /vendor/pdfjs instead.
+ */
+function hasSystemFonts(): Promise<boolean> {
+  systemFonts ??= Promise.all(
+    ["Times New Roman", "Courier New"].map((name) => new FontFace("unfold-probe", `local("${name}")`).load()),
+  ).then(
+    () => true,
+    () => false,
+  );
+  return systemFonts;
+}
+
+/**
+ * With its stand-ins in use, pdf.js can't say which fonts the file held, so
+ * read that from the file. Null when pdf.js's own report can be trusted.
+ */
+async function carriedFonts(data: ArrayBuffer): Promise<Set<string> | null> {
+  if (await hasSystemFonts()) return null;
+  try {
+    const { PDFDict, PDFDocument, PDFName } = await import("pdf-lib");
+    const pdf = await PDFDocument.load(data.slice(0), { ignoreEncryption: true, updateMetadata: false });
+    const names = new Set<string>();
+    const add = (name: unknown) => {
+      if (name instanceof PDFName) names.add(name.decodeText());
+    };
+    const holdsFile = (dict: unknown) =>
+      dict instanceof PDFDict && ["FontFile", "FontFile2", "FontFile3"].some((key) => dict.has(PDFName.of(key)));
+    for (const [, object] of pdf.context.enumerateIndirectObjects()) {
+      if (!(object instanceof PDFDict)) continue;
+      const descriptor = object.lookup(PDFName.of("FontDescriptor"));
+      if (holdsFile(object)) add(object.lookup(PDFName.of("FontName")));
+      else if (descriptor instanceof PDFDict && holdsFile(descriptor)) {
+        add(object.lookup(PDFName.of("BaseFont")));
+        add(descriptor.lookup(PDFName.of("FontName")));
+      }
+    }
+    return names;
+  } catch {
+    return null; // a file pdf-lib can't parse
+  }
+}
+
+/**
+ * The font files of some fonts, as the PDF holds them: pdf.js rewrites them
+ * and drops their own character maps.
+ */
+async function fontPrograms(data: ArrayBuffer, names: Set<string>): Promise<Map<string, Uint8Array>> {
+  const programs = new Map<string, Uint8Array>();
+  if (names.size === 0) return programs;
+  try {
+    const { decodePDFRawStream, PDFDict, PDFDocument, PDFName, PDFRawStream } = await import("pdf-lib");
+    const pdf = await PDFDocument.load(data.slice(0), { ignoreEncryption: true, updateMetadata: false });
+    const text = (name: unknown) => (name instanceof PDFName ? name.decodeText() : "");
+    for (const [, object] of pdf.context.enumerateIndirectObjects()) {
+      if (!(object instanceof PDFDict)) continue;
+      const descriptor = object.lookup(PDFName.of("FontDescriptor"));
+      if (!(descriptor instanceof PDFDict)) continue;
+      const known = [text(object.lookup(PDFName.of("BaseFont"))), text(descriptor.lookup(PDFName.of("FontName")))];
+      const wanted = known.filter((name) => names.has(name));
+      if (wanted.length === 0) continue;
+      // TrueType outlines, or OpenType; both keep their character map.
+      const file = descriptor.lookup(PDFName.of("FontFile2")) ?? descriptor.lookup(PDFName.of("FontFile3"));
+      if (!(file instanceof PDFRawStream)) continue;
+      const bytes = decodePDFRawStream(file).decode();
+      for (const name of wanted) programs.set(name, bytes);
+    }
+  } catch {
+    // A file pdf-lib can't parse; the letters pages showed still work.
+  }
+  return programs;
+}
+
 async function openDocument(
   pdfjs: PdfJs,
   data: ArrayBuffer,
@@ -125,6 +199,10 @@ async function openDocument(
     // pdf.js transfers its input buffer to its worker, so always hand it a copy.
     data: new Uint8Array(data.slice(0)),
     disableWorkerRendering: true,
+    // Keep each font's name, glyph map and file, so edits can reuse them.
+    fontExtraProperties: true,
+    standardFontDataUrl: "/vendor/pdfjs/",
+    useSystemFonts: await hasSystemFonts(),
   });
 
   try {
@@ -189,21 +267,6 @@ async function renderPageCanvas(
   return { canvas, renderViewport };
 }
 
-function inferFamily(fontFamily: string, fontName?: string): FontKey {
-  return resolveFontKey(fontFamily, fontName);
-}
-
-function inferStyle(
-  fontFamily: string,
-  fontName: string,
-): { bold: boolean; italic: boolean } {
-  const descriptor = `${fontFamily} ${fontName}`.toLowerCase();
-  return {
-    bold: /bold|black|heavy|semibold|semi-bold|demi|extrabold|ultrabold/.test(descriptor),
-    italic: /italic|oblique/.test(descriptor),
-  };
-}
-
 function detectAlign(line: RawLine, pageWidth: number): BlockAlign {
   const center = line.x + (line.endX - line.x) / 2;
   const nearCenter = Math.abs(center - pageWidth / 2) < pageWidth * 0.035;
@@ -213,10 +276,16 @@ function detectAlign(line: RawLine, pageWidth: number): BlockAlign {
   return "left";
 }
 
+/** A bullet or a symbol, which often comes from a different font to its line. */
+function isMark(value: string): boolean {
+  return value.trim().length <= 3 && !/[\p{L}\p{N}]/u.test(value);
+}
+
 function buildLines(
   pdfjs: PdfJs,
   textContent: TextContentLike,
   viewport: ViewportLike,
+  collector: FontCollector,
 ): RawLine[] {
   const rawLines: RawLine[] = [];
 
@@ -232,8 +301,6 @@ function buildLines(
     }
     if (item.str.replace(/\s/g, "").length === 0) continue;
 
-    const style = textContent.styles?.[item.fontName ?? ""] ?? {};
-    const fontFamily = style.fontFamily ?? "";
     const tx = pdfjs.Util.transform(viewport.transform, item.transform) as number[];
     const fontSize =
       Math.hypot(Number(tx[2]) || 0, Number(tx[3]) || 0) ||
@@ -241,9 +308,14 @@ function buildLines(
       11;
     if (!Number.isFinite(fontSize) || fontSize <= 0.5) continue;
 
-    const family = inferFamily(fontFamily, item.fontName);
-    const originalFontName = cleanFontName(fontFamily || item.fontName || "");
-    const { bold, italic } = inferStyle(fontFamily, item.fontName ?? "");
+    const docFont = item.fontName ? collector.keyFor(item.fontName) : undefined;
+    const info = docFont ? collector.info(docFont) : null;
+    const family = info
+      ? resolveFontRequest(info.family).fontFamily
+      : resolveFontKey(textContent.styles?.[item.fontName ?? ""]?.fontFamily);
+    const fontName = info?.family;
+    const bold = info?.bold ?? false;
+    const italic = info?.italic ?? false;
     const x = clamp(Number(tx[4]) || 0, -80, viewport.width + 80);
     const baseline = Number(tx[5]) || 0;
     const y = clamp(baseline - fontSize, 0, Math.max(0, viewport.height - fontSize * 0.5));
@@ -257,7 +329,8 @@ function buildLines(
       if (Math.abs(cy - line.cy) > Math.max(1.2, Math.min(fontSize, line.fontSize) * 0.35)) {
         continue;
       }
-      if (line.fontFamily !== family || line.bold !== bold || line.italic !== italic) {
+      const sameStyle = line.fontFamily === family && line.bold === bold && line.italic === italic;
+      if (!sameStyle && !isMark(text) && !isMark(line.raw)) {
         continue;
       }
       if (Math.abs(line.fontSize - fontSize) > Math.max(0.8, fontSize * 0.14)) {
@@ -276,7 +349,12 @@ function buildLines(
         gap > Math.max(0.9, fontSize * 0.12) &&
         !/\s$/.test(line.raw) &&
         !/^\s/.test(text);
+      // A line that so far was only a bullet takes the font of the words after it.
+      if (isMark(line.raw) && !isMark(text)) {
+        Object.assign(line, { fontFamily: family, fontName, docFont, bold, italic });
+      }
       line.raw = `${line.raw}${needsSpace ? " " : ""}${text}`;
+      line.pieces?.push({ text, width });
       line.endX = Math.max(line.endX, x + width);
       line.y = Math.min(line.y, y);
       line.height = Math.max(line.height, fontSize);
@@ -289,7 +367,9 @@ function buildLines(
         height: fontSize,
         fontSize,
         fontFamily: family,
-        fontName: originalFontName || undefined,
+        fontName,
+        docFont,
+        pieces: [{ text, width }],
         bold,
         italic,
         align: "left",
@@ -307,89 +387,6 @@ function buildLines(
       return { ...next, align: detectAlign({ ...next, endX: line.x + width }, viewport.width) };
     })
     .filter((line) => line.raw.length > 0);
-}
-
-function weightedMedianSize(lines: RawLine[]): number {
-  const entries = lines
-    .map((line) => ({ value: line.fontSize, weight: Math.max(1, line.raw.length) }))
-    .sort((a, b) => a.value - b.value);
-  if (entries.length === 0) return 11;
-  const total = entries.reduce((sum, entry) => sum + entry.weight, 0);
-  let running = 0;
-  for (const entry of entries) {
-    running += entry.weight;
-    if (running >= total / 2) return entry.value;
-  }
-  return entries[entries.length - 1].value;
-}
-
-function canJoinParagraph(
-  draft: ParagraphDraft,
-  line: RawLine,
-  bodySize: number,
-): boolean {
-  const last = draft.lines[draft.lines.length - 1];
-  if (!last) return false;
-  if (line.align !== last.align) return false;
-  if (
-    line.fontFamily !== last.fontFamily ||
-    line.bold !== last.bold ||
-    line.italic !== last.italic
-  ) {
-    return false;
-  }
-
-  const size = last.fontSize;
-  if (Math.abs(line.fontSize - size) > Math.max(0.7, size * 0.09)) return false;
-  if (BULLET_START.test(line.raw)) return false;
-  if (PAGE_NUMBER_ONLY.test(last.raw) || PAGE_NUMBER_ONLY.test(line.raw)) return false;
-
-  const gap = line.y - (last.y + last.height);
-  if (gap < -size * 0.35) return false;
-
-  const heading = size > bodySize * 1.18;
-  const maxGap = heading ? size * 0.45 : size * 0.62;
-  if (gap > maxGap) return false;
-
-  if (line.align === "center") {
-    const lastCenter = last.x + (last.endX - last.x) / 2;
-    const lineCenter = line.x + (line.endX - line.x) / 2;
-    return Math.abs(lineCenter - lastCenter) <= Math.max(5, size * 1.1);
-  }
-
-  const tolerance = Math.max(3, size * (heading ? 3 : 1.2));
-  return Math.abs(line.x - last.x) <= tolerance;
-}
-
-function groupParagraphs(lines: RawLine[], bodySize: number): ParagraphDraft[] {
-  const drafts: ParagraphDraft[] = [];
-  for (const line of lines) {
-    const previous = drafts[drafts.length - 1];
-    if (previous && canJoinParagraph(previous, line, bodySize)) {
-      previous.lines.push(line);
-    } else {
-      drafts.push({ lines: [line], align: line.align });
-    }
-  }
-  return drafts;
-}
-
-function joinParagraphLines(lines: RawLine[]): string {
-  let text = "";
-  for (const line of lines) {
-    const piece = line.raw.trim();
-    if (!piece) continue;
-    if (!text) {
-      text = piece;
-      continue;
-    }
-    if (/[-‐‑]$/.test(text) && /^[a-zà-ÿ]/.test(piece)) {
-      text = `${text.slice(0, -1)}${piece}`;
-    } else {
-      text = `${text} ${piece}`;
-    }
-  }
-  return text.replace(/\s+/g, " ").trim();
 }
 
 type Rgb = { r: number; g: number; b: number };
@@ -460,8 +457,9 @@ function sampleBlockColors(
   const top = clamp(y1 + pad, 0, canvasHeight - 1);
   const bottom = clamp(y2 - pad, top, canvasHeight - 1);
 
-  const columns = 14;
-  const rows = 9;
+  // Dense enough that thin strokes aren't stepped over.
+  const columns = clamp(right - left, 14, 160);
+  const rows = clamp(bottom - top, 9, 60);
   const samples: Rgb[] = [];
   const border: Rgb[] = [];
   for (let row = 0; row < rows; row += 1) {
@@ -513,6 +511,7 @@ function blocksFromParagraphs(
   canvasWidth: number,
   canvasHeight: number,
   renderScale: number,
+  printed: PrintedWidths,
 ): TextBlock[] {
   void pageWidth;
   const blocks: TextBlock[] = [];
@@ -541,6 +540,7 @@ function blocksFromParagraphs(
       fontSize: Math.round(first.fontSize * 100) / 100,
       fontFamily: first.fontFamily,
       fontName: first.fontName,
+      docFont: first.docFont,
       bold: first.bold,
       italic: first.italic,
       color: FALLBACK_INK,
@@ -555,8 +555,14 @@ function blocksFromParagraphs(
       renderScale,
     );
 
+    const id = newId("blk");
+    // Justified text spreads its words, so its widths say nothing about tracking.
+    const justified =
+      lines.length > 2 && lines.slice(0, -1).every((line) => Math.abs(line.endX - right) < 1.5);
+    if (!justified) printed.set(id, lines.flatMap((line) => line.pieces ?? []));
+
     blocks.push({
-      id: newId("blk"),
+      id,
       text,
       originalText: text,
       x: Math.round(left * 100) / 100,
@@ -566,6 +572,12 @@ function blocksFromParagraphs(
       background: colors.background,
       isNew: false,
       edited: false,
+      lines: lines.map((line) => ({
+        text: line.raw,
+        x: Math.round(line.x * 100) / 100,
+        baseline: Math.round((line.y + line.height) * 100) / 100,
+        width: Math.round((line.endX - line.x) * 100) / 100,
+      })),
       original: { ...style, color: colors.color },
       ...style,
       color: colors.color,
@@ -575,18 +587,74 @@ function blocksFromParagraphs(
   return blocks;
 }
 
+type PrintedWidths = Map<string, Array<{ text: string; width: number }>>;
+
+/**
+ * Where a heading was tracked out, measure by how much, so retyped text keeps
+ * the same width as the original.
+ */
+async function measureSpacing(pages: PageState[], printed: PrintedWidths, fonts: DocumentFont[]): Promise<void> {
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return;
+  for (const page of pages) {
+    for (const block of page.blocks) {
+      const pieces = printed.get(block.id);
+      if (!pieces || block.ocr) continue;
+      const font = resolveFont(block, block.originalText, fonts);
+      if (font.origin !== "embedded" && font.origin !== "library") continue;
+      const style = `${font.italic ? "italic " : ""}${font.weight} 100px`;
+      const primary = font.faces[0];
+      try {
+        await document.fonts.load(
+          `${style} ${primary.type === "library" ? `"${libraryCssName(primary.family)}"` : font.css}`,
+          block.originalText,
+        );
+      } catch {
+        continue;
+      }
+      context.font = `${style} ${font.css}`;
+      let natural = 0;
+      let actual = 0;
+      let letters = 0;
+      for (const piece of pieces) {
+        natural += (context.measureText(piece.text).width * block.fontSize) / 100;
+        actual += piece.width;
+        letters += [...piece.text].length;
+      }
+      if (natural <= 0 || letters === 0 || Math.abs(actual / natural - 1) < 0.015) continue;
+      const spacing = (actual - natural) / letters / block.fontSize;
+      if (spacing < -0.06 || spacing > 0.4) continue;
+      const value = Math.round(spacing * 1000) / 1000;
+      block.letterSpacing = value;
+      if (block.original) block.original.letterSpacing = value;
+    }
+  }
+}
+
+/** Whether there is anything on a page worth running text recognition on. */
+function hasInk(pixels: Uint8ClampedArray): boolean {
+  let marked = 0;
+  for (let i = 0; i < pixels.length; i += 16) {
+    if (pixels[i] + pixels[i + 1] + pixels[i + 2] < 600) marked += 1;
+  }
+  return marked > (pixels.length / 16) * 0.001;
+}
+
 async function analyzePage(
   pdfjs: PdfJs,
   page: PdfPageLike,
-): Promise<{ width: number; height: number; blocks: TextBlock[]; image: string }> {
+  collector: FontCollector,
+  printed: PrintedWidths,
+): Promise<{ width: number; height: number; blocks: TextBlock[]; image: string; scanned: boolean }> {
   const viewport = page.getViewport({ scale: 1 });
   const { canvas, renderViewport } = await renderPageCanvas(page, viewport);
   const context = canvas.getContext("2d");
   if (!context) throw new Error("The PDF page couldn’t be read.");
 
+  await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText });
   const textContent = (await page.getTextContent()) as unknown as TextContentLike;
   const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  const lines = buildLines(pdfjs, textContent, viewport);
+  const lines = buildLines(pdfjs, textContent, viewport, collector);
   const bodyLines = lines.filter(
     (line) => line.align === "left" && line.raw.length >= 25,
   );
@@ -600,6 +668,7 @@ async function analyzePage(
     canvas.width,
     canvas.height,
     renderScale,
+    printed,
   );
 
   const image = canvas.toDataURL("image/jpeg", 0.9);
@@ -608,16 +677,56 @@ async function analyzePage(
     height: Math.round(viewport.height * 100) / 100,
     blocks,
     image,
+    scanned: lines.length === 0 && hasInk(pixels),
   };
+}
+
+/** A scanned page at a resolution fit for recognition and export. */
+async function drawScan(page: PdfPageLike): Promise<HTMLCanvasElement> {
+  const viewport = page.getViewport({ scale: 1 });
+  const scale = clamp(3000 / Math.max(viewport.width, viewport.height), 1, 3);
+  const renderViewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(renderViewport.width);
+  canvas.height = Math.ceil(renderViewport.height);
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("Your browser couldn’t create a canvas to draw this PDF.");
+  context.fillStyle = WHITE;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvas, viewport: renderViewport }).promise;
+  return canvas;
+}
+
+async function readScannedPage(
+  page: PdfPageLike,
+  worker: Awaited<ReturnType<typeof createOcrWorker>>,
+  onProgress: (fraction: number, label: string) => void,
+): Promise<TextBlock[]> {
+  const canvas = await drawScan(page);
+  const blocks = await readPicture(worker, canvas, page.getViewport({ scale: 1 }).width / canvas.width, onProgress);
+  return blocks.slice(0, 400);
+}
+
+export async function renderScanPage(data: ArrayBuffer, pageIndex: number): Promise<HTMLCanvasElement> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    return await drawScan(await opened.document.getPage(pageIndex + 1));
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
 }
 
 export async function analyzePdf(
   data: ArrayBuffer,
   onProgress?: (percent: number, label: string) => void,
+  /** Pass false when only the pages are needed, not the words on scans. */
+  { readScans = true }: { readScans?: boolean } = {},
 ): Promise<AnalyzedPdf> {
   const pdfjs = await loadPdfjs();
   const opened = await openDocument(pdfjs, data);
   const document = opened.document;
+  let worker: Awaited<ReturnType<typeof createOcrWorker>> | null = null;
 
   try {
     const total = document.numPages;
@@ -630,14 +739,17 @@ export async function analyzePdf(
 
     const pages: PageState[] = [];
     const images: Record<number, string> = {};
+    const collector = new FontCollector(await carriedFonts(data));
+    const printed: PrintedWidths = new Map();
+    const scans: number[] = [];
 
     for (let index = 0; index < total; index += 1) {
       onProgress?.(
-        Math.round((index / total) * 96) + 2,
+        Math.round((index / total) * 60) + 2,
         `Reading page ${index + 1} of ${total}…`,
       );
       const page = await document.getPage(index + 1);
-      const analyzed = await analyzePage(pdfjs, page);
+      const analyzed = await analyzePage(pdfjs, page, collector, printed);
       pages.push({
         id: newId("page"),
         sourcePageIndex: index,
@@ -647,13 +759,41 @@ export async function analyzePdf(
         blocks: analyzed.blocks,
       });
       images[index] = analyzed.image;
+      if (analyzed.scanned) scans.push(index);
       page.cleanup();
       await yieldToBrowser();
     }
 
+    // Pages with no text layer are pictures of text, so read them.
+    const wanted = readScans ? scans.slice(0, MAX_SCANNED_PAGES) : [];
+    let scannedPages = 0;
+    let unreadScans = scans.length - wanted.length;
+    for (const [position, index] of wanted.entries()) {
+      const label = `Page ${index + 1} is a scan`;
+      const step = (fraction: number, detail: string) =>
+        onProgress?.(62 + Math.round(((position + fraction) / wanted.length) * 32), `${label}. ${detail}`);
+      try {
+        step(0, "Starting text recognition…");
+        worker ??= await createOcrWorker();
+        const page = await document.getPage(index + 1);
+        pages[index].blocks = await readScannedPage(page, worker, step);
+        if (pages[index].blocks.length > 0) scannedPages += 1;
+        page.cleanup();
+      } catch (error) {
+        console.error("[unfold] reading a scanned page failed", error);
+        unreadScans += wanted.length - position;
+        break; // the document still opens; its scans just aren't editable
+      }
+    }
+
+    onProgress?.(96, "Preparing the fonts…");
+    const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
+    await measureSpacing(pages, printed, fonts);
+
     onProgress?.(100, "Wrapping this into your workspace…");
-    return { pages, images };
+    return { pages, images, fonts, scannedPages, unreadScans };
   } finally {
+    await worker?.terminate();
     // Cleanup must never mask the real result of the import.
     try {
       await opened.destroy();
@@ -663,16 +803,62 @@ export async function analyzePdf(
   }
 }
 
+/** The first `limit` pages as JPEGs whose longer side is `edge` pixels. */
+export async function drawPageImages(data: ArrayBuffer, limit: number, edge: number): Promise<{ images: Blob[]; pages: number }> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    const images: Blob[] = [];
+    const pages = opened.document.numPages;
+    for (let number = 1; number <= Math.min(pages, limit); number += 1) {
+      const page = await opened.document.getPage(number);
+      const { width, height } = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: edge / Math.max(width, height, 1) });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      await page.render({ canvas, viewport }).promise;
+      const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+      if (!image) throw new Error("Your browser couldn’t draw that page.");
+      images.push(image);
+      page.cleanup();
+      await yieldToBrowser();
+    }
+    return { images, pages };
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
+}
+
+/** Draws a PDF's first page at `scale` pixels per point, on `background`. */
+export async function drawFirstPage(data: ArrayBuffer, scale: number, background: string): Promise<HTMLCanvasElement> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    const page = await opened.document.getPage(1);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    // pdf.js would ask for an opaque canvas, and whoever asks first decides.
+    canvas.getContext("2d");
+    await page.render({ canvas, viewport, background }).promise;
+    return canvas;
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
+}
+
 /**
- * Re-render selected original pages as JPEG data URLs. Used when a saved
- * workspace document is reopened; the editable page state lives in Postgres,
- * while page pixels are regenerated from the stored PDF on demand.
+ * Re-render selected original pages as JPEG data URLs and read their fonts.
+ * Used when a saved workspace document is reopened; the editable page state
+ * lives in Postgres, while pixels and fonts come from the stored PDF.
  */
 export async function renderPdfPages(
   data: ArrayBuffer,
   pageIndices: number[],
   onProgress?: (percent: number, label: string) => void,
-): Promise<Record<number, string>> {
+): Promise<{ images: Record<number, string>; fonts: DocumentFont[] }> {
   const pdfjs = await loadPdfjs();
   const opened = await openDocument(pdfjs, data);
   const document = opened.document;
@@ -685,6 +871,7 @@ export async function renderPdfPages(
       )
       .sort((a, b) => a - b);
     const images: Record<number, string> = {};
+    const collector = new FontCollector(await carriedFonts(data));
 
     for (let position = 0; position < unique.length; position += 1) {
       const index = unique[position];
@@ -695,13 +882,15 @@ export async function renderPdfPages(
       const page = await document.getPage(index + 1);
       const viewport = page.getViewport({ scale: 1 });
       const { canvas } = await renderPageCanvas(page, viewport);
+      await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText });
       images[index] = canvas.toDataURL("image/jpeg", 0.9);
       page.cleanup();
       await yieldToBrowser();
     }
 
+    const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
     onProgress?.(100, "Ready");
-    return images;
+    return { images, fonts };
   } finally {
     try {
       await opened.destroy();

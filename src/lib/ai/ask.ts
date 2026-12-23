@@ -46,7 +46,7 @@ const replySchema = z.object({
     .default([]),
 });
 
-const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF, working only from the block ids and text supplied.
+const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF or a picture, working only from the block ids, text, and styles supplied.
 
 Return ONLY valid JSON in this exact shape:
 {"summary":"one short sentence describing what changed","edits":[{"id":"the exact block id","text":"replacement text","style":{"fontFamily":"georgia","bold":true}}]}
@@ -55,7 +55,9 @@ Rules:
 - Include only blocks that actually change. Never invent or guess block ids.
 - Return plain text only in "text" — no markdown, HTML, or quotation marks around the value.
 - Keep every fact, name, number, date, and unit unchanged unless the instruction explicitly asks to change it.
-- A block is one visual paragraph, heading, or line of the document. Keep replacements close to the original length unless the instruction asks to shorten or expand.
+- A block is one visual paragraph, heading, or line of the document. Keep replacements close to the original length unless the instruction asks to shorten or expand: the new text is set in the same font, in the same space.
+- "font" says what each block is set in. Leave fonts alone unless the instruction asks for a change. To match another block, put that block's family name in style.fontName.
+- Some documents are pictures read by text recognition, so a word may be misread. Correct obvious misreadings inside blocks you are changing anyway.
 - Match the language of the original unless asked to translate.
 - Turn line breaks into spaces inside a paragraph. Bullet lists may use "• " at the start of each line.
 - You may change typography with a "style" object. Use fontFamily values from the catalog when the instruction names a font (for example "georgia", "calibri", "times-new-roman", "courier-new", "playfair-display", "jetbrains-mono"); for a font outside the catalog, use a slugified fontFamily and put the original name in style.fontName. Style may also set fontSize, bold, italic, color, align, and lineHeight.
@@ -160,6 +162,7 @@ async function askModelForBatch(
       fontSize: block.fontSize,
       fontFamily: block.fontFamily,
       fontName: block.fontName,
+      font: block.font,
       bold: block.bold,
       italic: block.italic,
       color: block.color,

@@ -9,6 +9,10 @@ import {
 } from "drizzle-orm/pg-core";
 import type { PageState } from "@/lib/types";
 
+// Row level security with no policies: the app connects as the owner of these
+// tables, which it does not restrict, while other roles see no rows. On Supabase
+// that keeps documents out of reach of the Data API's public key.
+
 export const projects = pgTable(
   "projects",
   {
@@ -27,7 +31,7 @@ export const projects = pgTable(
       .defaultNow(),
   },
   (table) => [index("projects_workspace_updated_idx").on(table.workspaceId, table.updatedAt)],
-);
+).enableRLS();
 
 export const projectFiles = pgTable("project_files", {
   projectId: uuid("project_id")
@@ -36,7 +40,7 @@ export const projectFiles = pgTable("project_files", {
   mimeType: text("mime_type").notNull().default("application/pdf"),
   data: text("data").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+}).enableRLS();
 
 export const revisions = pgTable(
   "revisions",
@@ -52,4 +56,4 @@ export const revisions = pgTable(
       .defaultNow(),
   },
   (table) => [index("revisions_project_created_idx").on(table.projectId, table.createdAt)],
-);
+).enableRLS();

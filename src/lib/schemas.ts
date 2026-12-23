@@ -1,12 +1,15 @@
 import { z } from "zod";
-import { MAX_FILE_BYTES, MAX_PAGES } from "@/lib/types";
+import { MAX_FILE_BYTES, MAX_PAGES, SOURCE_TYPES } from "@/lib/types";
 
 const rgbColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, "Expected a hex colour");
 const idString = z.string().min(1).max(120);
 
 export const blockStyleSchema = z.object({
   fontSize: z.number().min(4).max(300),
-  fontFamily: z.enum(["sans", "serif", "mono"]),
+  fontFamily: z.string().min(1).max(80),
+  fontName: z.string().max(160).optional(),
+  docFont: z.string().max(200).optional(),
+  letterSpacing: z.number().min(-0.2).max(1).optional(),
   bold: z.boolean(),
   italic: z.boolean(),
   color: rgbColor,
@@ -26,6 +29,32 @@ export const textBlockSchema = blockStyleSchema.extend({
   isNew: z.boolean(),
   edited: z.boolean(),
   original: blockStyleSchema.nullable(),
+  ocr: z.boolean().optional(),
+  angle: z.number().min(-15).max(15).optional(),
+  lines: z
+    .array(
+      z.object({
+        text: z.string().max(10000),
+        x: z.number().min(-2000).max(10000),
+        baseline: z.number().min(-2000).max(20000),
+        width: z.number().min(0).max(20000),
+        top: z.number().min(-2000).max(20000).optional(),
+        height: z.number().min(0).max(20000).optional(),
+        words: z
+          .array(
+            z.object({
+              text: z.string().max(1000),
+              x: z.number().min(-2000).max(20000),
+              width: z.number().min(0).max(20000),
+            }),
+          )
+          .max(1000)
+          .optional(),
+        leader: z.tuple([z.number().min(-2000).max(20000), z.number().min(-2000).max(20000)]).optional(),
+      }),
+    )
+    .max(5000)
+    .optional(),
 });
 
 export const pageStateSchema = z.object({
@@ -42,9 +71,8 @@ export const pagesSchema = z.array(pageStateSchema).min(1).max(MAX_PAGES);
 export const createProjectSchema = z.object({
   title: z.string().trim().min(1).max(160),
   fileName: z.string().trim().min(1).max(240),
-  fileSize: z.number().int().nonnegative().max(MAX_FILE_BYTES),
-  mimeType: z.string().max(100).default("application/pdf"),
-  fileBase64: z.string().min(20).max(18_000_000),
+  fileSize: z.number().int().positive().max(MAX_FILE_BYTES),
+  mimeType: z.enum(SOURCE_TYPES).default("application/pdf"),
   pages: pagesSchema,
 });
 
@@ -77,7 +105,9 @@ export const askRequestSchema = z.object({
               text: z.string().max(20000),
               fontSize: z.number().optional(),
               fontFamily: z.string().trim().max(80).optional(),
-              fontName: z.string().trim().max(120).optional(),
+              fontName: z.string().trim().max(160).optional(),
+              docFont: z.string().max(200).optional(),
+              font: z.string().max(200).optional(),
               bold: z.boolean().optional(),
               italic: z.boolean().optional(),
               color: rgbColor.optional(),

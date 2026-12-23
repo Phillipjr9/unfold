@@ -7,6 +7,7 @@ import {
   isUuid,
   jsonError,
   readJson,
+  streamedJson,
 } from "@/lib/server/http";
 import { toProjectSummary } from "@/lib/server/serialize";
 
@@ -28,7 +29,7 @@ export async function GET(request: Request, { params }: RouteContext) {
       .limit(1);
 
     if (!row) return jsonError("Document not found.", 404);
-    return Response.json({
+    return streamedJson({
       project: { ...toProjectSummary(row), pages: row.pages },
     });
   } catch (error) {
@@ -61,12 +62,19 @@ export async function PATCH(request: Request, { params }: RouteContext) {
       .update(projects)
       .set(updates)
       .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)))
-      .returning();
+      // Not the pages: the editor already has them, and they can be large.
+      .returning({
+        id: projects.id,
+        title: projects.title,
+        fileName: projects.fileName,
+        fileSize: projects.fileSize,
+        pageCount: projects.pageCount,
+        createdAt: projects.createdAt,
+        updatedAt: projects.updatedAt,
+      });
 
     if (!row) return jsonError("Document not found.", 404);
-    return Response.json({
-      project: { ...toProjectSummary(row), pages: row.pages },
-    });
+    return Response.json({ project: toProjectSummary(row) });
   } catch (error) {
     console.error("[unfold] saving project failed", error);
     return jsonError("Unfold couldn’t save that change.", 500);

@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { projects, revisions } from "@/db/schema";
-import { getWorkspaceId, isUuid, jsonError } from "@/lib/server/http";
+import { getWorkspaceId, isUuid, jsonError, streamedJson } from "@/lib/server/http";
 import { toRevisionSummary } from "@/lib/server/serialize";
 
 export const dynamic = "force-dynamic";
@@ -39,7 +39,7 @@ export async function GET(request: Request, { params }: RouteContext) {
       .limit(1);
 
     if (!row) return jsonError("Version not found.", 404);
-    return Response.json({
+    return streamedJson({
       revision: { ...toRevisionSummary(row), pages: row.pages },
     });
   } catch (error) {
