@@ -197,8 +197,13 @@ export async function callModel(
 
   try {
     let response = await send(provider.tuning);
-    // A model chosen with *_MODEL may not take every setting, so try without.
-    if (response.status === 400) response = await send({});
+    if (response.status === 400) {
+      // A model chosen with *_MODEL may not take a reasoning effort, or even
+      // the output cap, so give up one at a time.
+      const { max_tokens, max_completion_tokens } = provider.tuning;
+      response = await send({ max_tokens, max_completion_tokens });
+      if (response.status === 400) response = await send({});
+    }
 
     if (!response.ok) {
       throw new Error(`${provider.engineLabel} responded with ${response.status}`);

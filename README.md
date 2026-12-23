@@ -84,8 +84,8 @@ find-and-replace. To enable a model, set **one** of these on the server
 
 There are no accounts, so anyone who can open the site can use the key. Unfold
 refuses requests from other websites' pages and allows each visitor 40 model
-calls in 10 minutes (300 per server instance); past that, the built-in engine
-answers. These counts are held in memory, so **set a spending limit with your
+calls per 10-minute window (300 per server instance); past that, the built-in
+engine answers. These counts are held in memory, so **set a spending limit with your
 provider** as the real protection.
 
 Model output is parsed as strict JSON and every block id is validated against
