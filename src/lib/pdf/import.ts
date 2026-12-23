@@ -899,3 +899,28 @@ export async function renderPdfPages(
     }
   }
 }
+
+/**
+ * Draws each page in turn and hands it to `visit`, so a long PDF is never all in
+ * memory at once. Returning false from `visit` stops early.
+ */
+export async function forEachPdfPage(
+  data: ArrayBuffer,
+  visit: (canvas: HTMLCanvasElement, pageIndex: number, pageCount: number) => Promise<boolean | void>,
+): Promise<void> {
+  const pdfjs = await loadPdfjs();
+  const opened = await openDocument(pdfjs, data);
+  try {
+    const { numPages } = opened.document;
+    for (let index = 0; index < numPages; index += 1) {
+      const page = await opened.document.getPage(index + 1);
+      const { canvas } = await renderPageCanvas(page, page.getViewport({ scale: 1 }));
+      const more = await visit(canvas, index, numPages);
+      canvas.width = 0; // gives the pixels back straight away
+      page.cleanup();
+      if (more === false) break;
+    }
+  } finally {
+    await opened.destroy().catch(() => undefined);
+  }
+}

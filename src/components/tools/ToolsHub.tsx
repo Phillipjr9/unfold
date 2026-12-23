@@ -11,7 +11,7 @@ import { cn, fileStem, formatBytes, plural } from "@/lib/format";
 import { setHandoff } from "@/lib/pending-file";
 import { exportDocument } from "@/lib/pdf/export";
 import { createOcrWorker } from "@/lib/image/ocr";
-import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
+import { analyzePdf, forEachPdfPage, renderPdfPages } from "@/lib/pdf/import";
 import {
   addImageToPdf,
   addPageNumbers,
@@ -34,6 +34,7 @@ import {
   signPdf,
   splitPdf,
   textFile,
+  writableText,
 } from "@/lib/tools/helpers";
 import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog";
 import { editPicture } from "@/lib/tools/picture";
@@ -49,6 +50,8 @@ const TAKES: Partial<Record<ToolId, [accept: string, label: string]>> = {
   ppt2pdf: [".pptx", "PPTX"],
   excel2pdf: [".xlsx,.xls", "XLSX or XLS"],
 };
+
+const LOST_CHARACTERS = "Characters this tool can’t write, such as Chinese or Ł, appear as “?”.";
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
@@ -72,7 +75,9 @@ function ToolButton({ active, onClick, children }: { active: boolean; onClick: (
 
 /** Lets links such as /tools?tool=compress open a specific tool. */
 function ToolFromUrl({ onTool }: { onTool: (id: ToolId) => void }) {
-  const tool = useSearchParams().get("tool");
+  const wanted = useSearchParams().get("tool");
+  // Flatten PDF used to be called Protect PDF; old links still open it.
+  const tool = wanted === "protect" ? "flatten" : wanted;
   const handled = useRef<string | null>(null);
   useEffect(() => {
     // Development runs effects twice, which would drop a handed-over file.
@@ -92,7 +97,11 @@ export function ToolsHub() {
   const [option, setOption] = useState("");
   const [option2, setOption2] = useState("");
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ kind: "success" | "error" | "info"; text: string; dismissed?: boolean } | null>(null);
+  /** What a slow tool is up to, shown on its button. */
+  const [progress, setProgress] = useState("");
+  // Goes up when the tool or the file changes, so a slow run knows to stop.
+  const runRef = useRef(0);
+  const [message, setMessage] = useState<{ kind: "success" | "warning" | "error" | "info"; text: string; dismissed?: boolean } | null>(null);
   // What the tool made. It's only saved to the device if you press Download.
   const [result, setResult] = useState<{ name: string; size: number; url: string; picture: boolean; share: NamedFile[] } | null>(null);
   const resultUrl = useRef<string | null>(null);
@@ -130,6 +139,8 @@ export function ToolsHub() {
   );
 
   const resetTool = (id: ToolId) => {
+    runRef.current += 1;
+    setProgress("");
     offer(null);
     setSharing(null);
     setActiveTool(id);
@@ -186,6 +197,8 @@ export function ToolsHub() {
 
   const pickFiles = (list: FileList | null, setter: (f: File[]) => void) => {
     if (!list) return;
+    runRef.current += 1;
+    setProgress("");
     setter([...list]);
     // The last result belongs to the last file.
     offer(null);
@@ -195,6 +208,7 @@ export function ToolsHub() {
   };
 
   const run = async () => {
+    const job = runRef.current;
     setBusy(true);
     setMessage(null);
     offer(null);
@@ -303,7 +317,7 @@ export function ToolsHub() {
           break;
         }
         case "compress":
-        case "protect": {
+        case "flatten": {
           if (!buffer) throw new Error("Choose a PDF first.");
           const analyzed = await analyzePdf(buffer, undefined, { readScans: false });
           const images: Record<number, string> = {};
@@ -313,7 +327,7 @@ export function ToolsHub() {
           const rendered = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
           Object.assign(images, rendered.images);
           offer((await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" })).file);
-          setMessage({ kind: "success", text: activeTool === "protect" ? "Flattened PDF ready — text is no longer selectable." : "Compressed PDF ready." });
+          setMessage({ kind: "success", text: activeTool === "flatten" ? "Flattened PDF ready — text is no longer selectable." : "Compressed PDF ready." });
           break;
         }
         case "pagenumbers": {
@@ -381,14 +395,20 @@ export function ToolsHub() {
         }
         case "ocr": {
           if (!buffer) throw new Error("Choose a PDF first.");
+          setProgress("Getting ready…");
           const worker = await createOcrWorker();
-          const { images } = await renderPdfPages(buffer, Array.from({ length: 10 }, (_, i) => i));
           const texts: string[] = [];
-          for (const [index, url] of Object.entries(images)) {
-            const { data } = await worker.recognize(url);
-            texts.push(`--- Page ${Number(index) + 1} ---\n${data.text}`);
+          try {
+            await forEachPdfPage(buffer, async (canvas, index, total) => {
+              if (runRef.current !== job) return false;
+              setProgress(`Reading page ${index + 1} of ${total}…`);
+              const { data } = await worker.recognize(canvas);
+              texts.push(`--- Page ${index + 1} ---\n${data.text}`);
+            });
+          } finally {
+            await worker.terminate();
           }
-          await worker.terminate();
+          if (runRef.current !== job) return;
           offer(textFile(texts.join("\n\n"), `${name}-ocr.txt`));
           setMessage({ kind: "success", text: `OCR complete for ${plural(texts.length, "page")}.` });
           break;
@@ -475,7 +495,8 @@ export function ToolsHub() {
           const doc = new jsPDF({ unit: "pt", format: "letter" });
           doc.setFont("helvetica", "normal");
           doc.setFontSize(11);
-          const lines = doc.splitTextToSize(value || "(empty document)", 500) as string[];
+          const safe = writableText(value || "(empty document)");
+          const lines = doc.splitTextToSize(safe.text, 500) as string[];
           let y = 56;
           for (const line of lines) {
             if (y > 740) { doc.addPage(); y = 56; }
@@ -483,27 +504,38 @@ export function ToolsHub() {
             y += 15;
           }
           offer(bytesFile(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
-          setMessage({ kind: "success", text: "Word converted to PDF." });
+          setMessage(safe.lost ? { kind: "warning", text: `Word converted to PDF. ${LOST_CHARACTERS}` } : { kind: "success", text: "Word converted to PDF." });
           break;
         }
         case "ppt2pdf": {
           if (!buffer) throw new Error("Choose a PowerPoint file first.");
           const { default: JSZip } = await import("jszip");
           const zip = await JSZip.loadAsync(buffer);
-          const slideFiles = Object.keys(zip.files).filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort();
+          const slideFiles = Object.keys(zip.files)
+            .filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
+            // By number, so that slide 2 doesn't come after slide 10.
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
           const texts: string[] = [];
           for (const file of slideFiles) {
-            const xml = await zip.file(file)?.async("string");
-            const matches = [...(xml?.matchAll(/<a:t>([^<]+)<\/a:t>/g) ?? [])].map((m) => m[1]);
-            texts.push(matches.join(" "));
+            const xml = new DOMParser().parseFromString((await zip.file(file)?.async("string")) ?? "", "application/xml");
+            // A line per paragraph. A word can be split between a paragraph's runs.
+            const lines = [...xml.getElementsByTagName("a:p")].map((paragraph) =>
+              [...paragraph.getElementsByTagName("*")]
+                .map((node) => (node.tagName === "a:t" ? node.textContent : node.tagName === "a:br" ? "\n" : ""))
+                .join(""),
+            );
+            texts.push(lines.filter((line) => line.trim()).join("\n"));
           }
           const { jsPDF } = await import("jspdf");
           const doc = new jsPDF({ unit: "pt", format: "letter" });
           doc.setFont("helvetica", "normal");
           doc.setFontSize(11);
+          let lost = false;
           texts.forEach((text, index) => {
             if (index > 0) doc.addPage();
-            const lines = doc.splitTextToSize(text || "(empty slide)", 500) as string[];
+            const safe = writableText(text || "(empty slide)");
+            lost ||= safe.lost;
+            const lines = doc.splitTextToSize(safe.text, 500) as string[];
             let y = 56;
             for (const line of lines) {
               if (y > 740) { doc.addPage(); y = 56; }
@@ -512,33 +544,57 @@ export function ToolsHub() {
             }
           });
           offer(bytesFile(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
-          setMessage({ kind: "success", text: `Converted ${plural(texts.length, "slide")} to PDF.` });
+          setMessage({ kind: lost ? "warning" : "success", text: `Converted ${plural(texts.length, "slide")} to PDF.${lost ? ` ${LOST_CHARACTERS}` : ""}` });
           break;
         }
         case "excel2pdf": {
           if (!buffer) throw new Error("Choose an Excel file first.");
           const XLSX = await import("xlsx");
-          const workbook = XLSX.read(buffer, { type: "array" });
+          const workbook = XLSX.read(buffer, { type: "array", cellNF: true });
           const { jsPDF } = await import("jspdf");
           const doc = new jsPDF({ unit: "pt", format: "letter" });
           doc.setFont("helvetica", "normal");
           doc.setFontSize(9);
-          workbook.SheetNames.forEach((sheetName, sheetIndex) => {
-            if (sheetIndex > 0) doc.addPage();
-            const sheet = workbook.Sheets[sheetName];
-            const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "" });
-            let y = 56;
-            doc.text(sheetName, 56, y);
-            y += 20;
-            for (const row of rows.slice(0, 60)) {
-              const line = (row as unknown[]).map((c) => String(c)).join("  |  ").slice(0, 110);
+          let y = 56;
+          let written = 0;
+          let lost = false;
+          // A row too wide for the page carries on underneath, indented.
+          const write = (line: string) => {
+            const safe = writableText(line);
+            lost ||= safe.lost;
+            (doc.splitTextToSize(safe.text, 486) as string[]).forEach((piece, index) => {
               if (y > 740) { doc.addPage(); y = 56; }
-              doc.text(line, 56, y);
+              doc.text(piece, index === 0 ? 56 : 70, y);
               y += 13;
+            });
+          };
+          workbook.SheetNames.forEach((sheetName, sheetIndex) => {
+            if (sheetIndex > 0) { doc.addPage(); y = 56; }
+            write(sheetName);
+            y += 7;
+            const sheet = workbook.Sheets[sheetName];
+            for (const cell of Object.values(sheet)) {
+              // Excel shortens a long plain number to 4.11111E+15, losing digits.
+              if (cell?.t === "n" && cell.z === "General" && /E[+-]/.test(cell.w ?? "")) cell.w = String(cell.v);
+            }
+            // raw: false gives cells as they look in Excel: dates and money, not bare numbers.
+            const rows = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1, defval: "", raw: false });
+            let gap = false;
+            for (const row of rows) {
+              const cells = row.map(String);
+              while (cells.length > 0 && !cells[cells.length - 1]) cells.pop();
+              if (cells.length === 0) {
+                gap = true;
+                continue;
+              }
+              if (gap) y += 13; // one blank line, however long the gap
+              gap = false;
+              write(cells.join("  |  "));
+              written += 1;
             }
           });
           offer(bytesFile(doc.output("arraybuffer") as unknown as Uint8Array, `${name}.pdf`));
-          setMessage({ kind: "success", text: "Excel converted to PDF." });
+          setMessage({ kind: lost ? "warning" : "success", text: `Converted ${plural(written, "row")} to PDF.${lost ? ` ${LOST_CHARACTERS}` : ""}` });
           break;
         }
         case "jpg2pdf":
@@ -575,6 +631,7 @@ export function ToolsHub() {
       setMessage({ kind: "error", text: getErrorMessage(error) });
     } finally {
       setBusy(false);
+      setProgress("");
     }
   };
 
@@ -617,7 +674,7 @@ export function ToolsHub() {
           Every PDF job, one quiet place.
         </h1>
         <p className="mt-4 max-w-2xl text-[16px] leading-[1.7] text-soft">
-          Merge, split, convert, sign, protect, and more — without uploading your files to a dozen different sites.
+          Merge, split, convert, sign, compress, and more — without uploading your files to a dozen different sites.
         </p>
 
         <div className="mt-10 space-y-8">
@@ -760,11 +817,11 @@ export function ToolsHub() {
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
               {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="run.webp" size={20} />}
-              {busy ? "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : "Run tool"}
+              {busy ? progress || "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : "Run tool"}
             </button>
             {message ? (
               <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink", message.dismissed && "invisible")}>
-                <Icon name={message.kind === "error" ? "warning.webp" : "check.webp"} size={18} className="mt-[3px]" />
+                <Icon name={message.kind === "error" || message.kind === "warning" ? "warning.webp" : "check.webp"} size={18} className="mt-[3px]" />
                 {message.text}
               </p>
             ) : null}
@@ -795,7 +852,7 @@ export function ToolsHub() {
         </section>
 
         <p className="mt-8 max-w-3xl text-xs leading-5 text-soft">
-          Tools run in your browser where possible. OCR, watermark removal, and protection are intentionally simple: OCR recognizes text, watermark removal covers common areas, and protection flattens pages so text can’t be selected. For precise editing, use the workspace editor.
+          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. For precise editing, use the workspace editor.
         </p>
       </main>
       {sharing ? <ShareDialog prepare={async () => ({ files: sharing })} onClose={() => setSharing(null)} /> : null}
