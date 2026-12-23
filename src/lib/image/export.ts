@@ -4,7 +4,7 @@
  * Save an edited page as a picture: the original at full size, changed words
  * replaced, and everything else left as it was.
  */
-import { layoutChanged, piecesOf, placeLines, type Layout } from "@/lib/fonts/layout";
+import { layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import type { ExportInput } from "@/lib/pdf/export";
 import type { PageState, TextBlock } from "@/lib/types";
@@ -33,11 +33,10 @@ async function setText(context: CanvasRenderingContext2D, block: TextBlock, page
     context.font = font;
     return (context.measureText(text).width * size) / 100 + spacing * [...text].length;
   };
-  const layout: Layout =
-    !block.isNew && !block.ocr
-      ? layoutChanged(block, page, value, measure, metrics)
-      : { lines: value ? placeLines(block, page, value, measure, metrics) : [], kept: [], covers: [] };
-  return { font, size, measure, layout };
+  // Added text just wraps. The PDF's own is placed with its neighbours, by `layoutRetyped`.
+  const lines = value && (block.isNew || block.ocr) ? placeLines(block, page, value, measure, metrics) : [];
+  const layout: Layout = { lines, kept: [], covers: [] };
+  return { font, size, text: value, measure, metrics, layout };
 }
 
 function drawText(context: CanvasRenderingContext2D, block: TextBlock, set: Awaited<ReturnType<typeof setText>>): void {
@@ -91,9 +90,8 @@ export async function renderPicture(
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   // The PDF's own changed words are placed first, to know what to paint out.
   const typed = new Map<string, Awaited<ReturnType<typeof setText>>>();
-  for (const block of page.blocks) {
-    if (block.edited && !block.isNew && !block.ocr) typed.set(block.id, await setText(context, block, page, input));
-  }
+  for (const block of retypedBlocks(page)) typed.set(block.id, await setText(context, block, page, input));
+  for (const [id, layout] of layoutRetyped(page, (block) => typed.get(block.id)!)) typed.get(id)!.layout = layout;
   let composed = new Map<string, unknown>();
   if (page.sourcePageIndex !== null) {
     paintCovers(
@@ -109,7 +107,7 @@ export async function renderPicture(
 
   for (const block of page.blocks) {
     // Text read from a picture, and text set in its lettering, is drawn already.
-    if (composed.has(block.id) || (!block.isNew && !block.edited)) continue;
+    if (composed.has(block.id) || (!block.isNew && !block.edited && !typed.has(block.id))) continue;
     drawText(context, block, typed.get(block.id) ?? (await setText(context, block, page, input)));
   }
 

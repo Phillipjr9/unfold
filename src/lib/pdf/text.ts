@@ -6,7 +6,7 @@
  * lacks come from the next one in the chain.
  */
 import type { PDFDocument, PDFFont, PDFName, PDFNumber, PDFPage, PDFRef } from "pdf-lib";
-import { libraryFiles } from "@/lib/fonts/library";
+import { isCapital, libraryFiles } from "@/lib/fonts/library";
 import type { Face, ResolvedFont } from "@/lib/fonts/resolve";
 import { keepGlyphs, woffToSfnt } from "@/lib/fonts/sfnt";
 
@@ -232,8 +232,10 @@ export class PdfTextWriter {
       ];
     }
     const scale = face.scale ?? 1;
+    const capitals = face.capitals ?? false;
+    const files = libraryFiles(face.family, face.weight, face.italic).filter(({ subset }) => !capitals || subset !== "latin-ext");
     return Promise.all(
-      libraryFiles(face.family, face.weight, face.italic).map(async ({ url }) => {
+      files.map(async ({ url }) => {
         const plain = () =>
           this.cached(url, async () => {
             const response = await fetch(url);
@@ -242,11 +244,16 @@ export class PdfTextWriter {
             // The user's own fonts may be licensed: only the letters used go along.
             return this.fromBytes(bytes, { used: face.family.files ? new Set() : undefined });
           });
-        if (scale === 1) return plain();
-        // The same file, set larger or smaller.
-        return this.cached(`${url}@${scale}`, async () => {
+        if (scale === 1 && !capitals) return plain();
+        // The same file, set larger or smaller, for every letter or only the tall ones.
+        return this.cached(`${url}@${scale}${capitals ? ":capitals" : ""}`, async () => {
           const base = await plain();
-          return { ...base, scale, width: (text: string, size: number) => base.width(text, size * scale) };
+          return {
+            ...base,
+            scale,
+            has: capitals ? (code: number) => isCapital(code) && base.has(code) : base.has,
+            width: (text: string, size: number) => base.width(text, size * scale),
+          };
         });
       }),
     );

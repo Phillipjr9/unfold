@@ -8,6 +8,7 @@ import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
 import {
   groupParagraphs,
+  isFigure,
   joinParagraphLines,
   weightedMedianSize,
   type ParagraphDraft,
@@ -458,6 +459,53 @@ function colorDistance(a: Rgb, b: Rgb): number {
   return Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b);
 }
 
+function fromHex(color: string): Rgb {
+  const value = parseInt(color.slice(1), 16);
+  return { r: value >> 16, g: (value >> 8) & 255, b: value & 255 };
+}
+
+/**
+ * Sampling a rendered page pales thin strokes. Snap a sample to the colour the
+ * page actually fills text with that it came from.
+ */
+function filledWith(sampled: string, background: string, used: string[]): string {
+  const ground = fromHex(background);
+  const from = (color: Rgb) => [color.r - ground.r, color.g - ground.g, color.b - ground.b];
+  const seen = from(fromHex(sampled));
+  let best = sampled;
+  let least = 30;
+  for (const candidate of used) {
+    const full = from(fromHex(candidate));
+    const length = full[0] ** 2 + full[1] ** 2 + full[2] ** 2;
+    if (length === 0) continue;
+    // Paling leaves a colour part of the way from the background to the ink,
+    // so judge how far off that line the sample lies, not how near the ink.
+    const part = (seen[0] * full[0] + seen[1] * full[1] + seen[2] * full[2]) / length;
+    if (part < 0.55 || part > 1.15) continue;
+    const off = Math.hypot(...full.map((value, c) => seen[c] - part * value)) + Math.abs(1 - part) * 20;
+    if (off < least) {
+      least = off;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/** The colours the page's text is filled with. */
+function textColors(list: OperatorList, ops: PdfJs["OPS"]): string[] {
+  let color = "#000000";
+  const saved: string[] = [];
+  const used = new Set<string>();
+  for (const [index, fn] of list.fnArray.entries()) {
+    const args = list.argsArray[index] as unknown[];
+    if (fn === ops.save || fn === ops.paintFormXObjectBegin) saved.push(color);
+    else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) color = saved.pop() ?? color;
+    else if (fn === ops.setFillRGBColor && /^#[0-9a-f]{6}$/i.test(String(args[0]))) color = String(args[0]).toLowerCase();
+    else if (fn === ops.showText) used.add(color);
+  }
+  return [...used];
+}
+
 function readPixel(
   pixels: Uint8ClampedArray,
   canvasWidth: number,
@@ -555,9 +603,6 @@ function sampleBlockColors(
   return { color: toHex(average), background: toHex(background) };
 }
 
-/** A figure: a price, a count, a percentage. Columns of them line up on the right. */
-const isFigure = (value: string) => /^[(+−-]?[$€£¥₹]?\s?\d[\d,.\s]*(?:%|\s?[$€£]|\s?[A-Z]{3})?\)?$/.test(value.trim());
-
 /**
  * Which edge a block keeps when its words change: judged from how its own lines
  * line up, or for a single line, from what it lines up with on the page.
@@ -641,6 +686,7 @@ function blocksFromParagraphs(
   canvasHeight: number,
   renderScale: number,
   printed: PrintedWidths,
+  inks: string[],
 ): TextBlock[] {
   const blocks: TextBlock[] = [];
   const all = drafts.flatMap((draft) => draft.lines);
@@ -696,6 +742,7 @@ function blocksFromParagraphs(
       { x: left, y: top, width, height },
       renderScale,
     );
+    colors.color = filledWith(colors.color, colors.background, inks);
 
     const id = newId("blk");
     // Justified text spreads its words, so its widths say nothing about tracking.
@@ -857,6 +904,7 @@ async function analyzePage(
     canvas.height,
     renderScale,
     printed,
+    textColors(operators, pdfjs.OPS),
   );
 
   const image = canvas.toDataURL("image/jpeg", 0.9);

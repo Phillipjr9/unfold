@@ -118,3 +118,6 @@ export function joinParagraphLines(lines: RawLine[], breaks?: Set<number>): stri
   }
   return text;
 }
+
+/** A figure: a price, a count, a percentage. Columns of them line up on the right. */
+export const isFigure = (value: string) => /^[(+−-]?[$€£¥₹]?\s?\d[\d,.\s]*(?:%|\s?[$€£]|\s?[A-Z]{3})?\)?$/.test(value.trim());

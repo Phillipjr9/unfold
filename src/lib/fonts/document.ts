@@ -6,7 +6,7 @@
 import { unicodeOfGlyphName } from "./encoding";
 import { familyNameOf, styleOfName } from "./library";
 import { remapFont, unicodeGlyphs } from "./sfnt";
-import { standInScale } from "./standin";
+import { lookalikeFor, standInScales } from "./standin";
 
 export type StandardFontName = "Helvetica" | "Times" | "Courier";
 
@@ -27,6 +27,10 @@ export type DocumentFont = {
   cssName: string;
   /** Scales letters borrowed from another font to the height of this one's. */
   standScale?: number;
+  /** The same for capitals and figures, where they need another. */
+  capScale?: number;
+  /** The library family shaped most like this one, for a font not known by name. */
+  lookalike?: string;
 };
 
 type PdfFontObject = {
@@ -250,7 +254,7 @@ const registered = new Map<string, FontFace>();
 
 /** Make a document's fonts available to the page. */
 export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<DocumentFont[]> {
-  return Promise.all(
+  const ready = await Promise.all(
     fonts.map(async (font) => {
       if (!font.bytes) return font;
       try {
@@ -261,13 +265,24 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
         await face.load();
         document.fonts.add(face);
         registered.set(font.cssName, face);
-        return { ...font, standScale: await standInScale(font) };
+        return font;
       } catch {
         // The browser refused the file.
         return { ...font, embedded: false, bytes: null, chars: new Set<number>() };
       }
     }),
   );
+  // One at a time: each comparison draws many letters.
+  const matched: DocumentFont[] = [];
+  for (const font of ready) {
+    if (!font.bytes) {
+      matched.push(font);
+      continue;
+    }
+    const lookalike = await lookalikeFor(font).catch(() => undefined);
+    matched.push({ ...font, lookalike, ...(await standInScales({ ...font, lookalike })) });
+  }
+  return matched;
 }
 
 /**
@@ -277,8 +292,9 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
 export async function restandFonts(fonts: DocumentFont[]): Promise<DocumentFont[] | null> {
   const next = await Promise.all(
     fonts.map(async (font) => {
-      const standScale = font.bytes ? await standInScale(font) : font.standScale;
-      return standScale === font.standScale ? font : { ...font, standScale };
+      if (!font.bytes) return font;
+      const { standScale, capScale } = await standInScales(font);
+      return standScale === font.standScale && capScale === font.capScale ? font : { ...font, standScale, capScale };
     }),
   );
   return next.some((font, index) => font !== fonts[index]) ? next : null;

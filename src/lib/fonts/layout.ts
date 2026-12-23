@@ -400,8 +400,11 @@ function keepingLines(
       return Math.max(room, block.width + slack);
     }
     if (block.align !== "left") return block.width + slack;
-    return block.justified ? (right - xOf(line)) * 1.04 + overshoot : right + slack - xOf(line);
+    return block.justified ? (right - xOf(line)) * 1.015 + overshoot : right + slack - xOf(line);
   };
+  /** As `limit`, for a word not on this line before: a justified line isn't squeezed to take it. */
+  const room = (line: number, from: number) =>
+    block.justified && block.align === "left" && !alone(from) ? right - xOf(line) + overshoot + size * 0.05 : limit(line, from);
   const width = (from: number, to: number) => measure(join(tokens.slice(from, to)));
   /** How far a line starting at `from` can run, stopping at `to` or a typed break. */
   const fill = (from: number, to: number, line: number) => {
@@ -457,13 +460,14 @@ function keepingLines(
     if (cursor >= tokens.length) continue;
     let end = cursor < target ? fill(cursor, target, line) : cursor;
     // A line left much shorter than printed, or joined to the next, takes words up from it.
+    // A justified one takes all that fit, so its spaces aren't stretched to make up the difference.
     if (!last && end === target) {
-      const joined = rebroken(line + 1);
+      const full = block.justified || rebroken(line + 1);
       while (
         end < tokens.length &&
         (end === cursor || tokens[end].breaks === 0) &&
-        (joined || width(cursor, end) < at.width - (right - block.x) * 0.25) &&
-        width(cursor, end + 1) <= limit(line, cursor)
+        (full || width(cursor, end) < at.width - (right - block.x) * 0.25) &&
+        width(cursor, end + 1) <= room(line, cursor)
       ) {
         end += 1;
       }
@@ -484,4 +488,136 @@ function keepingLines(
     cursor = end;
   }
   return layout;
+}
+
+// ---------------------------------------------------------------------------
+// One printed line made of several runs, like a label, a bold amount and the
+// words after it. Each run is a block; changing one moves those that follow.
+// ---------------------------------------------------------------------------
+
+/** What measuring and placing a block's text takes. */
+export type Setting = {
+  text: string;
+  measure: (value: string) => number;
+  metrics: { ascent: number; descent: number };
+};
+
+/** The run that carries on where `block` stops. */
+function runAfter(block: TextBlock, runs: TextBlock[]): TextBlock | undefined {
+  const line = block.lines![0];
+  const size = block.fontSize;
+  return runs.find((other) => {
+    const next = other.lines![0];
+    const gap = next.x - line.x - line.width;
+    // Dot leaders give way rather than move along.
+    return other !== block && Math.abs(next.baseline - line.baseline) < size * 0.2 && gap > -size * 0.3 && gap < size * 0.8 && !/^[\s.·…_]+$/.test(other.originalText);
+  });
+}
+
+/** The printed lines of more than one run in which something has changed. */
+function changedRows(page: PageState): TextBlock[][] {
+  const runs = page.blocks.filter((block) => !block.isNew && !block.ocr && block.lines?.length === 1);
+  const after = new Map(runs.map((run) => [run, runAfter(run, runs)]));
+  const followers = new Set(after.values());
+  return runs
+    .filter((run) => !followers.has(run) && after.get(run))
+    .map((head) => {
+      const row = [head];
+      for (let next = after.get(head); next && !row.includes(next); next = after.get(next)) row.push(next);
+      return row;
+    })
+    .filter((row) => row.some((block) => block.edited));
+}
+
+/** The PDF's own blocks that have to be set again: the changed ones, and any sharing a line with them. */
+export function retypedBlocks(page: PageState): TextBlock[] {
+  const blocks = new Set(page.blocks.filter((block) => block.edited && !block.isNew && !block.ocr));
+  for (const row of changedRows(page)) for (const block of row) blocks.add(block);
+  return page.blocks.filter((block) => blocks.has(block));
+}
+
+/** Set a row of runs as the one line it was, wrapping only at the margin. */
+function flowRow(page: PageState, row: TextBlock[], settingOf: (block: TextBlock) => Setting): Array<[string, Layout]> {
+  const head = row[0].lines![0];
+  const tail = row[row.length - 1].lines![0];
+  const end = tail.x + tail.width;
+  const size = row[0].fontSize;
+  const margin = marginOf(page);
+  let right = Math.max(page.width - margin, end);
+  for (const other of page.blocks) {
+    if (row.includes(other) || !other.text.trim() || other.x < end - 1) continue;
+    if (other.y + other.height > head.baseline - size * 0.6 && other.y < head.baseline) right = Math.min(right, other.x - size * 0.5);
+  }
+
+  let pen = head.x;
+  let baseline = head.baseline;
+  const set = row.map((block, index) => {
+    const { text, measure } = settingOf(block);
+    const printed = block.lines![0];
+    const before = row[index - 1]?.lines![0];
+    // The printed space before this run, unless everything ahead of it was deleted.
+    let x = before && (pen > head.x || baseline > head.baseline) ? pen + printed.x - before.x - before.width : pen;
+    const lines: PlacedLine[] = [];
+    let current = "";
+    const place = () => {
+      if (!current) return;
+      lines.push({ text: current, x, baseline, width: measure(current) });
+      pen = x + measure(current);
+    };
+    for (const word of tokensOf(text)) {
+      const longer = current ? current + word.space + word.text : word.text;
+      if ((word.breaks > 0 || x + measure(longer) > right + size * 0.35) && (current || x > head.x + 0.5)) {
+        place();
+        baseline += block.fontSize * block.lineHeight;
+        x = head.x;
+        current = word.text;
+      } else {
+        current = longer;
+      }
+    }
+    place();
+    return lines;
+  });
+
+  // A right-aligned or centred line keeps that edge or middle.
+  const inset = head.x > margin + size;
+  if (baseline === head.baseline && inset) {
+    const shift = row[row.length - 1].align === "right" ? end - pen : Math.abs((head.x + end) / 2 - page.width / 2) < 2 ? (end - pen) / 2 : 0;
+    for (const lines of set) for (const line of lines) line.x += shift;
+  }
+
+  return row.map((block, index): [string, Layout] => {
+    const printed = block.lines![0];
+    const lines = set[index];
+    const stayed = !block.edited && lines.length === 1 && Math.abs(lines[0].x - printed.x) < 0.5 && lines[0].baseline === printed.baseline;
+    if (stayed) return [block.id, { lines: [], kept: [printed], covers: [] }];
+
+    const original = block.original?.fontSize ?? block.fontSize;
+    const side = Math.max(1.5, original * 0.18);
+    const around = (x0: number, x1: number, at: number): Rect => ({ x: x0, y: at - original * 0.9, width: x1 - x0, height: original * 1.2 });
+    // The padding stops short of the neighbouring runs, which may be staying.
+    const before = row[index - 1]?.lines![0];
+    const after = row[index + 1]?.lines![0];
+    const covers = [
+      around(
+        Math.max(printed.x - side, before ? before.x + before.width + 0.3 : -Infinity),
+        Math.min(printed.x + printed.width + side, after ? after.x - 0.3 : Infinity),
+        printed.baseline,
+      ),
+      // Words that moved down a line cover what they now run over.
+      ...lines.filter((line) => line.baseline !== printed.baseline).map((line) => around(line.x, line.x + line.width, line.baseline)),
+    ];
+    return [block.id, { lines, kept: [], covers }];
+  });
+}
+
+/** Where everything `retypedBlocks` names goes. */
+export function layoutRetyped(page: PageState, settingOf: (block: TextBlock) => Setting): Map<string, Layout> {
+  const layouts = new Map(changedRows(page).flatMap((row) => flowRow(page, row, settingOf)));
+  for (const block of retypedBlocks(page)) {
+    if (layouts.has(block.id)) continue;
+    const { text, measure, metrics } = settingOf(block);
+    layouts.set(block.id, layoutChanged(block, page, text, measure, metrics));
+  }
+  return layouts;
 }

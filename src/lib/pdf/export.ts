@@ -3,7 +3,7 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { layoutChanged, piecesOf, placeLines, type Layout, type Rect } from "@/lib/fonts/layout";
+import { layoutRetyped, piecesOf, placeLines, retypedBlocks, type Layout, type Rect } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
@@ -215,12 +215,10 @@ async function setText(writer: PdfTextWriter, block: TextBlock, page: PageState,
     ascent: faces[0].ascent ?? faces[1]?.ascent ?? METRICS.ascent,
     descent: faces[0].descent ?? faces[1]?.descent ?? METRICS.descent,
   };
-  // The PDF's own text keeps its printed lines; added text just wraps.
-  const layout: Layout =
-    !block.isNew && !block.ocr
-      ? layoutChanged(block, page, writable, measure, metrics)
-      : { lines: writable ? placeLines(block, page, writable, measure, metrics) : [], kept: [], covers: [] };
-  return { faces, size, spacing, simplified, measure, layout };
+  // Added text just wraps. The PDF's own is placed with its neighbours, by `layoutRetyped`.
+  const lines = writable && (block.isNew || block.ocr) ? placeLines(block, page, writable, measure, metrics) : [];
+  const layout: Layout = { lines, kept: [], covers: [] };
+  return { faces, size, spacing, simplified, text: writable, measure, metrics, layout };
 }
 
 type SetText = Awaited<ReturnType<typeof setText>>;
@@ -280,9 +278,8 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
     const pdfPage = output.addPage([page.width, page.height]);
     // Changed words are placed first: it decides what has to be painted out.
     const typed = new Map<string, SetText>();
-    for (const block of page.blocks) {
-      if (block.edited && !block.isNew && !block.ocr) typed.set(block.id, await setText(writer, block, page, fonts));
-    }
+    for (const block of retypedBlocks(page)) typed.set(block.id, await setText(writer, block, page, fonts));
+    for (const [id, layout] of layoutRetyped(page, (block) => typed.get(block.id)!)) typed.get(id)!.layout = layout;
     let composed = new Map<string, Composed>();
     if (page.sourcePageIndex === null) {
       pdfPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: pdfLib.rgb(...unit(page.background)) });
@@ -301,9 +298,9 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
       const redrawn = composed.get(block.id);
       if (redrawn) {
         simplified += await drawComposedText(writer, pdfPage, block, redrawn, Boolean(input.selectableText));
-      } else if (block.isNew || block.edited) {
+      } else if (block.isNew || block.edited || typed.has(block.id)) {
         const set = typed.get(block.id) ?? (await setText(writer, block, page, fonts));
-        simplified += set.simplified;
+        if (set.layout.lines.length) simplified += set.simplified;
         await drawText(writer, pdfPage, block, set);
         // Lines left as printed are in the image; they stay findable.
         if (set.layout.kept.length) {

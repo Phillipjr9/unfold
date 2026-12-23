@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { firstBaseline, layoutChanged, textBox, type Layout } from "@/lib/fonts/layout";
+import { firstBaseline, layoutRetyped, retypedBlocks, textBox, type Layout, type Setting } from "@/lib/fonts/layout";
 import { resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import { canvasFrom, loadImage } from "@/lib/image/cleanup";
@@ -121,19 +121,17 @@ function useFontLoads(): number {
   return loads;
 }
 
-/** The PDF's own text, changed: it keeps its printed lines. */
-const isRetyped = (block: TextBlock) => Boolean(block.edited && !block.isNew && !block.ocr);
-
 type Retyped = { layout: Layout; font: ReturnType<typeof resolveFont> };
 
 /** Where the lines of retyped blocks go, measured as the exports measure them. */
 function useRetyped(page: PageState, fonts: DocumentFont[], loads: number): Map<string, Retyped> {
   return useMemo(() => {
     const result = new Map<string, Retyped>();
-    const blocks = page.blocks.filter(isRetyped);
+    const blocks = retypedBlocks(page);
     if (blocks.length === 0 || typeof document === "undefined") return result;
     const context = document.createElement("canvas").getContext("2d");
     if (!context) return result;
+    const settings = new Map<string, Setting & { font: Retyped["font"] }>();
     for (const block of blocks) {
       const value = block.text.trim();
       const font = resolveFont(block, value || block.originalText, fonts);
@@ -145,21 +143,27 @@ function useRetyped(page: PageState, fonts: DocumentFont[], loads: number): Map<
         context.fontKerning = "normal";
         return (context.measureText(text).width * block.fontSize) / 100 + spacing * [...text].length;
       };
-      result.set(block.id, { layout: layoutChanged(block, page, value, measure, metrics), font });
+      settings.set(block.id, { text: value, measure, metrics, font });
+    }
+    for (const [id, layout] of layoutRetyped(page, (block) => settings.get(block.id)!)) {
+      result.set(id, { layout, font: settings.get(id)!.font });
     }
     return result;
   }, [page, fonts, loads]);
 }
 
-/** The box around a retyped block and any lines that run past it. */
+/** The box around a retyped block's lines, wherever they now are. */
 function reachOf(block: TextBlock, { layout }: Retyped) {
-  const x = Math.min(block.x, ...layout.lines.map((line) => line.x));
-  const y = Math.min(block.y, ...layout.lines.map((line) => line.baseline - block.fontSize * 0.9));
+  const lines = [...layout.lines, ...layout.kept];
+  // With all its text deleted, the block stays where it was, to be clicked.
+  if (lines.length === 0) return block;
+  const x = Math.min(...lines.map((line) => line.x));
+  const y = Math.min(...lines.map((line) => line.baseline - block.fontSize * 0.9));
   return {
     x,
     y,
-    width: Math.max(block.x + block.width, ...layout.lines.map((line) => line.x + line.width)) - x,
-    height: Math.max(block.y + block.height, ...layout.lines.map((line) => line.baseline + block.fontSize * 0.25)) - y,
+    width: Math.max(...lines.map((line) => line.x + line.width)) - x,
+    height: Math.max(...lines.map((line) => line.baseline + block.fontSize * 0.25)) - y,
   };
 }
 

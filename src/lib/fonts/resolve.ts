@@ -19,7 +19,7 @@ import { standInFor } from "./standin";
 
 export type Face =
   | { type: "document"; font: DocumentFont }
-  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean; scale?: number }
+  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean; scale?: number; capitals?: boolean }
   | { type: "standard"; name: StandardFontName };
 
 export type ResolvedFont = {
@@ -119,12 +119,15 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
     const lacking = wantedCodes(text).filter((code) => !embedded.some((other) => other.chars.has(code)));
     const scale = embedded[0].standScale ?? 1;
     const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
+    const capScale = embedded[0].capScale;
+    const capitals: Face[] = capScale === undefined ? [] : [{ ...fallback, scale: capScale, capitals: true }];
     const source = stand.files ? "your font file" : twin?.name === font.family ? "Unfold's copy of it" : stand.name;
     const spare = spareFor(stand, weight, choice.italic);
     return {
-      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), fallback, ...spare],
+      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), ...capitals, fallback, ...spare],
       css: [
         ...embedded.map((other) => `"${other.cssName}"`),
+        ...(capScale === undefined ? [] : [`"${libraryCssName(stand, capScale, true)}"`]),
         `"${libraryCssName(stand, scale)}"`,
         ...spare.map((other) => `"${libraryCssName(other.family)}"`),
         GENERIC[font.category],
