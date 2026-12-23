@@ -662,7 +662,7 @@ export function Workspace() {
       const progress = (percent: number, label: string) => setBusy({ percent, label });
       const analyzed = picture
         ? { ...(await analyzeImage(buffer, type, progress)), fonts: [], scannedPages: 0, unreadScans: 0 }
-        : await analyzePdf(buffer, progress);
+        : await analyzePdf(buffer, progress, { rereadUnseen: true });
       if (analyzed.pages.length === 0) {
         throw new Error("No pages were found in that file.");
       }

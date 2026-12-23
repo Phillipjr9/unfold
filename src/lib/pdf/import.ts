@@ -794,11 +794,35 @@ function hasInk(pixels: Uint8ClampedArray): boolean {
   return marked > (pixels.length / 16) * 0.001;
 }
 
+/**
+ * Whether a page's text is only there to be searched: written unseen over a
+ * picture of the page, as scanner software does. What shows is the picture.
+ */
+function textIsUnseen(list: OperatorList, ops: PdfJs["OPS"]): boolean {
+  let mode = 0;
+  const saved: number[] = [];
+  let seen = 0;
+  let unseen = 0;
+  for (const [index, fn] of list.fnArray.entries()) {
+    const args = list.argsArray[index] as unknown[];
+    if (fn === ops.save || fn === ops.paintFormXObjectBegin) saved.push(mode);
+    else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) mode = saved.pop() ?? 0;
+    else if (fn === ops.setTextRenderingMode) mode = args[0] as number;
+    else if (fn === ops.showText) {
+      const letters = (args[0] as unknown[]).length;
+      if (mode === 3) unseen += letters;
+      else seen += letters;
+    }
+  }
+  return unseen > seen * 9;
+}
+
 async function analyzePage(
   pdfjs: PdfJs,
   page: PdfPageLike,
   collector: FontCollector,
   printed: PrintedWidths,
+  rereadUnseen: boolean,
 ): Promise<{ width: number; height: number; blocks: TextBlock[]; image: string; scanned: boolean }> {
   const viewport = page.getViewport({ scale: 1 });
   const { canvas, renderViewport } = await renderPageCanvas(page, viewport);
@@ -806,10 +830,19 @@ async function analyzePage(
   if (!context) throw new Error("The PDF page couldn’t be read.");
 
   const operators = await page.getOperatorList();
-  await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText }, operators);
-  const textContent = (await page.getTextContent()) as unknown as TextContentLike;
   const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  const lines = buildLines(pdfjs, textContent, viewport, collector, drawnLetters(operators, pdfjs.OPS.showText));
+  // An unseen layer's fonts and positions say nothing about what is printed.
+  const layered = rereadUnseen && textIsUnseen(operators, pdfjs.OPS) && hasInk(pixels);
+  if (!layered) await collector.addPage(page, { setFont: pdfjs.OPS.setFont, showText: pdfjs.OPS.showText }, operators);
+  const lines = layered
+    ? []
+    : buildLines(
+        pdfjs,
+        (await page.getTextContent()) as unknown as TextContentLike,
+        viewport,
+        collector,
+        drawnLetters(operators, pdfjs.OPS.showText),
+      );
   const bodyLines = lines.filter(
     (line) => line.align === "left" && line.raw.length >= 25,
   );
@@ -875,8 +908,12 @@ export async function renderScanPage(data: ArrayBuffer, pageIndex: number): Prom
 export async function analyzePdf(
   data: ArrayBuffer,
   onProgress?: (percent: number, label: string) => void,
-  /** Pass false when only the pages are needed, not the words on scans. */
-  { readScans = true }: { readScans?: boolean } = {},
+  {
+    /** Pass false when only the pages are needed, not the words on scans. */
+    readScans = true,
+    /** Read a searchable scan from its picture, to set new words like the printed ones. */
+    rereadUnseen = false,
+  }: { readScans?: boolean; rereadUnseen?: boolean } = {},
 ): Promise<AnalyzedPdf> {
   const pdfjs = await loadPdfjs();
   const opened = await openDocument(pdfjs, data);
@@ -904,7 +941,7 @@ export async function analyzePdf(
         `Reading page ${index + 1} of ${total}…`,
       );
       const page = await document.getPage(index + 1);
-      const analyzed = await analyzePage(pdfjs, page, collector, printed);
+      const analyzed = await analyzePage(pdfjs, page, collector, printed, rereadUnseen);
       pages.push({
         id: newId("page"),
         sourcePageIndex: index,
@@ -919,7 +956,7 @@ export async function analyzePdf(
       await yieldToBrowser();
     }
 
-    // Pages with no text layer are pictures of text, so read them.
+    // Pages that are pictures of text have to be read.
     const wanted = readScans ? scans.slice(0, MAX_SCANNED_PAGES) : [];
     let scannedPages = 0;
     let unreadScans = scans.length - wanted.length;
