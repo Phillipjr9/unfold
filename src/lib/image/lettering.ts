@@ -85,6 +85,8 @@ function rgb(hex: string): Rgb {
 /** Letters whose ink ends on the baseline, ones as tall as capitals, and ones as tall as an x. */
 const ON_BASELINE = /[ABDEFHIKLMNPRTUVXYZbdhiklmnrxz1457]/;
 const TALL = /[A-Z0-9bdfhklÀ-ÖØ-Þ]/;
+/** Kinds of character that stand one height within a font: capitals with lining figures, and short letters. */
+const HEIGHTS = [/^[0-9A-IK-PR-Z]$/, /^[acemnorsuvwxz]$/];
 const SHORT = /[acemnorsuvwxz]/;
 /** Characters that look alike enough to lend each other their shape. */
 const ALIKE: Record<string, string> = { "’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "−": "-", "‐": "-", "'": "’", "-": "–" };
@@ -107,6 +109,15 @@ function typeOf(block: TextBlock): Type | null {
   const face = resolveFont(block, block.text, []).faces[0];
   if (face.type !== "library") return null;
   return { family: face.family, weight: face.weight, italic: face.italic, spacing: block.letterSpacing ?? 0 };
+}
+
+/**
+ * How tall letters of one kind stand among these, in picture pixels. Nothing
+ * when they differ, as old-style figures do.
+ */
+function standing(letters: Letter[], kind: RegExp) {
+  const heights = letters.filter((letter) => letter.whole && kind.test(letter.char)).map((letter) => letter.core.height);
+  return heights.length && Math.max(...heights) < Math.min(...heights) * 1.12 ? median(heights) : undefined;
 }
 
 function inkOf(type: Type, size: number, text: string) {
@@ -861,6 +872,18 @@ export async function letteringFor(
     factors.set(from, Math.abs(measured - 1) < (ratios.length >= 3 ? 0.04 : 0.08) ? 1 : measured);
   }
 
+  /**
+   * A borrowed letter's scale by how this block's own letters of its kind
+   * stand, since fonts differ in how tall figures are beside short letters.
+   */
+  const likeOwn = (letter: Letter) => {
+    const kind = HEIGHTS.find((each) => each.test(letter.char));
+    if (!kind || !mine || letter.block === block.id) return undefined;
+    const ours = standing(mine.letters, kind);
+    const theirs = standing(lenders.find((source) => source.letters[0]?.block === letter.block)?.letters ?? [], kind);
+    return ours && theirs ? (ours / theirs) * (size / mine.size) : undefined;
+  };
+
   /** A baseline as read, moved to where the line's letters sit. */
   const settled = (x: number, baseline: number, angle: number) => {
     const off = (sit: Source["sits"][number]) => Math.abs(sit.y + Math.tan(angle) * (x - sit.x) - baseline);
@@ -880,7 +903,7 @@ export async function letteringFor(
         continue;
       }
       const letter = found(char) ?? draw(char);
-      let scale = factors.get(letter.block) ?? size / letter.size;
+      let scale = likeOwn(letter) ?? factors.get(letter.block) ?? size / letter.size;
       if (Math.abs(scale - 1) < 0.04) scale = 1;
       let x: number;
       if (set.length === 0) {
