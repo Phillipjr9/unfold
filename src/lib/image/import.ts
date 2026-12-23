@@ -10,6 +10,7 @@ import {
   canJoinParagraph,
   isFigure,
   joinParagraphLines,
+  runningSpace,
   weightedMedianSize,
   type ParagraphDraft,
   type RawLine,
@@ -460,11 +461,12 @@ export async function readPicture(
   });
 
   const bodySize = weightedMedianSize(raw);
+  const running = runningSpace(raw);
   const drafts: ParagraphDraft[] = [];
   for (const line of raw) {
     // Any paragraph so far may be the one this carries on: columns interleave.
     const fits = (draft: ParagraphDraft, align: BlockAlign) =>
-      canJoinParagraph({ align, lines: [{ ...draft.lines[draft.lines.length - 1], align }] }, { ...line, align }, bodySize);
+      canJoinParagraph({ align, lines: draft.lines.slice(-2).map((each) => ({ ...each, align })) }, { ...line, align }, bodySize, running);
     const home = drafts.findLast((draft) => fits(draft, "left") || fits(draft, "center"));
     if (home) home.lines.push(line);
     else drafts.push({ lines: [line], align: line.align });

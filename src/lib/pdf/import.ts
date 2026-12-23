@@ -8,6 +8,7 @@ import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
 import {
   groupParagraphs,
+  isIndented,
   isFigure,
   joinParagraphLines,
   weightedMedianSize,
@@ -437,6 +438,12 @@ function buildLines(
     if (Math.abs(next.x + next.endX - line.x - line.endX) > 1.6) continue;
     if (Math.abs(next.x - line.x) <= 2 || Math.abs(next.endX - line.endX) <= 2) continue;
     line.align = next.align = "center";
+  }
+  // A paragraph's indented first line can sit about the middle of the page.
+  for (const [index, line] of lines.entries()) {
+    const next = lines[index + 1];
+    if (line.align !== "center" || next?.align !== "left" || next.y - line.y > line.fontSize * 3) continue;
+    if (Math.abs(next.fontSize - line.fontSize) < 0.5 && isIndented(line, next)) line.align = "left";
   }
   return lines;
 }
