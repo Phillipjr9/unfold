@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ArrowUpRight, Menu, X } from "lucide-react";
+import { Icon } from "@/components/Icon";
 import { Brand } from "@/components/Brand";
 
 const LINKS = [
@@ -37,10 +37,9 @@ export function SiteHeader() {
               className="group inline-flex h-10 items-center gap-1.5 rounded-2xl bg-ink px-4 text-[13.5px] font-medium text-paper transition-colors hover:bg-flame"
             >
               Open workspace
-              <ArrowUpRight
-                className="hidden h-3.5 w-3.5 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 sm:block"
-                aria-hidden="true"
-              />
+              <span className="hidden transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 sm:block">
+                <Icon name="arrow-out.webp" size={16} />
+              </span>
             </Link>
             <button
               type="button"
@@ -51,9 +50,9 @@ export function SiteHeader() {
               className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-2xl border border-ink/10 text-ink md:hidden"
             >
               {open ? (
-                <X className="h-4 w-4" aria-hidden="true" />
+                <Icon name="close.webp" size={18} />
               ) : (
-                <Menu className="h-4 w-4" aria-hidden="true" />
+                <Icon name="menu.webp" size={24} />
               )}
             </button>
           </div>

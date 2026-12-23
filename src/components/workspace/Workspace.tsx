@@ -2,31 +2,8 @@
 
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import {
-  AlertTriangle,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Copy,
-  Download,
-  FileText,
-  Maximize,
-  PanelLeft,
-  Plus,
-  Redo2,
-  Share2,
-  Sparkles,
-  Trash2,
-  Type,
-  Undo2,
-  Upload,
-  X,
-  ZoomIn,
-  ZoomOut,
-} from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { Icon } from "@/components/Icon";
 import { ShareDialog, type ToShare } from "@/components/ShareDialog";
 import {
   clamp,
@@ -40,7 +17,7 @@ import {
   plural,
   timeAgo,
 } from "@/lib/format";
-import { ACCEPTED_FILES, downloadFile, sourceTypeOf, type NamedFile } from "@/lib/files";
+import { ACCEPTED_FILES, downloadFile, fileIcon, sourceTypeOf, type NamedFile } from "@/lib/files";
 import { releaseDocumentFonts, restandFonts, type DocumentFont } from "@/lib/fonts/document";
 import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
@@ -88,7 +65,7 @@ const FALLBACK_AI_STATUS: AiStatus = {
 type ExportOption = {
   format: ExportFormat;
   label: string;
-  badge: string;
+  icon: string;
   hint: string;
 };
 
@@ -96,13 +73,13 @@ const PICTURE_OPTIONS: Partial<Record<SourceType, ExportOption>> = {
   "image/jpeg": {
     format: "jpg",
     label: "JPEG image",
-    badge: "JPG",
+    icon: "file-jpg.svg",
     hint: "Your picture at full size, with the edits set in place.",
   },
   "image/png": {
     format: "png",
     label: "PNG image",
-    badge: "PNG",
+    icon: "file-png.svg",
     hint: "Your picture at full size, with the edits set in place.",
   },
 };
@@ -111,25 +88,25 @@ const EXPORT_OPTIONS: ExportOption[] = [
   {
     format: "pdf",
     label: "PDF",
-    badge: "PDF",
+    icon: "file-pdf.svg",
     hint: "Layout preserved, and text stays selectable.",
   },
   {
     format: "docx",
     label: "Word document",
-    badge: "DOCX",
+    icon: "file-word.svg",
     hint: "A clean, reflowable .docx for editing in Word.",
   },
   {
     format: "md",
     label: "Markdown",
-    badge: "MD",
+    icon: "file-md.svg",
     hint: "Headings, bullets, and paragraphs kept simple.",
   },
   {
     format: "txt",
     label: "Plain text",
-    badge: "TXT",
+    icon: "file-txt.svg",
     hint: "Just the words, with no styling at all.",
   },
 ];
@@ -313,8 +290,7 @@ function Toast({
   notice: Notice;
   onDismiss: () => void;
 }) {
-  const Icon =
-    notice.kind === "error" ? AlertTriangle : notice.kind === "success" ? Check : Sparkles;
+  const picture = notice.kind === "error" ? "warning.webp" : notice.kind === "success" ? "check.webp" : "sparkles.webp";
   return (
     <div
       role={notice.kind === "error" ? "alert" : "status"}
@@ -325,18 +301,7 @@ function Toast({
           : "border-ink/12 bg-paper-3 text-ink",
       )}
     >
-      <span
-        className={cn(
-          "mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-full",
-          notice.kind === "error"
-            ? "bg-flame text-paper"
-            : notice.kind === "success"
-              ? "bg-moss text-paper"
-              : "bg-butter text-ink",
-        )}
-      >
-        <Icon className="h-3 w-3" strokeWidth={3} aria-hidden="true" />
-      </span>
+      <Icon name={picture} size={22} className="mt-px" />
       <p className="min-w-0 flex-1">
         {notice.text}
         {notice.file ? (
@@ -345,7 +310,7 @@ function Toast({
             download={notice.file.name}
             className="mt-2 flex w-fit max-w-full items-center gap-1.5 rounded-full bg-ink px-3.5 py-1.5 text-xs font-semibold text-paper hover:bg-flame"
           >
-            <Download className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+            <Icon name="download.webp" size={18} />
             <span className="truncate">Download {notice.file.name}</span>
           </a>
         ) : null}
@@ -356,7 +321,7 @@ function Toast({
         aria-label="Dismiss notification"
         className="mt-0.5 rounded-full p-0.5 text-soft transition-colors hover:text-ink"
       >
-        <X className="h-3.5 w-3.5" aria-hidden="true" />
+        <Icon name="close.webp" size={14} />
       </button>
     </div>
   );
@@ -1609,7 +1574,7 @@ export function Workspace() {
             aria-label="Open files and pages"
             className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 lg:hidden"
           >
-            <PanelLeft className="h-4 w-4" aria-hidden="true" />
+            <Icon name="files.webp" size={22} />
           </button>
         ) : null}
 
@@ -1673,7 +1638,7 @@ export function Workspace() {
                 onClick={undo}
                 disabled={!canUndo || isBusy || aiBusy}
               >
-                <Undo2 className="h-4 w-4" aria-hidden="true" />
+                <Icon name="undo.webp" size={20} />
               </IconButton>
               <IconButton
                 label="Redo"
@@ -1681,7 +1646,7 @@ export function Workspace() {
                 onClick={redo}
                 disabled={!canRedo || isBusy || aiBusy}
               >
-                <Redo2 className="h-4 w-4" aria-hidden="true" />
+                <Icon name="redo.webp" size={20} />
               </IconButton>
 
               <button
@@ -1695,7 +1660,7 @@ export function Workspace() {
                 title="Share"
                 className="inline-flex h-9 min-w-9 flex-none items-center justify-center gap-1.5 rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px] sm:font-semibold"
               >
-                <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="share.webp" size={20} />
                 <span className="hidden sm:inline">Share</span>
               </button>
 
@@ -1719,14 +1684,11 @@ export function Workspace() {
                   {exportBusy ? (
                     <span className="spinner" aria-hidden="true" />
                   ) : (
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Icon name="download.webp" size={20} />
                   )}
                   {/* On the narrowest phones the icon stands alone, to leave room for Share. */}
                   <span className="max-[359px]:sr-only">{exportBusy ? "Preparing…" : "Download"}</span>
-                  <ChevronDown
-                    className="h-3.5 w-3.5 opacity-60"
-                    aria-hidden="true"
-                  />
+                  <Icon name="dropdown.webp" size={16} />
                 </button>
 
                 {exportOpen ? (
@@ -1746,9 +1708,7 @@ export function Workspace() {
                         onClick={() => void handleExport(option.format)}
                         className="flex w-full items-start gap-3 rounded-xl px-2 py-2.5 text-left transition-colors hover:bg-paper-2/80"
                       >
-                        <span className="mt-0.5 inline-flex h-8 w-9 flex-none items-center justify-center rounded-lg border border-ink/10 bg-paper font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-flame">
-                          {option.badge}
-                        </span>
+                        <Icon name={option.icon} size={34} className="mt-0.5" />
                         <span className="min-w-0">
                           <span className="block text-[13px] font-semibold text-ink">
                             {option.label}
@@ -1816,7 +1776,7 @@ export function Workspace() {
                   onClick={() => stepPage(-1)}
                   disabled={activePageIndex <= 0}
                 >
-                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="prev.webp" size={20} />
                 </IconButton>
                 <span className="min-w-[86px] text-center font-mono text-[10.5px] uppercase tracking-[0.14em] text-soft">
                   Page {activePageIndex + 1} / {pages.length}
@@ -1826,7 +1786,7 @@ export function Workspace() {
                   onClick={() => stepPage(1)}
                   disabled={activePageIndex >= pages.length - 1}
                 >
-                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="next.webp" size={20} />
                 </IconButton>
               </div>
 
@@ -1841,7 +1801,7 @@ export function Workspace() {
                   onClick={() => setZoom((value) => clamp(value - 0.1, 0.5, 2))}
                   disabled={zoom <= 0.5}
                 >
-                  <ZoomOut className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="zoom-out.webp" size={22} />
                 </IconButton>
                 <span className="w-11 text-center font-mono text-[10.5px] text-soft">
                   {Math.round(zoom * 100)}%
@@ -1851,14 +1811,14 @@ export function Workspace() {
                   onClick={() => setZoom((value) => clamp(value + 0.1, 0.5, 2))}
                   disabled={zoom >= 2}
                 >
-                  <ZoomIn className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="zoom-in.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Fit page to width"
                   onClick={() => setZoom(1)}
                   disabled={zoom === 1}
                 >
-                  <Maximize className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="fit.webp" size={20} />
                 </IconButton>
               </div>
 
@@ -1881,35 +1841,35 @@ export function Workspace() {
                   onClick={() => setAddTextMode((value) => !value)}
                   disabled={aiBusy}
                 >
-                  <Type className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="text.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Add a blank page"
                   onClick={addBlankPage}
                   disabled={aiBusy}
                 >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="page-add.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Duplicate this page"
                   onClick={duplicatePage}
                   disabled={aiBusy}
                 >
-                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="duplicate.webp" size={22} />
                 </IconButton>
                 <IconButton
                   label="Move this page earlier"
                   onClick={() => movePage(-1)}
                   disabled={activePageIndex <= 0 || aiBusy}
                 >
-                  <ChevronUp className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="up.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Move this page later"
                   onClick={() => movePage(1)}
                   disabled={activePageIndex >= pages.length - 1 || aiBusy}
                 >
-                  <ChevronDown className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="down.webp" size={20} />
                 </IconButton>
                 <IconButton
                   label="Delete this page"
@@ -1917,17 +1877,14 @@ export function Workspace() {
                   disabled={pages.length <= 1 || aiBusy}
                   className="hover:border-flame/40 hover:text-flame"
                 >
-                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="trash.webp" size={20} />
                 </IconButton>
               </div>
             </div>
 
             {docNotice ? (
               <div className="flex shrink-0 items-start gap-2 border-b border-butter/60 bg-butter/25 px-4 py-2 text-[12px] leading-5 text-ink">
-                <AlertTriangle
-                  className="mt-0.5 h-3.5 w-3.5 flex-none text-flame"
-                  aria-hidden="true"
-                />
+                <Icon name="warning.webp" size={16} className="mt-0.5" />
                 <p className="flex-1">{docNotice}</p>
                 <button
                   type="button"
@@ -1935,14 +1892,14 @@ export function Workspace() {
                   aria-label="Dismiss notice"
                   className="mt-0.5 text-soft transition-colors hover:text-ink"
                 >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name="close.webp" size={14} />
                 </button>
               </div>
             ) : null}
 
             {addTextMode ? (
               <div className="flex shrink-0 items-center gap-2 border-b border-flame/20 bg-flame/[0.06] px-4 py-2 text-[12px] leading-5 text-ink">
-                <Type className="h-3.5 w-3.5 flex-none text-flame" aria-hidden="true" />
+                <Icon name="text.webp" size={18} />
                 Click anywhere on the page to place a new text block. Press Esc
                 to cancel.
               </div>
@@ -2086,7 +2043,7 @@ export function Workspace() {
                     : "border-ink/10 bg-paper text-flame",
                 )}
               >
-                <Upload className="h-5 w-5" aria-hidden="true" />
+                <Icon name="folder.webp" size={32} />
               </span>
               <p className="mt-4 font-serif text-2xl tracking-[-0.02em] text-ink">
                 {dragActive ? "Drop it right here." : "Drop a PDF or image here."}
@@ -2108,7 +2065,7 @@ export function Workspace() {
                   onClick={() => void createSampleDocument()}
                   className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-ink/20 bg-paper-3/60 px-5 text-sm font-medium text-ink transition-colors hover:border-ink/50 hover:bg-paper-3"
                 >
-                  <Sparkles className="h-4 w-4 text-flame" aria-hidden="true" />
+                  <Icon name="sparkles.webp" size={20} />
                   Try a sample brief
                 </button>
               </div>
@@ -2132,10 +2089,7 @@ export function Workspace() {
                 "Download as PDF, Word, Markdown, or text",
               ].map((item) => (
                 <span key={item} className="flex items-start gap-2">
-                  <Check
-                    className="mt-1 h-3.5 w-3.5 flex-none text-flame"
-                    aria-hidden="true"
-                  />
+                  <Icon name="check.webp" size={16} className="mt-1" />
                   {item}
                 </span>
               ))}
@@ -2154,9 +2108,7 @@ export function Workspace() {
                         onClick={() => void openProject(project.id)}
                         className="flex w-full items-center gap-3 rounded-2xl border border-ink/10 bg-paper-3 px-3.5 py-3 text-left transition-colors hover:border-flame/45"
                       >
-                        <span className="flex h-9 w-9 flex-none items-center justify-center rounded-[10px] border border-ink/10 bg-paper text-flame">
-                          <FileText className="h-4 w-4" aria-hidden="true" />
-                        </span>
+                        <Icon name={fileIcon(project.fileName)} size={36} />
                         <span className="min-w-0">
                           <span className="block truncate font-serif text-[16px] leading-5 text-ink">
                             {project.title}

@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useRef, useState, type PointerEvent } from "react";
-import { ChevronsLeftRight } from "lucide-react";
+import { Icon } from "@/components/Icon";
 import { clamp } from "@/lib/format";
 
 // Both images are page one of the sample brief: as imported, and as exported by
@@ -122,8 +122,8 @@ export function CompareSlider() {
             style={{ left: `${position}%` }}
           >
             {/* Above the middle, clear of the paragraph that changed. */}
-            <span className="absolute left-1/2 top-[37%] flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-ink text-paper shadow-lg">
-              <ChevronsLeftRight className="h-5 w-5" />
+            <span className="absolute left-1/2 top-[37%] flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-[11px] shadow-lg">
+              <Icon name="fit.webp" size={48} className="max-w-none" />
             </span>
           </div>
         </div>

@@ -3,18 +3,10 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  Download,
-  FileText,
-  Play,
-  Share2,
-  Upload,
-} from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { Icon } from "@/components/Icon";
 import { ShareDialog } from "@/components/ShareDialog";
-import { sourceTypeOf, type NamedFile } from "@/lib/files";
+import { fileIcon, sourceTypeOf, type NamedFile } from "@/lib/files";
 import { cn, fileStem, formatBytes, plural } from "@/lib/format";
 import { setPendingPdf } from "@/lib/pending-file";
 import { exportDocument } from "@/lib/pdf/export";
@@ -598,6 +590,9 @@ export function ToolsHub() {
   const [accept, takes] =
     TAKES[activeTool] ?? (PICTURE_TOOLS.includes(activeTool) ? [".pdf,.jpg,.jpeg,.png", "PDF, JPG, or PNG"] : [".pdf", "PDF"]);
   const multiFile = ["merge", "jpg2pdf", "png2pdf"].includes(activeTool);
+  // The icon of the one kind the tool takes, or a folder when it takes several.
+  const kinds = new Set(accept.split(",").map((ending) => fileIcon(ending)));
+  const takesIcon = kinds.size === 1 ? [...kinds][0] : "folder.webp";
 
   return (
     <div className="min-h-screen bg-paper">
@@ -632,11 +627,13 @@ export function ToolsHub() {
               <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {TOOLS.filter((t) => t.category === category).map((tool) => (
                   <ToolButton key={tool.id} active={activeTool === tool.id} onClick={() => openTool(tool.id)}>
-                    <span className="flex items-center gap-2 font-serif text-[17px] text-ink">
-                      <FileText className="h-4 w-4 text-flame" aria-hidden="true" />
-                      {tool.title}
+                    <span className="flex items-center gap-3">
+                      <Icon name={tool.icon} size={40} />
+                      <span className="min-w-0">
+                        <span className="block font-serif text-[17px] leading-6 text-ink">{tool.title}</span>
+                        <span className="block text-xs leading-5 text-soft">{tool.blurb}</span>
+                      </span>
                     </span>
-                    <span className="mt-1 block text-xs leading-5 text-soft">{tool.blurb}</span>
                   </ToolButton>
                 ))}
               </div>
@@ -646,17 +643,20 @@ export function ToolsHub() {
 
         <section ref={panelRef} id="tool-panel" className="card-shadow mt-10 scroll-mt-20 rounded-[28px] border border-ink/10 bg-paper-3 p-5 sm:p-7" aria-label={`${activeDef.title} panel`}>
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-flame">{activeDef.category}</p>
-              <h2 className="mt-2 font-serif text-[2rem] leading-none tracking-[-0.025em] text-ink">{activeDef.title}</h2>
-              <p className="mt-2 text-sm leading-6 text-soft">{activeDef.blurb}</p>
+            <div className="flex items-center gap-4">
+              <Icon name={activeDef.icon} size={60} />
+              <div>
+                <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-flame">{activeDef.category}</p>
+                <h2 className="mt-2 font-serif text-[2rem] leading-none tracking-[-0.025em] text-ink">{activeDef.title}</h2>
+                <p className="mt-2 text-sm leading-6 text-soft">{activeDef.blurb}</p>
+              </div>
             </div>
             <span className="rounded-full border border-ink/10 bg-paper px-3 py-1 text-xs text-soft">{files.length} file{files.length === 1 ? "" : "s"} selected</span>
           </div>
 
           <div className="mt-6 grid gap-4 lg:grid-cols-2">
             <label className="block rounded-2xl border-2 border-dashed border-ink/20 bg-paper/60 p-5 text-center">
-              <Upload className="mx-auto h-5 w-5 text-flame" aria-hidden="true" />
+              <Icon name={takesIcon} size={40} />
               <span className="mt-2 block text-sm font-medium text-ink">{multiFile ? "Choose files" : "Choose file"}</span>
               <span className="mt-1 block text-xs text-soft">{files.length > 0 ? files.map((f) => f.name).join(", ") : takes}</span>
               <input
@@ -672,7 +672,7 @@ export function ToolsHub() {
 
             {needsSecondFile ? (
               <label className="block rounded-2xl border-2 border-dashed border-ink/20 bg-paper/60 p-5 text-center">
-                <Upload className="mx-auto h-5 w-5 text-flame" aria-hidden="true" />
+                <Icon name="folder.webp" size={40} />
                 <span className="mt-2 block text-sm font-medium text-ink">Choose image</span>
                 <span className="mt-1 block text-xs text-soft">{secondFiles.length > 0 ? secondFiles[0].name : "JPG or PNG"}</span>
                 <input key={activeTool} type="file" accept="image/png,image/jpeg" className="mt-3 block w-full text-xs text-soft" onChange={(event) => pickFiles(event.target.files, setSecondFiles)} />
@@ -759,12 +759,12 @@ export function ToolsHub() {
 
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
-              {busy ? <span className="spinner" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
+              {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="run.webp" size={20} />}
               {busy ? "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : "Run tool"}
             </button>
             {message ? (
               <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink", message.dismissed && "invisible")}>
-                {message.kind === "error" ? <AlertTriangle className="mt-1 h-4 w-4 text-flame" aria-hidden="true" /> : <Check className="mt-1 h-4 w-4 text-moss" aria-hidden="true" />}
+                <Icon name={message.kind === "error" ? "warning.webp" : "check.webp"} size={18} className="mt-[3px]" />
                 {message.text}
               </p>
             ) : null}
@@ -774,15 +774,18 @@ export function ToolsHub() {
             <div ref={resultRef} className="mt-4 flex scroll-mb-4 flex-col items-start gap-3 rounded-2xl border border-moss/30 bg-moss/[0.06] p-4">
               <div className="flex max-w-full flex-wrap gap-2">
                 <button type="button" onClick={() => setSharing(result.share)} className="inline-flex min-h-11 items-center gap-2 rounded-full bg-flame px-6 py-2 text-sm font-semibold text-white hover:bg-ink">
-                  <Share2 className="h-4 w-4 flex-none" aria-hidden="true" />
+                  <Icon name="share.webp" size={22} />
                   Share
                 </button>
                 <a href={result.url} download={result.name} className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-full bg-ink px-5 py-2 text-sm font-semibold text-paper hover:bg-flame">
-                  <Download className="h-4 w-4 flex-none" aria-hidden="true" />
+                  <Icon name="download.webp" size={22} />
                   <span className="min-w-0 break-all">Download {result.name}</span>
                 </a>
               </div>
-              <p className="text-xs text-soft">{formatBytes(result.size)}</p>
+              <p className="flex items-center gap-1.5 text-xs text-soft">
+                <Icon name={fileIcon(result.name)} size={22} />
+                {formatBytes(result.size)}
+              </p>
               {result.picture ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img src={result.url} alt="The edited picture" className="max-h-80 max-w-full rounded-xl border border-ink/10 bg-white" />

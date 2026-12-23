@@ -2,19 +2,6 @@
 
 import type { ReactNode } from "react";
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
-  Bold,
-  History,
-  Italic,
-  RotateCcw,
-  Sparkles,
-  Trash2,
-  Type,
-  Upload,
-} from "lucide-react";
-import {
   clamp,
   cn,
   FONT_GROUPS,
@@ -34,6 +21,7 @@ import type {
   TextBlock,
 } from "@/lib/types";
 import { AiAvatar } from "@/components/AiAvatar";
+import { Icon } from "@/components/Icon";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import type { AiMessage, BlockStylePatch } from "./types";
 
@@ -263,12 +251,7 @@ export function Inspector({
                 data-overflow-warning="true"
                 className="mt-2.5 flex items-start gap-2 rounded-xl border border-flame/30 bg-flame/[0.07] px-3 py-2 text-[11.5px] leading-5 text-ink"
               >
-                <span
-                  aria-hidden="true"
-                  className="mt-[3px] flex h-3.5 w-3.5 flex-none items-center justify-center rounded-full bg-flame text-[9px] font-bold text-paper"
-                >
-                  !
-                </span>
+                <Icon name="warning.webp" size={16} className="mt-0.5" />
                 <span>
                   This is taller than the original text box and may run over
                   nearby content. Shorten it or reduce the font size — the
@@ -357,7 +340,7 @@ export function Inspector({
               onClick={onAddFont}
               className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-ink underline underline-offset-2 hover:text-flame"
             >
-              <Upload className="h-3 w-3" aria-hidden="true" />
+              <Icon name="text.webp" size={16} />
               Add a font file
             </button>
 
@@ -367,14 +350,14 @@ export function Inspector({
                 pressed={selectedBlock.bold}
                 onClick={() => onUpdateStyle({ bold: !selectedBlock.bold })}
               >
-                <Bold className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="bold.webp" size={20} />
               </ToggleButton>
               <ToggleButton
                 label="Italic"
                 pressed={selectedBlock.italic}
                 onClick={() => onUpdateStyle({ italic: !selectedBlock.italic })}
               >
-                <Italic className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="italic.webp" size={20} />
               </ToggleButton>
               <span
                 aria-hidden="true"
@@ -382,18 +365,18 @@ export function Inspector({
               />
               {(
                 [
-                  ["left", "Align left", AlignLeft],
-                  ["center", "Align centre", AlignCenter],
-                  ["right", "Align right", AlignRight],
-                ] as Array<[BlockAlign, string, typeof AlignLeft]>
-              ).map(([align, label, Icon]) => (
+                  ["left", "Align left", "align-left.webp"],
+                  ["center", "Align centre", "align-center.webp"],
+                  ["right", "Align right", "align-right.webp"],
+                ] as Array<[BlockAlign, string, string]>
+              ).map(([align, label, picture]) => (
                 <ToggleButton
                   key={align}
                   label={label}
                   pressed={selectedBlock.align === align}
                   onClick={() => onUpdateStyle({ align })}
                 >
-                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name={picture} size={20} />
                 </ToggleButton>
               ))}
               <input
@@ -454,7 +437,7 @@ export function Inspector({
                 disabled={!selectedBlock.isNew && !selectedBlock.edited}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
               >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="reset.webp" size={18} />
                 {selectedBlock.isNew ? "Remove block" : "Reset"}
               </button>
               {!selectedBlock.isNew ? (
@@ -464,7 +447,7 @@ export function Inspector({
                   disabled={selectedBlock.text.length === 0}
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-flame disabled:cursor-not-allowed disabled:opacity-35"
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name="trash.webp" size={18} />
                   Delete text
                 </button>
               ) : null}
@@ -472,7 +455,7 @@ export function Inspector({
           </div>
         ) : (
           <div className="mt-3 flex items-start gap-3 rounded-xl border border-dashed border-ink/15 bg-paper/60 p-3">
-            <Type className="mt-0.5 h-4 w-4 flex-none text-flame" aria-hidden="true" />
+            <Icon name="pencil.webp" size={22} />
             <p className="text-[13px] leading-5 text-soft">
               Click any paragraph or line on the page to edit it. Changed blocks
               are repainted in place; everything else stays exactly as it was.
@@ -577,7 +560,7 @@ export function Inspector({
             </>
           ) : (
             <>
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <Icon name="sparkles.webp" size={20} />
               Apply with AI
             </>
           )}
@@ -624,7 +607,7 @@ export function Inspector({
       <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
-            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="history.webp" size={20} />
             Version history
           </h2>
           <button

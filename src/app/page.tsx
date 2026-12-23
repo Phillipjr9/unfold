@@ -1,6 +1,6 @@
 import Link from "next/link";
-import { ArrowRight, ArrowUpRight, Check, Upload } from "lucide-react";
 import { CompareSlider } from "@/components/home/CompareSlider";
+import { Icon } from "@/components/Icon";
 import { displayFont, monoFont, uiFont } from "@/components/home/fonts";
 import { LiveDemo } from "@/components/home/LiveDemo";
 import { ChoosePdfButton, OpenPdfProvider } from "@/components/home/OpenPdf";
@@ -104,7 +104,7 @@ export default function HomePage() {
 
               <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
                 <ChoosePdfButton className="group inline-flex h-14 w-full items-center justify-center gap-2.5 rounded-full bg-ink px-8 text-[15.5px] font-medium text-paper shadow-[0_18px_34px_-18px_rgba(22,33,28,0.8)] transition-[background-color,transform] hover:-translate-y-0.5 hover:bg-flame sm:w-auto">
-                  <Upload className="h-[18px] w-[18px]" aria-hidden="true" />
+                  <Icon name="folder.webp" size={24} />
                   Open your file
                 </ChoosePdfButton>
                 <Link
@@ -112,10 +112,7 @@ export default function HomePage() {
                   className="group inline-flex h-14 w-full items-center justify-center gap-2.5 rounded-full border border-ink/20 bg-paper-3/70 px-8 text-[15.5px] font-medium text-ink transition-colors hover:border-ink/60 hover:bg-paper-3 sm:w-auto"
                 >
                   Try the sample brief
-                  <ArrowRight
-                    className="h-4 w-4 text-flame transition-transform group-hover:translate-x-1"
-                    aria-hidden="true"
-                  />
+                  <Icon name="arrow-right.webp" size={20} className="transition-transform group-hover:translate-x-1" />
                 </Link>
               </div>
 
@@ -169,9 +166,7 @@ export default function HomePage() {
                 <ul className="space-y-8">
                   {DIFFERENCES.map(([name, text]) => (
                     <li key={name} className="hp-reveal flex gap-4">
-                      <span className="mt-0.5 flex h-7 w-7 flex-none items-center justify-center rounded-full bg-ink text-butter">
-                        <Check className="h-3.5 w-3.5" strokeWidth={3} aria-hidden="true" />
-                      </span>
+                      <Icon name="check.webp" size={28} className="mt-0.5" />
                       <div>
                         <h3 className="text-[16px] font-semibold tracking-tight text-ink">{name}</h3>
                         <p className="mt-1.5 text-[14.5px] leading-[1.7] text-soft">{text}</p>
@@ -217,10 +212,7 @@ export default function HomePage() {
                 className="group mt-8 inline-flex items-center gap-2 text-sm font-medium text-ink underline decoration-flame decoration-2 underline-offset-4 hover:text-flame"
               >
                 Open the tools page
-                <ArrowUpRight
-                  className="h-4 w-4 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5"
-                  aria-hidden="true"
-                />
+                <Icon name="arrow-out.webp" size={18} className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
               </Link>
             </div>
           </section>

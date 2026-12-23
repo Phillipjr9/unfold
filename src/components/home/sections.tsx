@@ -1,6 +1,6 @@
 import Link from "next/link";
-import { ArrowRight, FileUp } from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { Icon } from "@/components/Icon";
 import { toolHref } from "@/lib/tools/catalog";
 import { ChoosePdfButton } from "./OpenPdf";
 
@@ -128,9 +128,14 @@ export function Faq() {
             {faq.question}
             <span
               aria-hidden="true"
-              className="flex h-8 w-8 flex-none items-center justify-center rounded-full border border-ink/15 font-sans text-lg leading-none text-ink transition-[transform,background-color,color] duration-200 group-open:rotate-45 group-open:bg-ink group-open:text-paper"
+              className="flex h-8 w-8 flex-none items-center justify-center rounded-full border border-ink/15"
             >
-              +
+              <span className="flex group-open:hidden">
+                <Icon name="plus.webp" size={18} />
+              </span>
+              <span className="hidden group-open:flex">
+                <Icon name="minus.webp" size={18} />
+              </span>
             </span>
           </summary>
           <p className="mt-3 max-w-2xl pr-10 text-[15px] leading-[1.8] text-soft">
@@ -166,9 +171,7 @@ export function FinalCta() {
 
         <div>
           <ChoosePdfButton className="group flex w-full flex-col items-center rounded-[28px] border-2 border-dashed border-ink/35 bg-paper-3/55 px-6 py-10 text-center transition-colors hover:border-ink hover:bg-paper-3">
-            <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-ink text-butter transition-transform duration-300 group-hover:-translate-y-1 group-hover:-rotate-6">
-              <FileUp className="h-6 w-6" aria-hidden="true" />
-            </span>
+            <Icon name="folder.webp" size={64} className="transition-transform duration-300 group-hover:-translate-y-1 group-hover:-rotate-6" />
             <span className="hp-display mt-5 text-[2rem] leading-none text-ink">
               Drop a file here
             </span>
@@ -181,10 +184,7 @@ export function FinalCta() {
             className="group mx-auto mt-4 flex w-fit items-center gap-2 text-sm font-medium text-ink underline decoration-ink/30 decoration-2 underline-offset-4 hover:decoration-ink"
           >
             Try the sample brief instead
-            <ArrowRight
-              className="h-4 w-4 transition-transform group-hover:translate-x-0.5"
-              aria-hidden="true"
-            />
+            <Icon name="arrow-right.webp" size={18} className="transition-transform group-hover:translate-x-0.5" />
           </Link>
         </div>
       </div>

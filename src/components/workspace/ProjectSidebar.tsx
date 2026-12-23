@@ -1,7 +1,8 @@
 "use client";
 
-import { FileText, Plus, Trash2, X } from "lucide-react";
 import { Brand } from "@/components/Brand";
+import { Icon } from "@/components/Icon";
+import { fileIcon } from "@/lib/files";
 import { LIBRARY } from "@/lib/fonts/library";
 import { cn, formatBytes, timeAgo } from "@/lib/format";
 import type { PageState, ProjectSummary } from "@/lib/types";
@@ -54,7 +55,7 @@ export function ProjectSidebar({
             aria-label="Close files and pages"
             className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-ink/12 bg-paper-3 text-ink transition-colors hover:border-ink/30"
           >
-            <X className="h-4 w-4" aria-hidden="true" />
+            <Icon name="close.webp" size={18} />
           </button>
         </div>
       ) : null}
@@ -70,7 +71,7 @@ export function ProjectSidebar({
             disabled={disabled}
             className="inline-flex h-8 items-center gap-1.5 rounded-full bg-ink px-3 text-[11.5px] font-semibold text-paper transition-colors hover:bg-flame disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="page-add.webp" size={18} />
             New file
           </button>
         </div>
@@ -98,16 +99,7 @@ export function ProjectSidebar({
                     )}
                   >
                     <span className="flex items-start gap-2.5">
-                      <span
-                        className={cn(
-                          "mt-0.5 flex h-8 w-8 flex-none items-center justify-center rounded-[9px] border",
-                          active
-                            ? "border-white/10 bg-white/[0.06] text-butter"
-                            : "border-ink/10 bg-paper-3 text-flame",
-                        )}
-                      >
-                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                      </span>
+                      <Icon name={fileIcon(project.fileName)} size={32} className="mt-0.5" />
                       <span className="min-w-0">
                         <span className="block truncate font-serif text-[15px] leading-5">
                           {project.title}
@@ -138,7 +130,7 @@ export function ProjectSidebar({
                         : "text-soft/55 hover:bg-flame/10 hover:text-flame",
                     )}
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Icon name="trash.webp" size={18} />
                   </button>
                 </li>
               );
@@ -232,7 +224,7 @@ export function ProjectSidebar({
               onClick={onAddFont}
               className="inline-flex h-8 items-center gap-1.5 rounded-full border border-ink/15 bg-paper-3 px-3 text-[11.5px] font-semibold text-ink transition-colors hover:border-flame/45"
             >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <Icon name="text.webp" size={16} />
               Add font
             </button>
           </div>
@@ -263,7 +255,7 @@ export function ProjectSidebar({
                     title="Remove font"
                     className="inline-flex h-7 w-7 flex-none items-center justify-center rounded-full text-soft/55 transition-colors hover:bg-flame/10 hover:text-flame"
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Icon name="trash.webp" size={18} />
                   </button>
                 </li>
               ))}

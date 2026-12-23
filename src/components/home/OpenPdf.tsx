@@ -10,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { AlertTriangle, FileUp, X } from "lucide-react";
+import { Icon } from "@/components/Icon";
 import { ACCEPTED_FILES, sourceTypeOf } from "@/lib/files";
 import { cn, formatBytes } from "@/lib/format";
 import { setPendingPdf } from "@/lib/pending-file";
@@ -139,7 +139,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
             {opening ? (
               <span className="spinner spinner-lg text-butter" aria-hidden="true" />
             ) : (
-              <FileUp className="h-10 w-10 text-butter" aria-hidden="true" />
+              <Icon name="folder.webp" size={72} />
             )}
             <p className="hp-display mt-6 text-5xl" role="status">
               {opening ? "Opening your file…" : "Drop it here."}
@@ -157,7 +157,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
           role="alert"
           className="fixed bottom-5 left-1/2 z-[96] flex w-[min(92vw,440px)] -translate-x-1/2 items-start gap-3 rounded-2xl bg-ink px-4 py-3 text-sm leading-6 text-paper shadow-2xl"
         >
-          <AlertTriangle className="mt-1 h-4 w-4 flex-none text-flame-2" aria-hidden="true" />
+          <Icon name="warning.webp" size={20} className="mt-0.5" />
           <span className="flex-1">{error}</span>
           <button
             type="button"
@@ -165,7 +165,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
             aria-label="Dismiss"
             className="mt-0.5 rounded-full p-1 text-paper/60 hover:text-paper"
           >
-            <X className="h-4 w-4" aria-hidden="true" />
+            <Icon name="close.webp" size={16} />
           </button>
         </div>
       ) : null}

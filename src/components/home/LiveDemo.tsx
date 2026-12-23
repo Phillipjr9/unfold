@@ -7,8 +7,8 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { ArrowUp, PenLine, Redo2, RotateCcw, Undo2 } from "lucide-react";
 import { AiAvatar } from "@/components/AiAvatar";
+import { Icon } from "@/components/Icon";
 import { localAsk } from "@/lib/ai/local";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import { cn, getFontStack } from "@/lib/format";
@@ -188,7 +188,7 @@ export function LiveDemo() {
             onClick={() => setIndex(index - 1)}
             disabled={index === 0}
           >
-            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="undo.webp" size={16} />
             Undo
           </button>
           <button
@@ -197,7 +197,7 @@ export function LiveDemo() {
             onClick={() => setIndex(index + 1)}
             disabled={index >= versions.length - 1}
           >
-            <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="redo.webp" size={16} />
             <span className="sr-only sm:not-sr-only">Redo</span>
           </button>
           <button
@@ -206,7 +206,7 @@ export function LiveDemo() {
             onClick={reset}
             disabled={untouched}
           >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <Icon name="reset.webp" size={16} />
             <span className="sr-only sm:not-sr-only">Reset</span>
           </button>
           <button
@@ -278,7 +278,7 @@ export function LiveDemo() {
                 disabled={draft !== null}
                 className="absolute -top-3 right-3 inline-flex cursor-pointer items-center gap-1 rounded-full bg-flame px-2.5 py-1 font-sans text-[9px] font-semibold uppercase tracking-[0.12em] text-white transition-colors hover:bg-ink disabled:bg-ink"
               >
-                <PenLine className="h-2.5 w-2.5" aria-hidden="true" />
+                <Icon name="sign.webp" size={14} />
                 {draft === null ? "Click to type" : "Esc to cancel"}
               </button>
 
@@ -409,7 +409,7 @@ export function LiveDemo() {
               disabled={!prompt.trim()}
               className="flex h-8 w-8 flex-none cursor-pointer items-center justify-center rounded-xl bg-butter text-ink disabled:cursor-default disabled:opacity-35"
             >
-              <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              <Icon name="up.webp" size={20} />
             </button>
           </form>
 

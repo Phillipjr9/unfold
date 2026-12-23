@@ -60,7 +60,6 @@
     "drizzle-orm": "0.45.2",
     "jspdf": "^4.2.1",
     "jszip": "^3.10.2",
-    "lucide-react": "^1.94.0",
     "mammoth": "^1.13.1",
     "next": "16.4.6",
     "pdf-lib": "^1.17.1",

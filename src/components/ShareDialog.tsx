@@ -1,8 +1,8 @@
 "use client";
 
-import { Copy, Download, Share2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { downloadFile, type NamedFile } from "@/lib/files";
+import { Icon } from "@/components/Icon";
+import { downloadFile, fileIcon, type NamedFile } from "@/lib/files";
 import { cn, formatBytes, plural } from "@/lib/format";
 import {
   canCopyPicture,
@@ -18,12 +18,12 @@ export type ToShare = { files: NamedFile[]; note?: string };
 
 /** For browsers that can't hand over a file: these all take a pasted picture. */
 const SITES = [
-  ["WhatsApp", "https://web.whatsapp.com/"],
-  ["Facebook", "https://www.facebook.com/"],
-  ["X", "https://x.com/compose/post"],
-  ["LinkedIn", "https://www.linkedin.com/feed/?shareActive=true"],
-  ["Telegram", "https://web.telegram.org/"],
-  ["Gmail", "https://mail.google.com/mail/?view=cm&fs=1"],
+  ["WhatsApp", "brand-whatsapp.svg", "https://web.whatsapp.com/"],
+  ["Facebook", "brand-facebook.svg", "https://www.facebook.com/"],
+  ["X", "brand-x.svg", "https://x.com/compose/post"],
+  ["LinkedIn", "brand-linkedin.svg", "https://www.linkedin.com/feed/?shareActive=true"],
+  ["Telegram", "brand-telegram.svg", "https://web.telegram.org/"],
+  ["Gmail", "brand-gmail.svg", "https://mail.google.com/mail/?view=cm&fs=1"],
 ] as const;
 
 const isPicture = (file: NamedFile) => /\.(jpe?g|png)$/i.test(file.name);
@@ -159,7 +159,7 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
         <div className="flex items-center justify-between gap-3">
           <h2 id="share-title" className="font-serif text-2xl leading-tight">Share</h2>
           <button type="button" onClick={() => dialog.current?.close()} aria-label="Close" className="rounded-full p-2 text-soft hover:bg-paper-2 hover:text-ink">
-            <X className="h-4 w-4" aria-hidden="true" />
+            <Icon name="close.webp" size={18} />
           </button>
         </div>
 
@@ -168,7 +168,8 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
             {(["PDF file", "Pictures"] as const).map((label) => {
               const on = asPictures === (label === "Pictures");
               return (
-                <button key={label} type="button" aria-pressed={on} onClick={() => choose(label === "Pictures")} className={cn("h-9 rounded-full text-[13px] font-semibold", on ? "bg-paper-3 text-ink shadow-sm" : "text-soft hover:text-ink")}>
+                <button key={label} type="button" aria-pressed={on} onClick={() => choose(label === "Pictures")} className={cn("flex h-9 items-center justify-center gap-1.5 rounded-full text-[13px] font-semibold", on ? "bg-paper-3 text-ink shadow-sm" : "text-soft hover:text-ink")}>
+                  <Icon name={label === "Pictures" ? "file-jpg.svg" : "file-pdf.svg"} size={20} />
                   {label}
                 </button>
               );
@@ -201,8 +202,12 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
                   </li>
                 ))}
               </ul>
-            ) : null}
-            <p className="mt-3 break-all text-xs text-soft">
+            ) : (
+              <div className="mt-4 flex justify-center">
+                <Icon name={fileIcon(sent[0].name)} size={72} />
+              </div>
+            )}
+            <p className={cn("mt-3 break-all text-xs text-soft", !pictures && "text-center")}>
               {sent.length === 1 ? sent[0].name : plural(sent.length, pictures ? "picture" : "file")} · {formatBytes(sent.reduce((sum, file) => sum + file.blob.size, 0))}
               {total > sent.length ? ` · the first ${sent.length} of ${total}` : ""}
             </p>
@@ -211,7 +216,7 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
             {!blocker ? (
               <>
                 <button type="button" onClick={() => void share()} className="mt-4 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-flame px-5 text-sm font-semibold text-white hover:bg-ink">
-                  <Share2 className="h-4 w-4" aria-hidden="true" />
+                  <Icon name="share.webp" size={24} />
                   Share to apps
                 </button>
                 <p className="mt-2 text-center text-xs leading-5 text-soft">
@@ -228,15 +233,16 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
                 <p className="mt-1 text-xs leading-5 text-soft">
                   Each button copies {sent.length > 1 ? "the chosen picture" : "the picture"} and opens the site. Paste it there with Ctrl+V (⌘V on a Mac).
                 </p>
-                <div className="mt-3 grid grid-cols-3 gap-2">
-                  {SITES.map(([name, url]) => (
-                    <a key={name} href={url} target="_blank" rel="noopener noreferrer" onClick={() => void copy()} className={secondary}>
+                <div className="mt-3 grid grid-cols-3 gap-1">
+                  {SITES.map(([name, icon, url]) => (
+                    <a key={name} href={url} target="_blank" rel="noopener noreferrer" onClick={() => void copy()} className="flex flex-col items-center gap-1.5 rounded-2xl py-2.5 text-[12px] font-medium text-ink hover:bg-paper-2">
+                      <Icon name={icon} size={40} />
                       {name}
                     </a>
                   ))}
                 </div>
                 <button type="button" onClick={() => void copy()} className={cn(secondary, "mt-2 w-full")}>
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Icon name="clipboard.webp" size={20} />
                   Copy picture
                 </button>
               </div>
@@ -244,7 +250,7 @@ export function ShareDialog({ prepare, onClose }: { prepare: () => Promise<ToSha
 
             {sent.length === 1 || pictures ? (
               <button type="button" onClick={() => downloadFile(current)} className={cn(secondary, "mt-4 w-full")}>
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <Icon name="download.webp" size={20} />
                 Download{sent.length > 1 ? ` picture ${sent.indexOf(current) + 1}` : ""}
               </button>
             ) : null}

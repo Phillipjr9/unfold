@@ -25,3 +25,13 @@ export function downloadFile({ blob, name }: NamedFile): void {
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
+
+const FORMAT_ICONS: Record<string, string> = {
+  pdf: "pdf", docx: "word", xlsx: "excel", pptx: "ppt", jpg: "jpg", jpeg: "jpg",
+  png: "png", txt: "txt", md: "md", csv: "csv", zip: "zip",
+};
+
+/** The icon for a file's format, going by the name's ending. */
+export function fileIcon(name: string): string {
+  return `file-${FORMAT_ICONS[name.slice(name.lastIndexOf(".") + 1).toLowerCase()] ?? "txt"}.svg`;
+}

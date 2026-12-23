@@ -1,4 +1,4 @@
-import { Copy, MoveHorizontal, Plus, Trash2 } from "lucide-react";
+import { Icon } from "@/components/Icon";
 import { Spotlight } from "./Spotlight";
 
 const card =
@@ -14,17 +14,17 @@ const HISTORY = [
 ];
 
 const FORMATS = [
-  ["PDF", "Layout kept", "-rotate-[9deg] bg-ink text-paper"],
-  ["DOCX", "Word", "-rotate-3 bg-paper text-ink"],
-  ["MD", "Headings", "rotate-3 bg-butter text-ink"],
-  ["TXT", "Plain", "rotate-[9deg] bg-flame text-white"],
+  ["PDF", "Layout kept", "file-pdf.svg", "-rotate-[9deg]"],
+  ["DOCX", "Word", "file-word.svg", "-rotate-3"],
+  ["MD", "Headings", "file-md.svg", "rotate-3"],
+  ["TXT", "Plain", "file-txt.svg", "rotate-[9deg]"],
 ];
 
 const PAGE_TOOLS = [
-  [Plus, "Add"],
-  [Copy, "Duplicate"],
-  [MoveHorizontal, "Move"],
-  [Trash2, "Delete"],
+  ["page-add.webp", "Add"],
+  ["duplicate.webp", "Duplicate"],
+  ["shuffle.webp", "Move"],
+  ["trash.webp", "Delete"],
 ] as const;
 
 export function Toolkit() {
@@ -89,11 +89,12 @@ export function Toolkit() {
           a clean reflow as Word, Markdown, or plain text.
         </p>
         <ul className="mt-auto flex justify-center pt-9">
-          {FORMATS.map(([format, hint, tone]) => (
+          {FORMATS.map(([format, hint, icon, tilt]) => (
             <li
               key={format}
-              className={`-mx-1.5 flex h-24 w-[72px] flex-col justify-between rounded-xl border border-ink/10 p-2.5 shadow-md transition-[margin,transform] duration-300 group-hover:mx-0.5 group-hover:rotate-0 ${tone}`}
+              className={`-mx-1.5 flex h-28 w-[76px] flex-col items-center justify-between rounded-xl border border-ink/10 bg-paper p-2 text-ink shadow-md transition-[margin,transform] duration-300 group-hover:mx-0.5 group-hover:rotate-0 ${tilt}`}
             >
+              <Icon name={icon} size={40} />
               <span className="font-mono text-[12px] font-semibold">{format}</span>
               <span className="text-[10px] leading-3 opacity-70">{hint}</span>
             </li>
@@ -124,12 +125,12 @@ export function Toolkit() {
           ))}
         </div>
         <ul className="mt-auto flex justify-center gap-1.5 pt-5">
-          {PAGE_TOOLS.map(([Icon, name]) => (
+          {PAGE_TOOLS.map(([icon, name]) => (
             <li
               key={name}
               className="flex items-center gap-1 rounded-full border border-ink/10 bg-paper px-2 py-1 text-[10.5px] text-soft"
             >
-              <Icon className="h-3 w-3" aria-hidden="true" />
+              <Icon name={icon} size={14} />
               {name}
             </li>
           ))}
