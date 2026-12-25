@@ -254,9 +254,9 @@ export function letterHeight(map: InkMap): number {
  * Clumps of ink that could be words, for a second look at what was skipped.
  * None is taller than `share` of the picture's longer side.
  */
-export function findClusters(map: InkMap, share = 0.12): Box[] {
+export function findClusters(map: InkMap, share = 0.12, threshold = 96): Box[] {
   const tallest = Math.max(map.width, map.height) * share;
-  const found = blobs(map, 96);
+  const found = blobs(map, threshold);
   const usual = found.map((box) => box.y1 - box.y0).filter((h) => h >= 8).sort((a, b) => a - b);
   const typical = usual[usual.length >> 1] ?? 0;
   const parts = found

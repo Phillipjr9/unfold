@@ -178,20 +178,71 @@ function covered(image: HTMLCanvasElement, map: InkMap, boxes: OcrBox[], pad: (b
  * The ink alone, black on white. Faint traces of paper grain are cleared, as
  * they can turn "5.10" into "910".
  */
-function inkCanvas(map: InkMap): HTMLCanvasElement {
+function inkCanvas(map: InkMap, strong = false): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = map.width;
   canvas.height = map.height;
   const context = canvas.getContext("2d")!;
   const image = context.createImageData(map.width, map.height);
   for (let i = 0; i < map.ink.length; i += 1) {
-    const shade = map.ink[i] < 40 ? 255 : Math.min(255, (215 - map.ink[i]) * 1.45);
+    // The strong rendering keeps only the darkest ink, so a faint coloured
+    // stamp or seal behind black print drops away entirely.
+    const shade = strong
+      ? map.ink[i] >= 200
+        ? 0
+        : 255
+      : map.ink[i] < 40
+        ? 255
+        : Math.min(255, (215 - map.ink[i]) * 1.45);
     image.data[i * 4] = image.data[i * 4 + 1] = image.data[i * 4 + 2] = shade;
     image.data[i * 4 + 3] = 255;
   }
   context.putImageData(image, 0, 0);
   return canvas;
 }
+
+/**
+ * Black print on white, keeping only near-neutral dark pixels. A coloured
+ * stamp or seal overprinted on black print is strongly chromatic where the
+ * print is not, so it drops away and the print underneath reads cleanly.
+ */
+function neutralCanvas(pixels: ImageData, map: InkMap): HTMLCanvasElement {
+  const { data, width, height } = pixels;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d")!;
+  const image = context.createImageData(width, height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const [pr, pg, pb] = map.paper(x, y);
+      const away = ((pr + pg + pb) - (r + g + b)) / 3;
+      const shade =
+        chroma > 55 || away <= 12 ? 255 : Math.max(0, 255 - away * 2.4);
+      image.data[i] = image.data[i + 1] = image.data[i + 2] = shade;
+      image.data[i + 3] = 255;
+    }
+  }
+  context.putImageData(image, 0, 0);
+  return canvas;
+}
+
+/**
+ * A line that is only a number (with its separators), such as an account
+ * line. A stray symbol or two misread among the figures still counts;
+ * a letter does not.
+ */
+const digitLine = (text: string) => {
+  const bare = text.replace(/[-\u00b7.,/\s]/g, "");
+  const digits = bare.match(/\d/g)?.length ?? 0;
+  if (digits < 4 || /\p{L}/u.test(bare)) return false;
+  return digits >= bare.length * 0.75;
+};
 
 const overlaps = (a: OcrBox, b: OcrBox) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
@@ -239,13 +290,48 @@ function certain(line: OcrLine): boolean {
   return !line.words.some((word) => word.confidence < 50);
 }
 
+/** Plausible, though not certain: the strict sweeps judge these further. */
+function plausible(line: OcrLine): boolean {
+  return (
+    readable(line.text) >= 3 &&
+    line.confidence >= 50 &&
+    line.words.every((word) => word.confidence >= 35)
+  );
+}
+
 /** An odd size can garble small figures, so an unsure reading gets two more tries. */
-async function readLeftover(worker: Worker, ink: HTMLCanvasElement, box: OcrBox): Promise<OcrLine[]> {
-  for (const size of [40, 32, 28]) {
-    const found = (await readAlone(worker, ink, box, size)).filter(certain);
-    if (found.length > 0) return found;
+async function readLeftover(
+  worker: Worker,
+  ink: HTMLCanvasElement,
+  box: OcrBox,
+  accept: (line: OcrLine) => boolean = certain,
+): Promise<OcrLine[]> {
+  const sizes = [40, 64, 32, 28];
+  if (accept !== plausible) {
+    for (const size of sizes) {
+      const found = (await readAlone(worker, ink, box, size)).filter(accept);
+      if (found.length > 0) return found;
+    }
+    return [];
   }
-  return [];
+  // The plausible path judges readings further, here and in the sweep, so
+  // every size gets its try and the cleanest reading wins: a stray symbol
+  // misread among figures costs more than its confidence gains.
+  let best: OcrLine[] = [];
+  let bestScore = -Infinity;
+  for (const size of sizes) {
+    const found = (await readAlone(worker, ink, box, size)).filter(accept);
+    for (const line of found) {
+      const bare = line.text.replace(/[-\u00b7.,/\s]/g, "");
+      const stray = [...bare].filter((char) => !/\d/.test(char)).length;
+      const score = line.confidence - stray * 15;
+      if (score > bestScore) {
+        bestScore = score;
+        best = found;
+      }
+    }
+  }
+  return best;
 }
 
 /** The shadow along an edge has a different background to either side of it; a word doesn't. */
@@ -367,16 +453,50 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
   const leftover = inkCanvas(left);
   const { PSM } = await import("tesseract.js");
   await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_LINE });
-  for (const cluster of findClusters(left)) {
-    if (onAnEdge(restPixels, cluster)) continue;
-    const read = await readLeftover(worker, leftover, cluster);
-    // A letter picked out of a button's outline or a shadow is not a word.
-    const spanned = read.reduce((sum, line) => sum + (line.box.x1 - line.box.x0), 0);
-    const tall = read.every((line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * 0.5);
-    if (spanned < (cluster.x1 - cluster.x0) * 0.6 || !tall) continue;
-    for (const line of read) {
-      if (!lines.some((other) => overlaps(other.box, line.box))) place(lines, line);
+  // A letter picked out of a button's outline or a shadow is not a word, so
+  // clusters on a colour edge are left alone — unless the print is separated
+  // from what lies behind it first (the strict sweeps: neutral ink only, then
+  // darkest ink only), which drops faint stamps and seals behind black print
+  // such as a number over a seal; those readings must then be surer and span
+  // more of their cluster.
+  const overlapArea = (a: OcrBox, b: OcrBox) => {
+    const w = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+    const h = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+    return w > 0 && h > 0 ? w * h : 0;
+  };
+  const readBoxes: OcrBox[] = [];
+  const sweep = async (clusters: OcrBox[], canvas: HTMLCanvasElement, strict: boolean) => {
+    for (const cluster of clusters) {
+      if (!strict && onAnEdge(restPixels, cluster)) continue;
+      const area = (cluster.x1 - cluster.x0) * (cluster.y1 - cluster.y0);
+      if (readBoxes.some((box) => overlapArea(box, cluster) >= area * 0.6)) continue;
+      const found = await readLeftover(worker, canvas, cluster, strict ? plausible : certain);
+      const read = strict
+        ? found.filter(
+            (line) =>
+              readable(line.text) >= 3 &&
+              (line.confidence >= 85 ||
+                (line.confidence >= 60 && digitLine(line.text))),
+          )
+        : found;
+      const spanned = read.reduce((sum, line) => sum + (line.box.x1 - line.box.x0), 0);
+      const tall = read.every((line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * 0.5);
+      if (spanned < (cluster.x1 - cluster.x0) * (strict ? 0.75 : 0.6) || !tall) continue;
+      let placed = false;
+      for (const line of read) {
+        if (!lines.some((other) => overlaps(other.box, line.box))) {
+          place(lines, line);
+          placed = true;
+        }
+      }
+      if (placed) readBoxes.push(cluster);
     }
+  };
+  await sweep(findClusters(left), leftover, false);
+  const strictClusters = findClusters(left, 0.12, 200);
+  if (strictClusters.length > 0) {
+    await sweep(strictClusters, neutralCanvas(restPixels, left), true);
+    await sweep(strictClusters, inkCanvas(left, true), true);
   }
   if (fromPage.length > 0) {
     await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);

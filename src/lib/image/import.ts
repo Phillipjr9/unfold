@@ -331,7 +331,17 @@ function inkOfLine(pixels: Pixels, box: OcrBox): Ink {
   return { mask, width, height };
 }
 
-/** Turning softens letters a little, so a word read better before it keeps that reading. */
+/** A reading that is only figures and their separators, such as an account line. */
+const cleanDigits = (text: string) => {
+  const bare = text.replace(/[-·.,/\s]/g, "");
+  return bare.length >= 4 && /^\d+$/.test(bare);
+};
+
+/**
+ * Turning softens letters a little, so a word read better before it keeps
+ * that reading. The same goes for figures read as one word before and split
+ * with a stray symbol after: the clean figure reading wins over word pieces.
+ */
 function surest(lines: OcrLine[], before: OcrLine[], onto: (x: number, y: number) => readonly [number, number]) {
   const earlier = before.flatMap((line) => line.words);
   for (const line of lines) {
@@ -344,6 +354,38 @@ function surest(lines: OcrLine[], before: OcrLine[], onto: (x: number, y: number
       });
       if (!was || was.text === word.text || was.confidence <= word.confidence) continue;
       [word.text, word.confidence, changed] = [was.text, was.confidence, true];
+    }
+    for (const was of earlier) {
+      if (!cleanDigits(was.text)) continue;
+      const corners = [
+        [was.box.x0, was.box.y0],
+        [was.box.x1, was.box.y0],
+        [was.box.x0, was.box.y1],
+        [was.box.x1, was.box.y1],
+      ].map(([x, y]) => onto(x, y));
+      const bx0 = Math.min(...corners.map(([x]) => x));
+      const bx1 = Math.max(...corners.map(([x]) => x));
+      const by0 = Math.min(...corners.map(([, y]) => y));
+      const by1 = Math.max(...corners.map(([, y]) => y));
+      const inside = line.words.filter((word) => {
+        const cx = (word.box.x0 + word.box.x1) / 2;
+        const cy = (word.box.y0 + word.box.y1) / 2;
+        return cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1;
+      });
+      if (inside.length < 2) continue;
+      if (cleanDigits(inside.map((word) => word.text).join(" "))) continue;
+      const box = {
+        x0: Math.min(...inside.map((word) => word.box.x0)),
+        y0: Math.min(...inside.map((word) => word.box.y0)),
+        x1: Math.max(...inside.map((word) => word.box.x1)),
+        y1: Math.max(...inside.map((word) => word.box.y1)),
+      };
+      line.words.splice(line.words.indexOf(inside[0]), inside.length, {
+        box,
+        text: was.text,
+        confidence: was.confidence,
+      });
+      changed = true;
     }
     if (changed) line.text = line.words.map((word) => word.text).join(" ");
   }
