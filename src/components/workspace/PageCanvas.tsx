@@ -17,6 +17,7 @@ import {
   settledPage,
   textBox,
   type Layout,
+  type Rect,
   type Setting,
 } from "@/lib/fonts/layout";
 import { ligate } from "@/lib/fonts/ligatures";
@@ -24,6 +25,9 @@ import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import type { Composed } from "@/lib/image/compose";
 import { drawPicture, type PictureDrawing } from "@/lib/image/render";
+import { clampCover, sampleInkPaper } from "@/lib/image/cleanup";
+import { eraseRegions } from "@/lib/image/erase";
+import { decodePicture } from "@/lib/image/import";
 import { roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import type { SourceType } from "@/lib/types";
 import type { PageState, TextBlock } from "@/lib/types";
@@ -57,6 +61,10 @@ export type PageCanvasProps = {
 };
 
 const NO_SHIFTS: Shift[] = [];
+
+/** A cover's identity for its texture patch: the block and where it lies. */
+const coverKey = (blockId: string, cover: Rect) =>
+  `${blockId}:${cover.x.toFixed(2)},${cover.y.toFixed(2)},${cover.width.toFixed(2)},${cover.height.toFixed(2)}`;
 
 type Source = { sourceType?: SourceType; source?: ArrayBuffer | null; bitmap?: Picture };
 
@@ -386,6 +394,71 @@ export function PageCanvas({
 
   // Covers, and words set on the page as they are typed, are shown until the page is drawn with them on.
   const covering = !redraws || (live && !settled);
+
+  // The picture decoded, so a changed word's cover can be the page's own
+  // texture with the old word taken out of it — the same erasure the settled
+  // drawing and the exports make — instead of a flat rectangle in the
+  // block's one sampled paper colour, which announces itself on any wash,
+  // pattern or photograph behind the words.
+  const [decoded, setDecoded] = useState<{ from: Picture; bits: ImageBitmap } | null>(null);
+  useEffect(() => {
+    if (!bitmap) return;
+    let cancelled = false;
+    let bits: ImageBitmap | null = null;
+    decodePicture(bitmap.data, bitmap.type)
+      .then((decodedBits) => {
+        bits = decodedBits;
+        if (cancelled) bits.close();
+        else setDecoded({ from: bitmap, bits });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      bits?.close();
+    };
+  }, [bitmap]);
+  const picture = decoded && decoded.from === bitmap ? decoded.bits : null;
+
+  const coverPatches = useMemo(() => {
+    const patches = new Map<string, string>();
+    if (!picture || !covering) return patches;
+    const px = picture.width / page.width;
+    const py = picture.height / page.height;
+    const margin = 30;
+    for (const block of page.blocks) {
+      for (const raw of retyped.get(block.id)?.layout.covers ?? []) {
+        const cover = clampCover(raw, page.blocks);
+        if (!cover) continue;
+        try {
+          const cx = cover.x * px;
+          const cy = cover.y * py;
+          const cw = cover.width * px;
+          const ch = cover.height * py;
+          const ox = Math.max(0, Math.floor(cx) - margin);
+          const oy = Math.max(0, Math.floor(cy) - margin);
+          const sw = Math.min(picture.width - ox, Math.ceil(cw) + margin * 2);
+          const sh = Math.min(picture.height - oy, Math.ceil(ch) + margin * 2);
+          if (sw < 2 || sh < 2 || cw < 1 || ch < 1) continue;
+          const source = document.createElement("canvas");
+          source.width = sw;
+          source.height = sh;
+          const sourceContext = source.getContext("2d", { willReadFrequently: true })!;
+          sourceContext.drawImage(picture, ox, oy, sw, sh, 0, 0, sw, sh);
+          const region = { x: cx - ox, y: cy - oy, width: cw, height: ch };
+          const sampled = sampleInkPaper(sourceContext, region.x, region.y, region.width, region.height);
+          if (sampled) eraseRegions(sourceContext, [{ ...region, ...sampled }]);
+          const out = document.createElement("canvas");
+          out.width = Math.max(1, Math.round(cw));
+          out.height = Math.max(1, Math.round(ch));
+          out.getContext("2d")!.drawImage(source, region.x, region.y, region.width, region.height, 0, 0, out.width, out.height);
+          patches.set(coverKey(block.id, cover), out.toDataURL());
+        } catch {
+          // The block's paper colour underneath still covers the old words.
+        }
+      }
+    }
+    return patches;
+  }, [picture, covering, page, retyped]);
   // Words of a PDF's own text moved down by lines set past a column.
   const at = own ? wideAt(layouts) : NO_SHIFTS;
 
@@ -428,20 +501,27 @@ export function PageCanvas({
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
         {(covering ? page.blocks : []).flatMap((block) =>
-          (retyped.get(block.id)?.layout.covers ?? []).map((cover, index) => (
-            <div
-              key={`${block.id}:${index}`}
-              data-cover={block.id}
-              className="absolute"
-              style={{
-                left: cover.x * scale,
-                top: cover.y * scale,
-                width: cover.width * scale,
-                height: cover.height * scale,
-                backgroundColor: block.background,
-              }}
-            />
-          )),
+          (retyped.get(block.id)?.layout.covers ?? []).flatMap((raw) => {
+            const cover = clampCover(raw, page.blocks);
+            if (!cover) return [];
+            const patch = coverPatches.get(coverKey(block.id, cover));
+            return [
+              <div
+                key={coverKey(block.id, cover)}
+                data-cover={block.id}
+                className="absolute"
+                style={{
+                  left: cover.x * scale,
+                  top: cover.y * scale,
+                  width: cover.width * scale,
+                  height: cover.height * scale,
+                  backgroundColor: patch ? undefined : block.background,
+                  backgroundImage: patch ? `url(${patch})` : undefined,
+                  backgroundSize: patch ? `${cover.width * scale}px ${cover.height * scale}px` : undefined,
+                }}
+              />,
+            ];
+          }),
         )}
       </div>
 
