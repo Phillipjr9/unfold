@@ -263,14 +263,21 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
                 }
               }
             }
-            if (Math.max(...donor) - Math.min(...donor) > 55) strength *= 0.4;
+            // Damp a donor far more coloured than the paper itself — a stamp
+            // or seal stroke — but not one merely as coloured as a patterned
+            // paper already is: there the colour is the pattern, and muting
+            // it is what left patches looking washed and blurry.
+            if (Math.max(...donor) - Math.min(...donor) > Math.max(...region.paper) - Math.min(...region.paper) + 55) strength *= 0.4;
             strength /= 1 + deep * 0.02;
           }
         }
         const at = ((y0 + j - top) * image.width + (x0 + i - left)) * 4;
         for (let c = 0; c < 3; c += 1) {
           const base = (above[i][c] * wt + below[i][c] * wb + before[j][c] * wl + after[j][c] * wr) / total;
-          image.data[at + c] = base + residual[c] * strength + jitter * (strength > 0 ? 0.35 : 1);
+          // The mirrored grain is amplified a little: the interpolated base
+          // is smooth by construction, and at full strength the patch beside
+          // rough paper measured visibly softer than its surroundings.
+          image.data[at + c] = base + residual[c] * strength * 1.5 + jitter * (strength > 0 ? 0.35 : 1);
         }
         image.data[at + 3] = 255;
       }

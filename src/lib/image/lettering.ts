@@ -678,8 +678,9 @@ export async function letteringFor(
   // The picture's own letters, when there are any, always outrank a library
   // face that merely fits well: a reshaped look-alike is still a different
   // font, and words set in it stop looking like the page they came from.
-  // The matched face remains for letters the picture lacks, and for sizes
-  // too small to cut apart cleanly.
+  // Their spacing comes from the print too, below. The matched face remains
+  // for letters the picture lacks, and for sizes too small to cut apart
+  // cleanly.
   if (matched && size < SMALLEST_REUSED) return matched;
   // Lettering this small loses its dots and fine strokes when cut apart, and its
   // spacing when set letter by letter. Type in the matched font reads truer.
@@ -708,14 +709,21 @@ export async function letteringFor(
     if (source) sources.push(source);
   }
   const same = sources.filter((source) => source.type.family.id === type.family.id);
-  const own = same.flatMap((source) => source.letters);
-  if (own.length < 2) return matched;
+  // The block's own cut letters outrank every guess about its family: the
+  // family the matcher settled on, and the family the print was later matched
+  // to, can both differ from each other while the letters cut from this very
+  // block are certainly the right ones. Gating the pool on either guess left
+  // blocks whose two guesses disagreed with no letters of their own at all,
+  // so they fell back to the matched face wholesale — a different font.
+  const mineFirst = block.original ? await read(block) : null;
+  const reference = mineFirst && mineFirst.letters.length >= 2 ? mineFirst.letters : same.flatMap((source) => source.letters);
+  if (reference.length < 2) return matched;
 
   // Text matched to another family may still be the same font; its letters say.
   const others = sources.filter((source) => {
-    if (source.type.family.id === type.family.id || Math.abs(Math.log(source.size / size)) > 0.12) return false;
+    if (source === mineFirst || same.includes(source) || Math.abs(Math.log(source.size / size)) > 0.12) return false;
     const agreement = source.letters.flatMap((letter) => {
-      const twin = own.find((candidate) => candidate.char === letter.char && candidate.whole);
+      const twin = reference.find((candidate) => candidate.char === letter.char && candidate.whole);
       if (!twin || !/[\p{L}\p{N}]/u.test(letter.char)) return [];
       const inner = (from: Letter): Box => ({
         x: Math.round(from.core.x * from.res),
@@ -727,14 +735,17 @@ export async function letteringFor(
     });
     return agreement.length >= 3 && median(agreement) >= 0.72;
   });
-  const lenders = [...same, ...others];
+  const lenders = [...new Set([...(mineFirst ? [mineFirst] : []), ...same, ...others])];
+  const own = lenders.flatMap((source) => source.letters);
+  if (own.length < 2) return matched;
   await loadLibraryFace(type.family, type.weight, type.italic, `${block.text} ${lenders.map((s) => s.letters.map((l) => l.char).join("")).join("")}`);
 
   const pool = new Map<string, Letter[]>();
   for (const source of lenders) {
     for (const letter of source.letters) pool.set(letter.char, [...(pool.get(letter.char) ?? []), letter]);
   }
-  const printedHere = same.find((source) => source.letters[0]?.block === block.id)?.letters;
+  const printedHere =
+    mineFirst && mineFirst.letters.length ? mineFirst.letters : same.find((source) => source.letters[0]?.block === block.id)?.letters;
   // The block's own letters say how heavy and what colour it was printed.
   const measured = printedHere && printedHere.length >= 4 ? printedHere : [...pool.values()].flat();
   const strokes = measured.map((letter) => letter.stroke).filter((stroke) => stroke > 0);
@@ -764,8 +775,8 @@ export async function letteringFor(
   const extra = extras.length >= 3 ? median(extras) * size : 0;
   // The block's own word spaces say the most; failing those, others set alike.
   const usual = (from: Source[]) => from.flatMap((source) => source.spaces).filter((value) => value > 0.08 && value < 0.9);
-  const alike = same.filter((source) => Math.abs(source.type.spacing - type.spacing) < 0.03);
-  const spaces = [same.filter((source) => source.letters[0]?.block === block.id), alike, same]
+  const alike = lenders.filter((source) => Math.abs(source.type.spacing - type.spacing) < 0.03);
+  const spaces = [lenders.filter((source) => source.letters[0]?.block === block.id), alike, lenders]
     .map(usual)
     .find((values) => values.length > 0);
   const space = spaces ? (median(spaces) + type.spacing) * size : libraryGap(type, size, "n ", "n") + extra + type.spacing * size;
@@ -870,6 +881,23 @@ export async function letteringFor(
     return Math.abs(scale - 1) < 0.04 ? 1 : scale;
   };
 
+  // Clear space between neighbouring ink, as printed: a seen pair's step
+  // between ink middles, less the halves of the two ink boxes. A pair the
+  // picture never set together — the usual case once a word is edited — is
+  // then spaced by this picture's own ink widths plus this gap. Spacing it
+  // from a library face's advances instead pulled edited letters apart
+  // whenever that face was wider than the print, as a look-alike usually is.
+  const inkGaps: number[] = [];
+  for (const [pair, seenSteps] of steps) {
+    const [leftChar, rightChar] = [...pair];
+    const leftLetter = leftChar ? found(leftChar) : undefined;
+    const rightLetter = rightChar ? found(rightChar) : undefined;
+    if (!leftLetter || !rightLetter) continue;
+    const stepPx = (median(seenSteps) + type.spacing) * size;
+    inkGaps.push(stepPx - (leftLetter.core.width * scaleOf(leftLetter) + rightLetter.core.width * scaleOf(rightLetter)) / 2);
+  }
+  const inkGap = inkGaps.length ? Math.min(0.6 * size, Math.max(-0.05 * size, median(inkGaps))) : undefined;
+
   /** Letters in place, their ink measured from the pen. */
   const compose = (text: string) => {
     const set: Placing[] = [];
@@ -890,9 +918,13 @@ export async function letteringFor(
       } else if (spaced > 0) {
         x = end + space * spaced;
       } else {
-        const seen = steps.get(before + char);
-        const step = seen ? (median(seen) + type.spacing) * size : libraryStep(type, size, before, char) + extra;
         const last = set[set.length - 1];
+        const seen = steps.get(before + char);
+        const step = seen
+          ? (median(seen) + type.spacing) * size
+          : inkGap !== undefined
+            ? (last.letter.core.width * last.scale + width) / 2 + inkGap
+            : libraryStep(type, size, before, char) + extra;
         x = last.x + (last.letter.core.width * last.scale) / 2 + step - width / 2;
       }
       set.push({ letter, x, top: letter.top * scale, scale });
@@ -905,44 +937,14 @@ export async function letteringFor(
     return { set, advance, left: set.length ? -set[0].x : 0, right: end };
   };
 
-  // Where the font is known closely enough to say where letters go, but not so
-  // closely that its shapes are surely the print's: the picture's own letters,
-  // each where the font's pen puts it, and the font's for any it lacks.
-  if (matched) {
-    const usable = (letter: Letter | undefined): letter is Letter =>
-      Boolean(letter && letter.whole && letter.likeness > 0.55 && Math.abs(Math.log(scaleOf(letter))) < 0.08);
-    return {
-      ...matched,
-      matched: undefined,
-      missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !usable(found(char))))],
-      paint: (target, text, x, baseline, turned, color, style) => {
-        // A word unlike the rest of the block has no letters to lend it.
-        if (style && (style.bold !== undefined || style.italic !== undefined)) {
-          matched.paint(target, text, x, baseline, turned, color, style);
-          return;
-        }
-        const angle = (turned * Math.PI) / 180;
-        let before = "";
-        for (const char of text.normalize("NFC")) {
-          if (!/\s/.test(char)) {
-            const glyph = matched.measure(char);
-            // Measured with the letters before it, so that pairs are kerned.
-            const pen = before ? matched.measure(before + char).advance - glyph.advance : 0;
-            const letter = found(char);
-            if (usable(letter)) {
-              const scale = scaleOf(letter);
-              const along = pen + (glyph.right - glyph.left - letter.core.width * scale) / 2;
-              paintLetter(target, { letter, x: along, top: letter.top * scale, scale }, x, baseline, angle, color ? rgb(color) : ink);
-            } else {
-              matched.paint(target, char, x + pen * Math.cos(angle), baseline + pen * Math.sin(angle), turned, color);
-            }
-          }
-          before += char;
-        }
-      },
-    };
-  }
-
+  // The picture's own letters are placed by the picture's own spacing above,
+  // never into a matched face's slots: where that face is a look-alike rather
+  // than the print's font, its wider advances left the edited letters
+  // separated, and its glyphs replaced the originals outright wherever a cut
+  // letter was judged unusable. The matched face now serves only as the
+  // fallback above when the picture has no letters to lend, as the model the
+  // missing letters are fitted to (`draw`), and for words set in a different
+  // weight or slant than their block.
   const shades = block.isNew ? new Map<string, string>() : shadesOf(context, page, block, null);
   return {
     shade: (color) => shades.get(color) ?? color,
@@ -952,7 +954,12 @@ export async function letteringFor(
     },
     space,
     missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !found(char)))],
-    paint: (target, text, x, baseline, turned, color) => {
+    paint: (target, text, x, baseline, turned, color, style) => {
+      // A word unlike the rest of the block has no letters to lend it.
+      if (style && (style.bold !== undefined || style.italic !== undefined) && matched) {
+        matched.paint(target, text, x, baseline, turned, color, style);
+        return;
+      }
       const angle = (turned * Math.PI) / 180;
       const level = block.isNew ? baseline : settled(x, baseline, angle);
       for (const item of compose(text).set) {

@@ -1048,7 +1048,10 @@ export async function composePicture(
     const placed = seated ? { ...sized, ...seated, limit } : sized;
     const room = block.isNew || !value ? 1 : fitOf(placed, page, (text) => measure(text).advance);
     if (room < 1) {
-      sized = { ...sized, fontSize: block.fontSize * room };
+      // From the size in hand, not the block's: `sized` may already carry the
+      // height fit, and losing it here would scale the picture's own letters
+      // by room/heightFit instead of by room when they are cut again below.
+      sized = { ...sized, fontSize: sized.fontSize * room };
       lettering = await letteringFor(letters, picture, page, sized);
       measure = lettering ? inPoints(lettering, sx) : measurer(sized, resolved);
     }
