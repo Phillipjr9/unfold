@@ -325,6 +325,10 @@ async function readLeftover(
       const bare = line.text.replace(/[-\u00b7.,/\s]/g, "");
       const stray = [...bare].filter((char) => !/\d/.test(char)).length;
       const score = line.confidence - stray * 15;
+      // A reading this clean will not be beaten by another size: stop
+      // paying for tries. (Busy pictures have hundreds of clusters;
+      // most reads are spent here.)
+      if (line.confidence >= 88 && stray === 0) return found;
       if (score > bestScore) {
         bestScore = score;
         best = found;
@@ -465,22 +469,47 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
     return w > 0 && h > 0 ? w * h : 0;
   };
   const readBoxes: OcrBox[] = [];
-  const sweep = async (clusters: OcrBox[], canvas: HTMLCanvasElement, strict: boolean) => {
+  // Clusters the neutral rendering already read plausibly (accepted or not):
+  // the darkest-ink rendering would only re-read the same strokes, so the
+  // second strict sweep skips them. Clusters it read nothing from — coloured
+  // print it excludes — still get their turn there.
+  const plausibleBoxes: OcrBox[] = [];
+  const sweep = async (
+    clusters: OcrBox[],
+    canvas: HTMLCanvasElement,
+    strict: boolean,
+    skipPlausible = false,
+  ) => {
     for (const cluster of clusters) {
       if (!strict && onAnEdge(restPixels, cluster)) continue;
       const area = (cluster.x1 - cluster.x0) * (cluster.y1 - cluster.y0);
       if (readBoxes.some((box) => overlapArea(box, cluster) >= area * 0.6)) continue;
+      if (skipPlausible && plausibleBoxes.some((box) => overlapArea(box, cluster) >= area * 0.6)) continue;
       const found = await readLeftover(worker, canvas, cluster, strict ? plausible : certain);
-      const read = strict
+      if (strict && found.length > 0) plausibleBoxes.push(cluster);
+      // Two letters standing taller than wide are an ornament read as text,
+      // not a word: genuine lettering a word long is wider than it is tall.
+      const notOrnament = (line: OcrLine) =>
+        !(
+          readable(line.text) <= 2 &&
+          line.box.x1 - line.box.x0 < (line.box.y1 - line.box.y0) * 0.6
+        );
+      const read = (strict
         ? found.filter(
             (line) =>
               readable(line.text) >= 3 &&
               (line.confidence >= 85 ||
                 (line.confidence >= 60 && digitLine(line.text))),
           )
-        : found;
+        : found
+      ).filter(notOrnament);
       const spanned = read.reduce((sum, line) => sum + (line.box.x1 - line.box.x0), 0);
-      const tall = read.every((line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * 0.5);
+      // Strict clusters can swallow a ruled border above and below the
+      // lettering, making the cluster far taller than the line; the strict
+      // confidence gates above are what keep such clusters honest.
+      const tall = read.every(
+        (line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * (strict ? 0.35 : 0.5),
+      );
       if (spanned < (cluster.x1 - cluster.x0) * (strict ? 0.75 : 0.6) || !tall) continue;
       let placed = false;
       for (const line of read) {
@@ -496,7 +525,7 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
   const strictClusters = findClusters(left, 0.12, 200);
   if (strictClusters.length > 0) {
     await sweep(strictClusters, neutralCanvas(restPixels, left), true);
-    await sweep(strictClusters, inkCanvas(left, true), true);
+    await sweep(strictClusters, inkCanvas(left, true), true, true);
   }
   if (fromPage.length > 0) {
     await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);

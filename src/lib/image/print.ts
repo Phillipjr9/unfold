@@ -161,6 +161,51 @@ function colourOf(samples: Sample[], own: number[], face: Face, found: Fit): Rgb
 type Shaping = { stretch: number; slant: number; bolden: number };
 const UNSHAPED: Shaping = { stretch: 1, slant: 0, bolden: 0 };
 
+/**
+ * How far the print leans, measured rather than searched for: the ink's
+ * centre column drifts as rows go down by the shear the print was set with
+ * (tops leaning right, as italic does, drift the centre right toward the
+ * top). Returns the median lean across the samples, 0 when none speak.
+ */
+function leanOf(samples: Sample[]): number {
+  const estimates: number[] = [];
+  for (const sample of samples) {
+    const { cover, width, height } = sample;
+    const rows: Array<[number, number, number]> = [];
+    for (let y = 0; y < height; y += 1) {
+      let mass = 0;
+      let weighted = 0;
+      for (let x = 0; x < width; x += 1) {
+        const ink = cover[y * width + x];
+        mass += ink;
+        weighted += ink * x;
+      }
+      if (mass > 2) rows.push([y, weighted / mass, mass]);
+    }
+    if (rows.length < 5) continue;
+    let sw = 0;
+    let sy = 0;
+    let sc = 0;
+    let syy = 0;
+    let syc = 0;
+    for (const [y, cx, mass] of rows) {
+      sw += mass;
+      sy += mass * y;
+      sc += mass * cx;
+      syy += mass * y * y;
+      syc += mass * y * cx;
+    }
+    const denom = sw * syy - sy * sy;
+    if (denom <= 0) continue;
+    // Centre columns follow cx = a - slant * y under a shear about the
+    // baseline, so the fitted slope's negation is the lean.
+    estimates.push(-((sw * syc - sy * sc) / denom));
+  }
+  if (estimates.length === 0) return 0;
+  estimates.sort((a, b) => a - b);
+  return estimates[estimates.length >> 1];
+}
+
 async function identify(context: CanvasRenderingContext2D, page: PageState, block: TextBlock): Promise<Print | null> {
   const original = block.original;
   if (!original || !block.lines?.some((line) => line.words?.length)) return null;
@@ -214,20 +259,30 @@ async function identify(context: CanvasRenderingContext2D, page: PageState, bloc
    */
   const reshaped = (start: Trial): Trial => {
     let current = start;
+    // Hard-sheared print sits far from upright, past where small steps
+    // improve the fit by enough to be kept one at a time. Jump straight to
+    // the lean the print itself measures, then let the steps below refine.
+    const seededSlant = Math.min(0.35, Math.max(-0.35, leanOf(current.samples)));
+    if (Math.abs(seededSlant - current.shaping.slant) > 0.02) {
+      const seeded = trial(current.base, { ...current.shaping, slant: seededSlant });
+      if (seeded && seeded.found.error < current.found.error - 0.002) current = seeded;
+    }
     const moves: Array<[number, number, number]> = [
       [0.94, 0, 0],
       [1.06, 0, 0],
+      [1, 0.1, 0],
+      [1, -0.1, 0],
       [1, 0.05, 0],
       [1, -0.05, 0],
       [1, 0, 0.012],
       [1, 0, 0.024],
     ];
-    for (let round = 0; round < 5 && current.found.error >= 0.04; round += 1) {
+    for (let round = 0; round < 6 && current.found.error >= 0.04; round += 1) {
       let moved = false;
       for (const [stretchBy, slantBy, boldenBy] of moves) {
         const shaping: Shaping = {
           stretch: Math.min(1.35, Math.max(0.72, current.shaping.stretch * stretchBy)),
-          slant: Math.min(0.2, Math.max(-0.2, current.shaping.slant + slantBy)),
+          slant: Math.min(0.35, Math.max(-0.35, current.shaping.slant + slantBy)),
           bolden: Math.min(0.05, Math.max(0, current.shaping.bolden + boldenBy)),
         };
         if (
