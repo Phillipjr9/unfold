@@ -289,7 +289,7 @@ export function Inspector({
   }`;
   const engineHelp = aiStatus?.generative
     ? aiStatus.hint
-    : "Built-in engine · polish, tone, shorten, summarize, plain language, lists, casing, styling, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
+    : "Built-in engine · polish, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
   const historyBusy = snapshotBusy || restoringRevisionId !== null;
   const badge = selectedBlock
     ? selectedBlock.isNew

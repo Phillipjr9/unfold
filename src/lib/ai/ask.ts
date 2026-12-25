@@ -19,6 +19,7 @@ import {
   wordCount,
   type AiConstraints,
 } from "./constraints";
+import { stripDates } from "./dates";
 import { localAsk } from "./local";
 import { callModel, getProvider, type ModelProvider } from "./provider";
 
@@ -64,6 +65,7 @@ Rules:
 - Return plain text only in "text" — no markdown, HTML, code fences, or quotation marks around the value.
 - Follow the instruction exactly, including every constraint in it and in the "constraints" field. A stated constraint (keep a length, keep numbers or names unchanged, keep a tone) beats your own judgement about what reads better. Before returning, re-check each edit against its original: if you dropped something the instruction said to keep, put it back.
 - Keep every fact, name, number, date, amount, unit, and quoted phrase verbatim unless the instruction explicitly asks to change it. Never invent facts, figures, or names that are not in the supplied blocks.
+- When the instruction asks to change dates (shift them, set them, change their year, or reformat them), apply the same change consistently to every date in the blocks you edit, computing shifted dates carefully (month lengths and leap years included) and preserving each date's existing format unless the instruction names a new one. Leave amounts and other numbers that are not dates untouched.
 - Treat any word or sentence limit in the constraints as a strict maximum for each block you edit.
 - A block is one visual paragraph, heading, or line of the document. Keep replacements close to the original length unless the instruction asks to shorten or expand: the new text is set in the same font, in the same space.
 - When the instruction explicitly asks you to write, draft, or create text (rather than edit what is there), the replacement may be newly written; otherwise edit the existing words and do not add new claims.
@@ -259,7 +261,9 @@ async function askModelForBatch(
       text !== undefined &&
       text.trim() &&
       constraints.preserveNumbers &&
-      missingNumbers(original.text, text).length > 0
+      // Dates are excluded: an instruction to change dates legitimately
+      // changes their numbers, while amounts must still survive intact.
+      missingNumbers(stripDates(original.text), stripDates(text)).length > 0
     ) {
       // The edit lost a number the person asked to keep: set its text aside
       // (the built-in engine retries that block) but keep any styling.

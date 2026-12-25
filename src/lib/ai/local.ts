@@ -11,6 +11,13 @@ import {
   missingNumbers,
   parseAiConstraints,
 } from "./constraints";
+import {
+  applyDateActionToText,
+  findDateTokens,
+  formatDateLong,
+  inferNumericOrder,
+  parseDateInstruction,
+} from "./dates";
 
 type LocalResult = { edits: AiEdit[]; message: string };
 type TextMap = [RegExp, string];
@@ -975,6 +982,63 @@ export function localAsk(
     return {
       edits: [{ blockId: block.id, text: polishSegment(title) }],
       message: `Renamed the title to “${polishSegment(title)}”.`,
+    };
+  }
+
+  // Date surgery comes before find-and-replace so that “change all dates
+  // from 2025 to 2026” is read as re-yearing the dates, not as replacing a
+  // phrase. Every date in scope is shifted/set/reformatted in its own
+  // format; amounts and other numbers are untouched.
+  const dateAction = parseDateInstruction(trimmedInstruction);
+  if (dateAction) {
+    const allTokens = usable.flatMap((block) => findDateTokens(block.text));
+    if (allTokens.length === 0) {
+      return {
+        edits: [],
+        message:
+          "I couldn’t find any dates in that scope, so nothing changed. Select the statement or page with the dates, or switch to the whole document.",
+      };
+    }
+    const order = inferNumericOrder(allTokens);
+    const edits = collectEdits(usable, (block) => {
+      const next = applyDateActionToText(block.text, dateAction, order);
+      return next !== block.text ? next : null;
+    });
+    if (edits.length === 0) {
+      return {
+        edits: [],
+        message:
+          dateAction.kind === "setYear" && dateAction.fromYear !== undefined
+            ? `None of the dates in scope were in ${dateAction.fromYear}, so I left them as they were.`
+            : "Those dates already match that request, so nothing changed.",
+      };
+    }
+    let phrase: string;
+    if (dateAction.kind === "shift") {
+      const amount = Math.abs(dateAction.amount);
+      const unit = `${dateAction.unit}${amount === 1 ? "" : "s"}`;
+      phrase = `Moved every date ${amount} ${unit} ${dateAction.amount < 0 ? "earlier" : "later"}`;
+    } else if (dateAction.kind === "setYear") {
+      phrase =
+        dateAction.fromYear !== undefined
+          ? `Updated dates from ${dateAction.fromYear} to ${dateAction.year}`
+          : `Set every date’s year to ${dateAction.year}`;
+    } else if (dateAction.kind === "setDate") {
+      phrase = `Set every date to ${formatDateLong(dateAction.date)}`;
+    } else {
+      const label =
+        dateAction.target === "iso"
+          ? "ISO format (YYYY-MM-DD)"
+          : dateAction.target === "us"
+            ? "US format (MM/DD/YYYY)"
+            : dateAction.target === "uk"
+              ? "UK format (DD/MM/YYYY)"
+              : "written-out dates (January 31, 2026)";
+      phrase = `Converted every date to ${label}`;
+    }
+    return {
+      edits,
+      message: `${phrase} in ${countLabel(edits.length)}.`,
     };
   }
 

@@ -63,7 +63,7 @@ const FALLBACK_AI_STATUS: AiStatus = {
   label: "Local engine",
   generative: false,
   model: null,
-  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, and find-and-replace — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
+  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {

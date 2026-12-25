@@ -135,7 +135,7 @@ export function getAiStatus(): AiStatus {
       label: "Local engine",
       generative: false,
       model: null,
-      hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and keeps numbers or names when you ask it to. Connect a model key on the server for freeform rewrites, drafting, and translation.",
+      hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes — shift, set, re-year, or reformat every date in, say, a statement — and keeps numbers or names when you ask it to. Connect a model key on the server for freeform rewrites, drafting, and translation.",
     };
   }
   return {

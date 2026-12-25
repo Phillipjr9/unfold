@@ -21,6 +21,7 @@ const BUILT_IN_IDEAS = [
   "Keep every number, just fix grammar",
   "Turn this into a numbered list",
   "Replace “Friday” with “Monday”",
+  "Shift every date by 30 days",
 ];
 
 /** Shown instead once a model is connected, which takes free-form requests. */
