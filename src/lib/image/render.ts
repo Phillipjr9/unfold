@@ -142,7 +142,7 @@ function drawLines(
   }
 }
 
-/** What was printed of a block, painted out in its paper from a canvas that has none of the page in it. `measure` is the face the block's words are set in now. */
+/** What was printed of a block, painted out in its paper. `measure` is the face the block's words are set in now. */
 async function eraseFromBare(context: CanvasRenderingContext2D, page: PageState, block: TextBlock, lines: TextLine[], input: Fonts, measured: Measured) {
   const own = block.original?.fontSize ?? block.fontSize;
   if (!lines.length) return;
@@ -168,17 +168,6 @@ async function eraseFromBare(context: CanvasRenderingContext2D, page: PageState,
   // The PDF's own words: set again as they were printed, in the block's paper.
   const printed = printedAs(block);
   drawText(context, { ...printed, color: block.background }, await setText(context, { ...block, lines }, page, input, lines, { ...measured, metrics: { ascent: 0.9, descent: 0.23 } }));
-}
-
-/** The page with nothing on it but its paper. */
-function blankCanvas(page: PageState, like: HTMLCanvasElement): HTMLCanvasElement {
-  const canvas = document.createElement("canvas");
-  canvas.width = like.width;
-  canvas.height = like.height;
-  const context = canvas.getContext("2d")!;
-  context.fillStyle = page.background;
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  return canvas;
 }
 
 async function sourceCanvas(page: PageState, from: PictureSource): Promise<HTMLCanvasElement> {
@@ -207,9 +196,10 @@ async function sourceCanvas(page: PageState, from: PictureSource): Promise<HTMLC
 /**
  * Draw `page` as a picture, as `renderPicture` saves it: every word printed on
  * it taken out where it changed, room made for longer text, and the new words
- * set in their place. With `only`, the canvas has none of the page in it: it
- * is given the page's paper, with every changed word painted out of it and set
- * again, and whatever moved, and nothing else.
+ * set in their place. The canvas always starts as the whole rendered page, so
+ * everything that didn't change stays. With `only` (a page of a PDF's own
+ * text), only the changed blocks are painted out and set again, measured
+ * against the page as printed.
  */
 export async function drawPicture(
   page: PageState,
@@ -219,7 +209,7 @@ export async function drawPicture(
   const input: Fonts = { fonts: from.fonts ?? [] };
   const original = page.sourcePageIndex !== null && !page.blocks.some((block) => block.ocr);
   const whole = await sourceCanvas(page, from);
-  const canvas = only ? blankCanvas(page, whole) : whole;
+  const canvas = whole;
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   // The picture as printed, before anything is painted over it: letters are cut from it and the print's font read on it.
   const pristine = document.createElement("canvas");
@@ -243,7 +233,7 @@ export async function drawPicture(
     for (const [id, layout] of await layoutRetyped(state, (block) => typed.get(block.id)!.setting(), moved, kept)) typed.get(id)!.layout = layout;
     return [...typed.entries()].filter(([, set]) => set.layout.reset).map(([id]) => id);
   };
-  /** Where something is painted out of the page as it was printed: on a canvas with no page in it, that goes on the canvas itself. */
+  /** Where something is painted out of the page as it was printed: the drawing canvas itself. */
   const printedOn = context;
 
   // Changed words are placed first: it decides what has to be painted out.
@@ -306,7 +296,7 @@ export async function drawPicture(
     // What was printed where new words now go is painted out before anything is set, as in the editor.
     // A page of the PDF's own text paints over what its moved words ran over once it has drawn the rest of it.
     if (only) {
-      // Nothing of the page is in the canvas: what changed is painted out in the block's own paper, and set again in its place.
+      // What changed is painted out in the block's own paper, and set again in its place.
       context.save();
       context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
       for (const block of retypedBlocks(page)) {
@@ -331,7 +321,7 @@ export async function drawPicture(
       paintCovers(printedOn, source(page), coversOf());
       if (bare.length) erasePrinted(printedOn, bare);
     }
-    // On a canvas with no page in it, words set again in their own face are measured in it, so they are set where they were printed.
+    // With `only`, words set again in their own face are measured against the page as printed, so they are set where they were printed.
     const again = new Map<string, Setting2>();
     if (only) {
       for (const block of retypedBlocks(page)) {
@@ -429,6 +419,20 @@ export async function drawPicture(
   }
   context.save();
   context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
+
+  if (only && shifts.length) {
+    // The canvas holds the whole page, so a block that only moved down must be
+    // painted out where it was printed or its words would appear twice: at
+    // their old place, in the rendered page, and at their new one, drawn below.
+    for (const block of printed.blocks) {
+      if (block.isNew || block.edited || !block.lines?.length) continue;
+      const moved = typed.has(block.id)
+        ? block.lines.some((line) => shiftAt(shifts, line.x + line.width / 2, line.baseline) !== 0)
+        : !block.ocr && shiftOf(shifts, printedBlock(block)) !== 0;
+      if (!moved) continue;
+      await eraseFromBare(context, page, block, block.lines, input, typed.get(block.id) ?? (await setOn(block, printed)));
+    }
+  }
 
   for (const block of printed.blocks) {
     const done = composed.get(block.id);

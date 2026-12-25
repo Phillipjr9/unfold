@@ -76,9 +76,8 @@ type Redrawn = PictureDrawing & { of: PageState };
 /**
  * The page drawn the way it is saved: `drawPicture`, the same drawing the
  * JPEG, the PNG and the PDF export use. It is shown in place of the page's
- * own image once anything on the page changed. A page of a PDF's own text
- * is drawn only where its words moved; until then its changed words are set
- * on top as they are typed.
+ * own image once anything on the page changed. Until then, a page of a PDF's
+ * own text keeps its image with its changed words set on top as they are typed.
  */
 function useRedrawnPicture(
   page: PageState,
@@ -332,8 +331,8 @@ function labelFor(block: TextBlock, index: number): string {
 /**
  * The visible page is the original rendered as an image. Editable blocks sit
  * on top as transparent hotspots. Once a block changes, the page is drawn
- * again the way it will be saved and that drawing is shown in place of the
- * image. Everything else on the page is never touched.
+ * again the way it will be saved — the whole page, changed words set in their
+ * place — and that drawing is shown in place of the image.
  */
 export function PageCanvas({
   page,
