@@ -295,6 +295,27 @@ export async function drawPicture(
     }
     // What was printed where new words now go is painted out before anything is set, as in the editor.
     // A page of the PDF's own text paints over what its moved words ran over once it has drawn the rest of it.
+    // The changed lines' covers are painted out whole: painting only over the
+    // old glyphs' shapes leaves their halos behind whenever the face or
+    // position they are painted in is a fraction off the print's.
+    const paintOutCovers = () => {
+      if (room.covers.length && original) {
+        paintCovers(printedOn, source(page), coversOf());
+        if (room.shifts.length) {
+          for (const cover of room.covers) paintCovers(printedOn, source(page), [cover]);
+          for (const each of made) erasePrinted(printedOn, coverLinesOf(each.block, each.lines, each.at));
+        } else erasePrinted(printedOn, room.covers);
+      } else if (!original) {
+        // Printed lines that new words were set over, and the place words moved down were printed in, are bare.
+        bare = took();
+        paintCovers(printedOn, source(page), coversOf());
+        if (bare.length) erasePrinted(printedOn, bare);
+      } else if (only) {
+        // A PDF's own page with nothing moved for room: `composePicture` is
+        // given no covers below in this mode, so paint the changed lines here.
+        paintCovers(printedOn, source(page), coversOf());
+      }
+    };
     if (only) {
       // What changed is painted out in the block's own paper, and set again in its place.
       context.save();
@@ -309,17 +330,9 @@ export async function drawPicture(
         context.fillRect(block.x - 1, block.y - 1, block.width + 2, block.height + 2);
       }
       context.restore();
-    } else if (room.covers.length && original) {
-      paintCovers(printedOn, source(page), coversOf());
-      if (room.shifts.length) {
-        for (const cover of room.covers) paintCovers(printedOn, source(page), [cover]);
-        for (const each of made) erasePrinted(printedOn, coverLinesOf(each.block, each.lines, each.at));
-      } else erasePrinted(printedOn, room.covers);
-    } else if (!original) {
-      // Printed lines that new words were set over, and the place words moved down were printed in, are bare.
-      bare = took();
-      paintCovers(printedOn, source(page), coversOf());
-      if (bare.length) erasePrinted(printedOn, bare);
+      paintOutCovers();
+    } else {
+      paintOutCovers();
     }
     // With `only`, words set again in their own face are measured against the page as printed, so they are set where they were printed.
     const again = new Map<string, Setting2>();
@@ -417,22 +430,32 @@ export async function drawPicture(
       if (bare.length) erasePrinted(printedOn, bare);
     }
   }
-  context.save();
-  context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
-
   if (only && shifts.length) {
     // The canvas holds the whole page, so a block that only moved down must be
     // painted out where it was printed or its words would appear twice: at
     // their old place, in the rendered page, and at their new one, drawn below.
+    // Its printed lines are painted out whole, glyphs and halos alike.
+    const moved: TextBlock[] = [];
     for (const block of printed.blocks) {
       if (block.isNew || block.edited || !block.lines?.length) continue;
-      const moved = typed.has(block.id)
+      const gone = typed.has(block.id)
         ? block.lines.some((line) => shiftAt(shifts, line.x + line.width / 2, line.baseline) !== 0)
         : !block.ocr && shiftOf(shifts, printedBlock(block)) !== 0;
-      if (!moved) continue;
-      await eraseFromBare(context, page, block, block.lines, input, typed.get(block.id) ?? (await setOn(block, printed)));
+      if (gone) moved.push(block);
+    }
+    if (moved.length) {
+      context.save();
+      context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
+      for (const block of moved) {
+        await eraseFromBare(context, page, block, block.lines!, input, typed.get(block.id) ?? (await setOn(block, printed)));
+      }
+      context.restore();
+      for (const block of moved) paintCovers(context, page, coverLinesOf(block, block.lines!, []));
     }
   }
+
+  context.save();
+  context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
 
   for (const block of printed.blocks) {
     const done = composed.get(block.id);

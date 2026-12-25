@@ -215,6 +215,11 @@ export async function renderPicture(
       bare = took(typed);
       paintCovers(context, page, coversOf(typed));
       if (bare.length) erasePrinted(context, bare);
+    } else if (!room.covers.length) {
+      // A page of the PDF's own text with nothing moved for room: its changed
+      // lines are still painted out whole, or the old words show through
+      // behind the new ones as traces.
+      paintCovers(context, page, coversOf(typed));
     }
     const covers = [...coversOf(typed), ...room.covers];
     const grown = growthsOf(page, new Map([...typed].map(([id, set]) => [id, set.layout])), fitted);
