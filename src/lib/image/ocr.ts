@@ -152,6 +152,36 @@ async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrL
 
 const readable = (text: string) => text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
 
+/**
+ * Whether a reading looks like language rather than recognition noise.
+ * Tiny or patterned print makes the engine invent lines — symbol soup,
+ * the same letter over and over, consonant strings no word contains —
+ * often with confidence to spare. Real lines pass easily: digits, dates
+ * and common punctuation are all welcome here.
+ */
+function cleanText(text: string): boolean {
+  const chars = [...text].filter((char) => !/\s/.test(char));
+  if (chars.length === 0) return true;
+  const welcome = /[\p{L}\p{N}.,:/\-·•'’&()$€£¢%+#@]/u;
+  const symbols = chars.filter((char) => !welcome.test(char)).length;
+  if (symbols > chars.length * 0.25) return false;
+  // The same letter over and over is the engine filling in a blank it
+  // cannot actually read.
+  if (/([\p{L}])\1{4,}/iu.test(text)) return false;
+  // A long word with no vowel and no digit is a string of misread strokes.
+  for (const word of text.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    const letters = word.replace(/[^\p{L}]/gu, "");
+    if (
+      letters.length >= 6 &&
+      !/\d/.test(word) &&
+      !/[aeiouyàâäéèêëïîôöùûü]/iu.test(letters)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Specks and texture read as very unsure lines; those stay part of the picture. */
 function believable(line: OcrLine): boolean {
   const letters = readable(line.text);
@@ -287,7 +317,22 @@ function certain(line: OcrLine): boolean {
   // A lone letter here is nearly always an icon, a sliver or grain; a digit may be a quantity.
   if (characters === 1 && !/\p{N}/u.test(line.text)) return false;
   if (characters === 0 || line.confidence < (characters < 3 ? 85 : 70)) return false;
+  // Invented lines from tiny or patterned print read fluently but not like
+  // language; short readings keep the stricter confidence gate above.
+  if (characters >= 4 && !cleanText(line.text)) return false;
   return !line.words.some((word) => word.confidence < 50);
+}
+
+/**
+ * Tiny clusters are where recognition guesses most fluently, so a reading
+ * of one must clear a higher bar than certain — and must not be a single
+ * repeated character ("0000" off a halftone dot is not a footer).
+ */
+function tinyCertain(line: OcrLine): boolean {
+  if (!certain(line) || line.confidence < 82) return false;
+  const chars = [...line.text.replace(/\s/g, "")];
+  if (chars.length < 4) return false;
+  return !chars.every((char) => char === chars[0]);
 }
 
 /** Plausible, though not certain: the strict sweeps judge these further. */
@@ -479,13 +524,14 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
     canvas: HTMLCanvasElement,
     strict: boolean,
     skipPlausible = false,
+    accept?: (line: OcrLine) => boolean,
   ) => {
     for (const cluster of clusters) {
       if (!strict && onAnEdge(restPixels, cluster)) continue;
       const area = (cluster.x1 - cluster.x0) * (cluster.y1 - cluster.y0);
       if (readBoxes.some((box) => overlapArea(box, cluster) >= area * 0.6)) continue;
       if (skipPlausible && plausibleBoxes.some((box) => overlapArea(box, cluster) >= area * 0.6)) continue;
-      const found = await readLeftover(worker, canvas, cluster, strict ? plausible : certain);
+      const found = await readLeftover(worker, canvas, cluster, accept ?? (strict ? plausible : certain));
       if (strict && found.length > 0) plausibleBoxes.push(cluster);
       // Two letters standing taller than wide are an ornament read as text,
       // not a word: genuine lettering a word long is wider than it is tall.
@@ -530,13 +576,28 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
   // Fine print too small for the sweeps above, whose clusters start at 10px:
   // covered pages leave it behind and even an enlarged whole-page read can
   // miss low-contrast footnotes, stamps and fine labels. Each tiny leftover
-  // cluster is read on its own (enlarged many times over by readAlone); the
-  // sweep's certain gate and span checks are what keep specks and grain out.
+  // cluster is read on its own (enlarged many times over by readAlone), but
+  // tiny print is also where recognition invents fluent junk — a licence
+  // footer's "reading" off halftone dots, say — so these clusters must be
+  // tall enough to have strokes at all, clear of lines already read (their
+  // remnants are fragments, not more text), and pass tinyCertain above.
   const tinyClusters = findClusters(left, 0.12, 96, 5, 400)
-    .filter((box) => box.y1 - box.y0 < 12)
+    .filter((box) => box.y1 - box.y0 >= 6 && box.y1 - box.y0 < 12)
+    .filter(
+      (box) =>
+        !lines.some((line) => {
+          const pad = Math.max(2, (line.box.y1 - line.box.y0) * 0.3);
+          return overlaps(box, {
+            x0: line.box.x0 - pad,
+            y0: line.box.y0 - pad,
+            x1: line.box.x1 + pad,
+            y1: line.box.y1 + pad,
+          });
+        }),
+    )
     .slice(0, 40);
   if (tinyClusters.length > 0) {
-    await sweep(tinyClusters, leftover, false);
+    await sweep(tinyClusters, leftover, false, false, tinyCertain);
   }
   if (fromPage.length > 0) {
     await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);
