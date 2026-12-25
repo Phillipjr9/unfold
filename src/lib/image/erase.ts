@@ -223,7 +223,18 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
             const donor: Rgb = [image.data[atDonor], image.data[atDonor + 1], image.data[atDonor + 2]];
             const atBlur = (fj * image.width + fi) * 3;
             residual = [donor[0] - blurred[atBlur], donor[1] - blurred[atBlur + 1], donor[2] - blurred[atBlur + 2]];
-            strength = distance(donor, region.ink) < distance(donor, region.paper) ? 0.15 : 1;
+            // A donor contributes only from clean paper: itself ink, or in a
+            // neighbourhood the softened copy shows is not paper (a letter
+            // stands within a couple of pixels), mirroring it would ghost
+            // that letter — reversed — into the box. Dead donor, flat fill.
+            const donorInk = distance(donor, region.ink);
+            const donorPaper = distance(donor, region.paper);
+            const blurredPaper = distance(
+              [blurred[atBlur], blurred[atBlur + 1], blurred[atBlur + 2]],
+              region.paper,
+            );
+            strength =
+              donorInk < donorPaper ? (donorInk < 90 ? 0 : 0.15) : blurredPaper < 90 ? 1 : 0;
             if (Math.max(...donor) - Math.min(...donor) > 55) strength *= 0.4;
             strength /= 1 + deep * 0.02;
           }

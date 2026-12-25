@@ -132,6 +132,28 @@ function measurer(block: TextBlock, resolved: ResolvedFont): Measure {
 const slopeOf = (block: TextBlock) => Math.tan(((block.angle ?? 0) * Math.PI) / 180);
 
 /**
+ * How far a block's size must come down for its redrawn capitals to fit the
+ * ink height the line was read at. Block sizes are estimates — inherited
+ * from a block's first line, or from a neighbour's match — and a face whose
+ * capitals stand taller than the one it replaces overshoots them at the same
+ * nominal size, spilling over the lines above and below. Never above 1: a
+ * size that already fits, or a line whose height includes descenders the
+ * capital measure lacks, is left alone.
+ */
+function heightFitOf(block: TextBlock, resolved: ResolvedFont): number {
+  const line = block.lines?.[0];
+  if (!line?.height) return 1;
+  const context = document.createElement("canvas").getContext("2d")!;
+  context.font = canvasFont(resolved, 100);
+  const metrics = context.measureText("H");
+  const drawn =
+    ((metrics.actualBoundingBoxAscent ?? 0) + (metrics.actualBoundingBoxDescent ?? 0)) *
+    (block.fontSize / 100);
+  if (drawn <= 0) return 1;
+  return Math.min(1, line.height / drawn);
+}
+
+/**
  * Where the side of a frame or the end of a panel stops a block's lines growing:
  * the nearest column on each side where plain paper gives way, all at once, to
  * something that runs the whole height of the text and past it, as letters
@@ -942,15 +964,26 @@ export async function composePicture(
     const value = block.text.trim();
     const resolved = resolveFont(block, value, fonts);
     await loadFonts(resolved, value || " ");
-    let lettering = value ? await letteringFor(letters, picture, page, block) : null;
+    const heightFit = block.isNew ? 1 : heightFitOf(block, resolved);
+    const sizedBlock: TextBlock =
+      heightFit < 1
+        ? {
+            ...block,
+            fontSize: block.fontSize * heightFit,
+            original: block.original
+              ? { ...block.original, fontSize: block.original.fontSize * heightFit }
+              : block.original,
+          }
+        : block;
+    let lettering = value ? await letteringFor(letters, picture, page, sizedBlock) : null;
     // Added text the picture has no lettering for is typed like any other.
     if (block.isNew && !lettering) continue;
-    let measure = lettering ? inPoints(lettering, sx) : measurer(block, resolved);
+    let measure = lettering ? inPoints(lettering, sx) : measurer(sizedBlock, resolved);
     // Longer words stop at a frame's side, and at anything printed beside them.
     const own = block.isNew ? { left: 0, right: page.width } : limitsOf(letters, page, block);
     const beside = block.isNew ? own : roomBeside(page, block);
     const limit = { left: Math.max(own.left, beside.left), right: Math.min(own.right, beside.right) };
-    let sized: TextBlock = block.isNew ? block : { ...block, limit };
+    let sized: TextBlock = block.isNew ? block : { ...sizedBlock, limit };
     // New words set afresh where the printed ones could not take them: in the face and size that was chosen, as
     // small as they must be to keep to their line, over all that was printed there. The caller lays them out the same way.
     const afresh = !block.isNew ? resets?.get(block.id) : undefined;
@@ -1036,7 +1069,7 @@ export async function composePicture(
       : set.reset
         ? reset(set, page, measure)
       : stoodHere && block.lines?.length && set.original
-        ? standingPlan(block, stoodHere, saidOf(sized.text))
+        ? standingPlan(sizedBlock, stoodHere, saidOf(sized.text))
       : laidHere
         ? laidPlan(set, laidHere, measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles)
         : set.asPrinted !== undefined && set.lines?.length
