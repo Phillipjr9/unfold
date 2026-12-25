@@ -145,6 +145,12 @@ export async function renderPicture(
   }
 
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  // The picture as printed, before anything is painted over it: letters are cut from it and the print's font read on it.
+  const pristine = document.createElement("canvas");
+  pristine.width = canvas.width;
+  pristine.height = canvas.height;
+  const pristineContext = pristine.getContext("2d", { willReadFrequently: true })!;
+  pristineContext.drawImage(canvas, 0, 0);
   // The PDF's own changed words are placed first, to know what to paint out.
   let printed = page;
   const typed = new Map<string, Awaited<ReturnType<typeof setText>>>();
@@ -213,6 +219,7 @@ export async function renderPicture(
     const covers = [...coversOf(typed), ...room.covers];
     const grown = growthsOf(page, new Map([...typed].map(([id, set]) => [id, set.layout])), fitted);
     const result = await composePicture(context, page, input.fonts ?? [], {
+      letters: pristineContext,
       covers: own ? [] : [],
       grown,
       made: own ? made : [],
@@ -274,7 +281,12 @@ export async function renderPicture(
   for (const block of printed.blocks) {
     // Text read from a picture, and text set in its lettering, is drawn already.
     // A page drawn again has what was painted over painted out already.
-    if ((composed.has(block.id) && bare.length === 0) || (!block.isNew && !block.edited && !typed.has(block.id))) continue;
+    if (
+      composed.get(block.id)?.lettered ||
+      (composed.has(block.id) && bare.length === 0) ||
+      (!block.isNew && !block.edited && !typed.has(block.id))
+    )
+      continue;
     const set = typed.get(block.id);
     if (set?.layout.reset && block.ocr && !block.isNew) {
       // Words set afresh in their place: each line in the size it was set at, where the page was made bare of all that was printed there.

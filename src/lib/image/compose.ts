@@ -61,6 +61,8 @@ export type Composed = {
   fontSize?: number;
   /** What on the picture moved to make room for these words, and where the block's own words went. */
   shifts?: Shift[];
+  /** Set when the block's words were painted in the picture's own lettering, or in the font found for it: already on the picture, never to be drawn again. */
+  lettered?: boolean;
 };
 
 /** A picture's block with its words moved, by `dx` along the line and `dy` down. */
@@ -861,6 +863,7 @@ export async function composePicture(
   {
     typeset = true,
     picture = context.canvas,
+    letters: untouched,
     covers = [],
     grown = [],
     made = [],
@@ -887,6 +890,13 @@ export async function composePicture(
     bare?: Array<Rect & { color: string }>;
     /** Blocks read from a picture whose new words are set afresh in their place. */
     resets?: Map<string, Reset>;
+    /**
+     * The picture untouched, to cut letters from and read the print's font on,
+     * where the caller has already painted over `context` — as every caller
+     * must, to bare what new words ran over. Without it, letters are read from
+     * `context` itself, which must then still be as printed.
+     */
+    letters?: CanvasRenderingContext2D;
   } = {},
 ): Promise<{ composed: Map<string, Composed>; shifts: Shift[] }> {
   const composed = new Map<string, Composed>();
@@ -902,14 +912,14 @@ export async function composePicture(
   const sy = canvas.height / page.height;
 
   // Underlines and highlights would join letters up, so cut them from a copy without any.
-  let letters = context;
+  let letters = untouched ?? context;
   const barred = page.blocks.filter((block) => block.ocr && block.lines?.some((line) => line.rules));
   if (changed.length > 0 && barred.length > 0) {
     const copy = document.createElement("canvas");
     copy.width = canvas.width;
     copy.height = canvas.height;
     letters = copy.getContext("2d", { willReadFrequently: true })!;
-    letters.drawImage(canvas, 0, 0);
+    letters.drawImage(untouched?.canvas ?? canvas, 0, 0);
     for (const block of barred) undress(letters, page, block, block.lines!);
   }
   const bars: Array<{ block: TextBlock; bars: Bar[] }> = [];
@@ -1215,6 +1225,7 @@ export async function composePicture(
 
   for (const { block, plan, lettering } of plans) {
     if (!lettering) continue;
+    let painted = false;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
       // Lettering is cut at the size it was printed in: a piece set at another size is typeset in that size below.
@@ -1222,6 +1233,11 @@ export async function composePicture(
       lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0, piece.color, piece.style);
       piece.typeset = false;
       piece.fresh = true;
+      painted = true;
+    }
+    if (painted) {
+      const done = composed.get(block.id);
+      if (done && !done.lettered) composed.set(block.id, { ...done, lettered: true });
     }
   }
 

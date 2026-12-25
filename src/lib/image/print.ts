@@ -20,6 +20,13 @@ export type Print = {
   /** Font size in picture pixels, and extra space after each letter in ems. */
   size: number;
   spacing: number;
+  /**
+   * How the face is reshaped to pass for the print where the library has no
+   * face of its own: stretched sideways, leaned, or thickened, little by little.
+   */
+  stretch: number;
+  slant: number;
+  bolden: number;
   blur: number;
   ink: Rgb;
   grain: number;
@@ -36,12 +43,18 @@ export type Seated = { bold?: boolean; italic?: boolean };
  */
 const allowed = (size: number, blur: number) => (size < 20 ? 0.21 : size >= 28 && blur < 0.4 ? 0.13 : 0.175);
 
-export const faceOf = (print: Pick<Print, "family" | "weight" | "italic" | "spacing">, style: Seated = {}): Face => {
+export const faceOf = (
+  print: Pick<Print, "family" | "weight" | "italic" | "spacing" | "stretch" | "slant" | "bolden">,
+  style: Seated = {},
+): Face => {
   const weight = style.bold === undefined ? print.weight : style.bold ? 700 : 400;
   const italic = style.italic ?? print.italic;
   return {
     font: (px) => `${italic ? "italic " : ""}${weight} ${px}px "${libraryCssName(print.family)}"`,
     spacing: print.spacing,
+    stretch: print.stretch,
+    slant: print.slant,
+    bolden: print.bolden,
   };
 };
 
@@ -145,6 +158,9 @@ function colourOf(samples: Sample[], own: number[], face: Face, found: Fit): Rgb
   return ink.map((value) => Math.min(255, Math.max(0, value / count))) as Rgb;
 }
 
+type Shaping = { stretch: number; slant: number; bolden: number };
+const UNSHAPED: Shaping = { stretch: 1, slant: 0, bolden: 0 };
+
 async function identify(context: CanvasRenderingContext2D, page: PageState, block: TextBlock): Promise<Print | null> {
   const original = block.original;
   if (!original || !block.lines?.some((line) => line.words?.length)) return null;
@@ -154,46 +170,128 @@ async function identify(context: CanvasRenderingContext2D, page: PageState, bloc
   if (guess < 7) return null;
   const words = telling(page, block);
   const spacing = original.letterSpacing ?? 0;
-  // The matched font first; failing it, the others on the page.
-  const families = [
-    read.family,
-    ...page.blocks
-      .filter((other) => other.ocr && other.original && other.original.fontFamily !== original.fontFamily)
-      .map((other) => libraryFamily(other.original!.fontFamily))
-      .filter((family): family is LibraryFamily => family !== null),
-  ];
-  for (const family of [...new Map(families.map((each) => [each.id, each])).values()].slice(0, 3)) {
-    await load(family, words.map((word) => word.text).join(""));
-    let best: { found: Fit; samples: Sample[]; own: number[]; print: Parameters<typeof faceOf>[0] } | null = null;
-    // Tracking is only estimated, so tracked text tries a little to either side.
-    for (const extra of spacing ? [0, -0.012, 0.012] : [0]) {
-      const print = { family, weight: read.weight, italic: read.italic, spacing: spacing + extra };
-      const face = faceOf(print);
-      const taken = words.flatMap((word) => {
-        const sample = sampleWord(context, page, word, guess, face);
-        return sample ? [{ sample, own: word.block.id === block.id && !word.tinted }] : [];
-      });
-      if (taken.length === 0) break;
-      const samples = taken.map((each) => each.sample);
-      const found = fit(samples, face, guess);
-      // Words borrowed from blocks set alike, or printed in another colour, say
-      // what the font is but not what colour this block is.
-      const own = taken.flatMap((each, index) => (each.own ? [index] : []));
-      if (!best || found.error < best.found.error) best = { found, samples, own, print };
-      if (best.found.error > 0.4) break;
-    }
-    if (!best || best.found.error >= allowed(best.found.size, best.found.blur)) continue;
-    const { found, samples, own, print } = best;
+
+  type Trial = {
+    base: { family: LibraryFamily; weight: FontWeight; italic: boolean; spacing: number };
+    shaping: Shaping;
+    found: Fit;
+    samples: Sample[];
+    own: number[];
+  };
+  const trial = (base: Trial["base"], shaping: Shaping): Trial | null => {
+    const face = faceOf({ ...base, ...shaping });
+    const taken = words.flatMap((word) => {
+      const sample = sampleWord(context, page, word, guess, face);
+      return sample ? [{ sample, own: word.block.id === block.id && !word.tinted }] : [];
+    });
+    if (taken.length === 0) return null;
+    const samples = taken.map((each) => each.sample);
+    // Words borrowed from blocks set alike, or printed in another colour, say
+    // what the font is but not what colour this block is.
+    const own = taken.flatMap((each, index) => (each.own ? [index] : []));
+    return { base, shaping, found: fit(samples, face, guess), samples, own };
+  };
+
+  const finish = (chosen: Trial): Print => {
+    const { base, shaping, found, samples, own } = chosen;
     return {
-      ...print,
+      ...base,
+      ...shaping,
       size: found.size,
       blur: found.blur,
       error: found.error,
-      ink: own.length ? colourOf(samples, own, faceOf(print), found) : ([1, 3, 5].map((at) => parseInt(original.color.slice(at, at + 2), 16)) as Rgb),
+      ink: own.length
+        ? colourOf(samples, own, faceOf({ ...base, ...shaping }), found)
+        : ([1, 3, 5].map((at) => parseInt(original.color.slice(at, at + 2), 16)) as Rgb),
       grain: samples.reduce((sum, sample) => sum + sample.grain, 0) / samples.length,
     };
+  };
+
+  /**
+   * Where no library face is the print's, reshape the closest one toward it:
+   * stretched or squeezed sideways, leaned a little, or thickened — each step
+   * only kept while the letters lie closer over the print.
+   */
+  const reshaped = (start: Trial): Trial => {
+    let current = start;
+    const moves: Array<[number, number, number]> = [
+      [0.94, 0, 0],
+      [1.06, 0, 0],
+      [1, 0.05, 0],
+      [1, -0.05, 0],
+      [1, 0, 0.012],
+      [1, 0, 0.024],
+    ];
+    for (let round = 0; round < 5 && current.found.error >= 0.04; round += 1) {
+      let moved = false;
+      for (const [stretchBy, slantBy, boldenBy] of moves) {
+        const shaping: Shaping = {
+          stretch: Math.min(1.35, Math.max(0.72, current.shaping.stretch * stretchBy)),
+          slant: Math.min(0.2, Math.max(-0.2, current.shaping.slant + slantBy)),
+          bolden: Math.min(0.05, Math.max(0, current.shaping.bolden + boldenBy)),
+        };
+        if (
+          shaping.stretch === current.shaping.stretch &&
+          shaping.slant === current.shaping.slant &&
+          shaping.bolden === current.shaping.bolden
+        )
+          continue;
+        const next = trial(current.base, shaping);
+        if (next && next.found.error < current.found.error - 0.002) {
+          current = next;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    return current;
+  };
+
+  // The face the matcher settled on first; failing it, the other faces it
+  // found plausible for these very words, then the others the page uses.
+  const families = [
+    read.family,
+    ...(original.candidates ?? []).map((id) => libraryFamily(id)),
+    ...page.blocks
+      .filter((other) => other.ocr && other.original && other.original.fontFamily !== original.fontFamily)
+      .map((other) => libraryFamily(other.original!.fontFamily)),
+  ].filter((family): family is LibraryFamily => family !== null);
+  const state: { best: Trial | null } = { best: null };
+  const consider = (candidate: Trial | null) => {
+    if (candidate && (!state.best || candidate.found.error < state.best.found.error)) state.best = candidate;
+  };
+  const settled = () =>
+    state.best && state.best.found.error < allowed(state.best.found.size, state.best.found.blur) ? state.best : null;
+
+  for (const family of [...new Map(families.map((each) => [each.id, each])).values()].slice(0, 5)) {
+    await load(family, words.map((word) => word.text).join(""));
+    // The settled weight first; failing it, the other. Tracking is only
+    // estimated, so tracked text tries a little to either side.
+    for (const weight of [read.weight, read.weight === 700 ? 400 : 700] as FontWeight[]) {
+      let least = Infinity;
+      for (const extra of spacing ? [0, -0.012, 0.012] : [0]) {
+        const tried = trial({ family, weight, italic: read.italic, spacing: spacing + extra }, UNSHAPED);
+        consider(tried);
+        if (tried) least = Math.min(least, tried.found.error);
+        if (least > 0.4) break;
+      }
+      const fit = settled();
+      if (fit) {
+        // Even a face that fits may sit visibly off the print; reshape it
+        // toward the print while that plainly helps.
+        const better = fit.found.error >= 0.055 ? reshaped(fit) : fit;
+        return finish(better.found.error < fit.found.error ? better : fit);
+      }
+    }
   }
-  return null;
+  // Nothing in the library is this face. The closest of them, reshaped toward
+  // the print, still stands closer than an unrelated font set plain.
+  if (!state.best) return null;
+  // Reshaping is tried before judging, since a face that fits nowhere plain may fit well stretched, leaned or thickened.
+  const better =
+    state.best.found.error >= 0.04 && state.best.found.error < 0.7 ? reshaped(state.best) : state.best;
+  const chosen = better.found.error < state.best.found.error ? better : state.best;
+  return chosen.found.error < 0.32 ? finish(chosen) : null;
 }
 
 const identified = new WeakMap<object, Map<string, Promise<Print | null>>>();

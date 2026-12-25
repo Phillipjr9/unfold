@@ -30,6 +30,12 @@ export type BlockStyle = {
   docFont?: string;
   /** Extra space between letters, in em, when the original was tracked. */
   letterSpacing?: number;
+  /**
+   * Library families found plausible for this picture text when it was read,
+   * best first, the block's own face included. At paint time each is laid over
+   * the printed words again, and the one that fits is the one new words use.
+   */
+  candidates?: string[];
   bold: boolean;
   italic: boolean;
   color: string;

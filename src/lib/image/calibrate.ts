@@ -35,6 +35,12 @@ export type Face = {
   font: (px: number) => string;
   /** Added after every letter, in ems. */
   spacing: number;
+  /** Letters stretched sideways by this much (1 as the font sets them). */
+  stretch?: number;
+  /** Extra lean, as a shear: positive leans the tops right, as italic does. */
+  slant?: number;
+  /** Extra stroke weight in ems, where the print is heavier than the face. */
+  bolden?: number;
 };
 
 /** A pen's place, measured from where it was expected, and how well the print is covered there. */
@@ -68,12 +74,16 @@ export function measureType(face: Face, text: string, size: number) {
   const metrics = context.measureText(text);
   const unit = size / 1000;
   const spaced = face.spacing * size * Math.max(0, [...text].length - 1);
+  const stretch = face.stretch ?? 1;
+  const slant = face.slant ?? 0;
+  const bolden = (face.bolden ?? 0) * size;
   return {
-    advance: metrics.width * unit + spaced,
-    left: metrics.actualBoundingBoxLeft * unit,
-    right: metrics.actualBoundingBoxRight * unit + spaced,
-    ascent: metrics.actualBoundingBoxAscent * unit,
-    descent: metrics.actualBoundingBoxDescent * unit,
+    advance: (metrics.width * unit + spaced) * stretch,
+    left: metrics.actualBoundingBoxLeft * unit * stretch - slant * metrics.actualBoundingBoxDescent * unit - bolden,
+    right:
+      (metrics.actualBoundingBoxRight * unit + spaced) * stretch + slant * metrics.actualBoundingBoxAscent * unit + bolden,
+    ascent: metrics.actualBoundingBoxAscent * unit + bolden,
+    descent: metrics.actualBoundingBoxDescent * unit + bolden,
   };
 }
 
@@ -81,15 +91,40 @@ export function measureType(face: Face, text: string, size: number) {
 export function write(context: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, face: Face) {
   context.font = face.font(size);
   context.fontKerning = "normal";
-  if (face.spacing === 0) {
-    context.fillText(text, x, y);
-    return;
+  const stretch = face.stretch ?? 1;
+  const slant = face.slant ?? 0;
+  const bolden = face.bolden ?? 0;
+  context.save();
+  if (stretch !== 1 || slant !== 0) {
+    // Stretch and lean the whole run about its pen, as the print was set.
+    context.translate(x, y);
+    context.transform(1, 0, -slant, 1, 0, 0);
+    context.transform(stretch, 0, 0, 1, 0, 0);
+    context.translate(-x, -y);
   }
-  let before = "";
-  [...text].forEach((char, index) => {
-    context.fillText(char, x + context.measureText(before).width + index * face.spacing * size, y);
-    before += char;
-  });
+  const paint = (stroke: boolean) => {
+    if (face.spacing === 0) {
+      if (stroke) context.strokeText(text, x, y);
+      else context.fillText(text, x, y);
+      return;
+    }
+    let before = "";
+    [...text].forEach((char, index) => {
+      const at = x + context.measureText(before).width + index * face.spacing * size;
+      if (stroke) context.strokeText(char, at, y);
+      else context.fillText(char, at, y);
+      before += char;
+    });
+  };
+  paint(false);
+  if (bolden > 0) {
+    // Thicken by stroking the outline, as a heavier cut of the face would.
+    context.strokeStyle = context.fillStyle;
+    context.lineJoin = "round";
+    context.lineWidth = bolden * size * 2;
+    paint(true);
+  }
+  context.restore();
 }
 
 /** A printed word as a sample: `at` is the point on the baseline where its ink was read to start. */

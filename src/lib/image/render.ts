@@ -221,6 +221,12 @@ export async function drawPicture(
   const whole = await sourceCanvas(page, from);
   const canvas = only ? blankCanvas(page, whole) : whole;
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  // The picture as printed, before anything is painted over it: letters are cut from it and the print's font read on it.
+  const pristine = document.createElement("canvas");
+  pristine.width = whole.width;
+  pristine.height = whole.height;
+  const pristineContext = pristine.getContext("2d", { willReadFrequently: true })!;
+  pristineContext.drawImage(whole, 0, 0);
   /** The page as printed on this canvas: what is taken out of it is taken out from here. */
   const was = page;
   const source = (printed: PageState): PageState => (only ? was : printed);
@@ -356,6 +362,7 @@ export async function drawPicture(
     const result = await composePicture(context, source(page), input.fonts ?? [], {
       // The letters are set here, in the picture's own lettering or in the font matched to it, and nothing is left for the caller.
       typeset: true,
+      letters: pristineContext,
       covers: only ? [] : coversOf(),
       grown,
       made: original ? made : [],

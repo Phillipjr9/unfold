@@ -41,6 +41,8 @@ export type FaceMatch = {
 
 const SHAPE_HEIGHT = 40;
 const MAX_SHAPE_WIDTH = 480;
+/** The widest word drawn at picture proportions, in shape pixels. */
+const MAX_DRAWN_WIDTH = 1600;
 
 export const faceKey = (match: Pick<FaceMatch, "family" | "weight" | "italic">) =>
   `${match.family.id}:${match.weight}${match.italic ? "i" : ""}`;
@@ -269,8 +271,12 @@ class Matcher {
       const gaps = word.text.length - 1;
       const gap = apart && gaps > 0 ? Math.max(0, (word.width * inkHeight) / word.height - inkWidth) / gaps : 0;
       const spanned = inkWidth + gap * gaps;
+      // The candidate is set at the printed word's own proportions, never
+      // stretched to fit it: a face with wrong widths, feet or proportions
+      // then shows it in the ink, not just in a separate penalty.
       let drawn: Float32Array;
-      // Blur and stretching hide a little extra weight, so in small lettering strokes are measured too.
+      let drawnWidth: number;
+      // Blur hides a little extra weight, so stroke widths are weighed as well.
       let heaviness = 0;
       if (native < SMALL) {
         const printed = this.sketch(font, word.text, (native / inkHeight) * 100, (gap * native) / inkHeight);
@@ -278,20 +284,36 @@ class Matcher {
         const own = strokeWidth(word.mask, word.width, word.height);
         const its = strokeWidth(printed.mask, printed.width, printed.height);
         if (own && its) heaviness = Math.abs(Math.log((own * printed.height) / (its * word.height)));
-        drawn = resample(printed, shape.width, SHAPE_HEIGHT);
+        drawnWidth = Math.max(1, Math.round((printed.width * SHAPE_HEIGHT) / printed.height));
+        drawn = resample(printed, drawnWidth, SHAPE_HEIGHT);
       } else {
-        context.clearRect(0, 0, MAX_SHAPE_WIDTH, SHAPE_HEIGHT);
-        context.setTransform(shape.width / spanned, 0, 0, SHAPE_HEIGHT / inkHeight, 0, 0);
+        const scale = SHAPE_HEIGHT / inkHeight;
+        drawnWidth = Math.min(MAX_DRAWN_WIDTH, Math.max(1, Math.ceil(spanned * scale)));
+        context.canvas.width = drawnWidth;
+        context.canvas.height = SHAPE_HEIGHT;
+        context.setTransform(scale, 0, 0, scale, 0, 0);
         context.font = font;
         write(context, word.text, metrics.actualBoundingBoxLeft, metrics.actualBoundingBoxAscent, gap);
-        const pixels = context.getImageData(0, 0, shape.width, SHAPE_HEIGHT).data;
-        drawn = new Float32Array(shape.width * SHAPE_HEIGHT);
+        const pixels = context.getImageData(0, 0, drawnWidth, SHAPE_HEIGHT).data;
+        drawn = new Float32Array(drawnWidth * SHAPE_HEIGHT);
         for (let i = 0; i < drawn.length; i += 1) drawn[i] = pixels[i * 4 + 3] / 255;
+        const own = strokeWidth(shape.data, shape.width, SHAPE_HEIGHT);
+        const its = strokeWidth(drawn, drawnWidth, SHAPE_HEIGHT);
+        if (own && its) heaviness = Math.abs(Math.log(own / its));
       }
 
-      // Stretching to fit hides proportions, so weigh those separately.
+      // Both shapes on one canvas, ink boxes aligned at the top left, so ink
+      // that falls outside the other shape counts against this face.
+      const width = Math.max(shape.width, drawnWidth);
+      const placed = (data: Float32Array, from: number) => {
+        if (from === width) return data;
+        const out = new Float32Array(width * SHAPE_HEIGHT);
+        for (let y = 0; y < SHAPE_HEIGHT; y += 1) out.set(data.subarray(y * from, (y + 1) * from), y * width);
+        return out;
+      };
       const ratio = Math.abs(Math.log(spanned / inkHeight / (word.width / word.height)));
-      const value = overlap(shape.data, blur(drawn, shape.width, SHAPE_HEIGHT)) * Math.exp(-1.6 * ratio - 0.3 * heaviness);
+      const ov = overlap(placed(shape.data, shape.width), blur(placed(drawn, drawnWidth), width, SHAPE_HEIGHT));
+      const value = ov * Math.exp(-0.6 * ratio - 0.3 * heaviness);
       total += value * word.text.length;
       weights += word.text.length;
 
@@ -385,7 +407,7 @@ class Matcher {
     };
 
     // First the upright faces of every family, and the italic ones for lettering
-    // that leans or can't be told, then every style of the closest ten.
+    // that leans or can't be told, then every style of the closest sixteen.
     const first: FaceMatch[] = [];
     const few = pick(3);
     const styles = lean === null || lean >= ITALIC ? ["400", "700", "400i", "700i"] : ["400", "700"];
@@ -397,7 +419,7 @@ class Matcher {
       }
     }
     first.sort((a, b) => b.score - a.score);
-    const shortlist = new Set([...new Set(first.map((match) => match.family))].slice(0, 10).concat(also));
+    const shortlist = new Set([...new Set(first.map((match) => match.family))].slice(0, 16).concat(also));
 
     const final: FaceMatch[] = [];
     const more = pick(6);

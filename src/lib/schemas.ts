@@ -10,6 +10,7 @@ export const blockStyleSchema = z.object({
   fontName: z.string().max(160).optional(),
   docFont: z.string().max(200).optional(),
   letterSpacing: z.number().min(-0.2).max(1).optional(),
+  candidates: z.array(z.string().min(1).max(80)).max(6).optional(),
   bold: z.boolean(),
   italic: z.boolean(),
   color: rgbColor,

@@ -169,7 +169,7 @@ function settleFonts(lines: ReadLine[]): void {
   const suits = (line: ReadLine, match: FaceMatch) => {
     const [best] = line.ranked;
     const sameStyle = match.weight === best.weight && match.italic === best.italic;
-    return best.score - match.score < (sameStyle ? 0.04 + 0.4 / Math.max(4, line.ocr.text.length) : 0.02);
+    return best.score - match.score < (sameStyle ? 0.03 + 0.3 / Math.max(4, line.ocr.text.length) : 0.015);
   };
   for (const group of groups) {
     for (let left = group; left.length > 0; ) {
@@ -190,14 +190,23 @@ function settleFonts(lines: ReadLine[]): void {
     }
   }
 
+  // Only lettering that read clearly says what families the page uses; a line
+  // read in a blur would outvote them all with a guess.
   const used = new Map<string, number>();
-  for (const line of ranked) used.set(line.match!.family.id, (used.get(line.match!.family.id) ?? 0) + line.ocr.text.length);
+  for (const line of ranked) {
+    if (line.ranked[0].score < 0.45) continue;
+    used.set(line.match!.family.id, (used.get(line.match!.family.id) ?? 0) + line.ocr.text.length);
+  }
   const main = new Set([...used].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([id]) => id));
   for (const line of ranked) {
     if (main.has(line.match!.family.id)) continue;
     // Small lettering is easy to mistake, so a near tie goes to a family the page already uses.
-    const near = line.ranked.find((match) => main.has(match.family.id) && line.ranked[0].score - match.score < 0.035);
-    if (near) line.match = near;
+    const clear = line.ranked[0].score >= 0.45;
+    const near = line.ranked.find(
+      (match) => main.has(match.family.id) && line.ranked[0].score - match.score < (clear ? 0.035 : 0.12),
+    );
+    // A line whose own best is clear keeps its kind: a near tie across kinds is no tie.
+    if (near && (!clear || near.family.category === line.ranked[0].family.category)) line.match = near;
   }
 
   // A short line that carries on a sentence is in that sentence's font, however
@@ -654,12 +663,16 @@ export async function readPicture(
     const spacings = read.map((line) => line.match!.letterSpacing).sort((a, b) => a - b);
     const spacing = clamp(spacings[spacings.length >> 1], -0.05, 0.3);
     const justified = justifiedText(read);
+    // The other faces the matcher found plausible for this text, kept so the
+    // print itself can be asked again when new words are set in it.
+    const candidates = [...new Set([first.fontFamily, ...read[0].ranked.map((each) => each.family.id)])].slice(0, 4);
     const style: BlockStyle = {
       fontSize: round(fontSize),
       // The matched library family, by its own id.
       fontFamily: first.fontFamily,
       fontName: first.fontName,
       letterSpacing: Math.abs(spacing) > 0.012 ? round(spacing, 3) : undefined,
+      candidates: candidates.length > 1 ? candidates : undefined,
       bold: first.bold,
       italic: first.italic,
       color: toHex(read[0].ink),

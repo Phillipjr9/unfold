@@ -175,21 +175,23 @@ function libraryGap(type: Type, size: number, before: string, after: string): nu
   return start - b.left - a.right;
 }
 
-type Shape = { kx: number; ky: number; bold: number; blur: number };
+type Shape = { kx: number; ky: number; bold: number; blur: number; slant?: number };
 /** How drawn letters are reshaped to pass for a picture's: scales, extra stroke in ems, blur in pixels. */
 type Fit = { kx: number; tall: number; short: number; bold: number; blur: number };
 
 /** A library letter as ink coverage, with the pen at (originX, originY). */
-function drawLetter(type: Type, char: string, size: number, res: number, { kx, ky, bold, blur }: Shape) {
+function drawLetter(type: Type, char: string, size: number, res: number, { kx, ky, bold, blur, slant = 0 }: Shape) {
   const ink = inkOf(type, size, char);
-  const margin = Math.ceil((2 + Math.abs(bold) + blur * 3) * res);
+  // A leaned letter's top swings out past its foot; leave room for the swing.
+  const reach = Math.abs(slant) * Math.max(ink.ascent, ink.descent) * ky;
+  const margin = Math.ceil((2 + Math.abs(bold) + blur * 3) * res + reach * res);
   const originX = Math.ceil(Math.max(0, ink.left) * kx * res) + margin;
   const originY = Math.ceil(Math.max(0, ink.ascent) * ky * res) + margin;
   const context = context2d();
   const canvas = context.canvas;
   canvas.width = originX + Math.ceil(Math.max(0, ink.right) * kx * res) + margin;
   canvas.height = originY + Math.ceil(Math.max(0, ink.descent) * ky * res) + margin;
-  context.setTransform(res * kx, 0, 0, res * ky, originX, originY);
+  context.setTransform(res * kx, 0, -slant * res * ky, res * ky, originX, originY);
   context.font = fontOf(type, size);
   context.fillStyle = "#000000";
   context.fillText(char, 0, 0);
@@ -664,12 +666,15 @@ export async function letteringFor(
   block: TextBlock,
 ): Promise<Lettering | null> {
   if (block.docFont) return null;
-  const type = typeOf(block);
+  let type = typeOf(block);
   if (!type) return null;
   const canvas = context.canvas;
   const size = (block.fontSize * canvas.height) / page.height;
   const like = printedLike(page, block);
   const print = like ? await printOf(context, picture, page, like) : null;
+  // Where the print itself named a face, letters the picture lacks are drawn
+  // from that face — then reshaped to the print — not from the block's guess.
+  if (print) type = { family: print.family, weight: print.weight, italic: print.italic, spacing: print.spacing };
   const matched = like && print ? typeset(context, page, block, like, print) : null;
   if (matched && (print!.error < EXACT || size < SMALLEST_REUSED)) return matched;
   // Lettering this small loses its dots and fine strokes when cut apart, and its
@@ -784,7 +789,14 @@ export async function letteringFor(
     if (letter) return letter;
     const res = block.angle ? 2 : 1;
     const { kx, tall, short, bold, blur } = fitted();
-    const made = drawLetter(type, char, size, res, { kx, ky: TALL.test(char) ? tall : short, bold: bold * size, blur });
+    const made = drawLetter(type, char, size, res, {
+      kx,
+      ky: TALL.test(char) ? tall : short,
+      bold: bold * size,
+      blur,
+      // Letters the picture lacks lean as the print leaned.
+      slant: print?.slant ?? 0,
+    });
     const shape = solidBox(made.alpha, made.width, made.height) ?? { x: 0, y: 0, width: made.width, height: made.height };
     // Measured as cut letters are, so that the two can be spaced alike.
     const { from, to } = sidesOf(made.alpha, made.width, made.height, shape.x, shape.x + shape.width);
