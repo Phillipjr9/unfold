@@ -88,7 +88,6 @@ export type Lettering = {
 /** Font size in picture pixels below which letters aren't cut out and used again. */
 const SMALLEST_REUSED = 12;
 /** How near a font must come for typesetting in it to beat reusing the picture's letters. */
-const EXACT = 0.09;
 
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -676,7 +675,12 @@ export async function letteringFor(
   // from that face — then reshaped to the print — not from the block's guess.
   if (print) type = { family: print.family, weight: print.weight, italic: print.italic, spacing: print.spacing };
   const matched = like && print ? typeset(context, page, block, like, print) : null;
-  if (matched && (print!.error < EXACT || size < SMALLEST_REUSED)) return matched;
+  // The picture's own letters, when there are any, always outrank a library
+  // face that merely fits well: a reshaped look-alike is still a different
+  // font, and words set in it stop looking like the page they came from.
+  // The matched face remains for letters the picture lacks, and for sizes
+  // too small to cut apart cleanly.
+  if (matched && size < SMALLEST_REUSED) return matched;
   // Lettering this small loses its dots and fine strokes when cut apart, and its
   // spacing when set letter by letter. Type in the matched font reads truer.
   if (size < SMALLEST_REUSED) return null;

@@ -235,6 +235,34 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
             );
             strength =
               donorInk < donorPaper ? (donorInk < 90 ? 0 : 0.15) : blurredPaper < 90 ? 1 : 0;
+            if (strength === 0) {
+              // Slide along the edge for a clean donor instead of giving up
+              // the grain: the nearest paper pixels sideways keep the tooth
+              // without mirroring the letter that made this spot unclean.
+              const horizontal = donorY !== y0 + j;
+              for (let step = 1; step <= 10 && strength === 0; step += 1) {
+                for (const sign of [-1, 1] as const) {
+                  const ci = horizontal ? fi + sign * step : fi;
+                  const cj = horizontal ? fj : fj + sign * step;
+                  if (ci < 0 || cj < 0 || ci >= image.width || cj >= image.height) continue;
+                  const atClean = (cj * image.width + ci) * 4;
+                  const clean: Rgb = [image.data[atClean], image.data[atClean + 1], image.data[atClean + 2]];
+                  const cleanBlur = (cj * image.width + ci) * 3;
+                  if (
+                    distance(clean, region.paper) < distance(clean, region.ink) &&
+                    distance([blurred[cleanBlur], blurred[cleanBlur + 1], blurred[cleanBlur + 2]], region.paper) < 90
+                  ) {
+                    residual = [
+                      clean[0] - blurred[cleanBlur],
+                      clean[1] - blurred[cleanBlur + 1],
+                      clean[2] - blurred[cleanBlur + 2],
+                    ];
+                    strength = 1;
+                    break;
+                  }
+                }
+              }
+            }
             if (Math.max(...donor) - Math.min(...donor) > 55) strength *= 0.4;
             strength /= 1 + deep * 0.02;
           }
