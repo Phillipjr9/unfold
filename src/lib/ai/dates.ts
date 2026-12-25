@@ -472,16 +472,98 @@ export function formatDateLong(parts: DateParts): string {
   return `${MONTH_NAMES[parts.month - 1]} ${parts.day}, ${parts.year}`;
 }
 
-/** Apply one date action to a piece of text, preserving formats. */
+const WEEKDAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+/**
+ * The latest fully-dated date across a set of texts — the calendar anchor a
+ * yearless date ("8 January") is placed against for weekday purposes.
+ */
+export function latestFullDate(
+  texts: string[],
+  order?: NumericOrder,
+): DateParts | undefined {
+  const tokens = texts.flatMap((text) => findDateTokens(text));
+  const resolvedOrder = order ?? inferNumericOrder(tokens);
+  let best: DateParts | undefined;
+  for (const token of tokens) {
+    const parts = resolveToken(token, resolvedOrder);
+    if (!parts || parts.year === undefined || parts.day === undefined) continue;
+    const candidate: DateParts = {
+      year: parts.year,
+      month: parts.month,
+      day: parts.day,
+    };
+    if (
+      !best ||
+      Date.UTC(candidate.year, candidate.month - 1, candidate.day) >
+        Date.UTC(best.year, best.month - 1, best.day)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
+ * Apply one date action to a piece of text, preserving formats.
+ * `contextDate` (the latest fully-dated date in the document) only anchors
+ * yearless dates such as “8 January” when a weekday name needs checking.
+ */
 export function applyDateActionToText(
   text: string,
   action: DateAction,
   globalOrder?: NumericOrder,
+  contextDate?: DateParts,
 ): string {
   const tokens = findDateTokens(text);
   if (tokens.length === 0) return text;
   const order = globalOrder ?? inferNumericOrder(tokens);
   let result = text;
+
+  const fullParts = tokens.map((token) => {
+    const parts = resolveToken(token, order);
+    return parts && parts.year !== undefined && parts.day !== undefined
+      ? ({ year: parts.year, month: parts.month, day: parts.day } as DateParts)
+      : null;
+  });
+
+  // The year a yearless date most plausibly belongs to: just after the
+  // nearest fully-dated neighbour in the same text, else just after the
+  // document's latest full date (rolling into next year past its month).
+  const assumedYearFor = (index: number): number | undefined => {
+    const token = tokens[index];
+    const month = token.month ?? 1;
+    const day = token.day ?? 1;
+    for (let before = index - 1; before >= 0; before -= 1) {
+      const anchor = fullParts[before];
+      if (!anchor) continue;
+      const rollsOver =
+        month < anchor.month || (month === anchor.month && day < anchor.day);
+      return rollsOver ? anchor.year + 1 : anchor.year;
+    }
+    for (let after = index + 1; after < tokens.length; after += 1) {
+      const anchor = fullParts[after];
+      if (!anchor) continue;
+      const rollsBack =
+        month > anchor.month || (month === anchor.month && day > anchor.day);
+      return rollsBack ? anchor.year - 1 : anchor.year;
+    }
+    if (contextDate) {
+      const rollsOver =
+        month < contextDate.month ||
+        (month === contextDate.month && day < contextDate.day);
+      return rollsOver ? contextDate.year + 1 : contextDate.year;
+    }
+    return undefined;
+  };
 
   for (let index = tokens.length - 1; index >= 0; index -= 1) {
     const token = tokens[index];
@@ -489,6 +571,10 @@ export function applyDateActionToText(
     if (!parts) continue;
     let next: Partial<DateParts> & { month: number };
     let rendered: string;
+    /** The calendar date the weekday beside this one should be checked against. */
+    let weekdayParts: DateParts | undefined;
+    /** For yearless dates: the original weekday must match this before we touch it. */
+    let weekdayGuardName: string | undefined;
 
     if (action.kind === "shift") {
       if (token.kind === "monthYear") {
@@ -497,31 +583,53 @@ export function applyDateActionToText(
         next = { year: shifted.year, month: shifted.month };
       } else if (parts.year === undefined) {
         if (action.unit === "year") continue;
+        const assumedYear = assumedYearFor(index);
         const shifted = addToParts(
-          { year: 2000, month: parts.month, day: parts.day ?? 1 },
+          {
+            year: assumedYear ?? 2000,
+            month: parts.month,
+            day: parts.day ?? 1,
+          },
           action.amount,
           action.unit,
         );
         next = { month: shifted.month, day: shifted.day };
+        weekdayParts = shifted;
+        if (assumedYear !== undefined) {
+          weekdayGuardName =
+            WEEKDAY_NAMES[
+              new Date(
+                Date.UTC(assumedYear, parts.month - 1, parts.day ?? 1),
+              ).getUTCDay()
+            ];
+        }
       } else {
-        next = addToParts(
+        const shifted = addToParts(
           { year: parts.year, month: parts.month, day: parts.day ?? 1 },
           action.amount,
           action.unit,
         );
+        next = shifted;
+        weekdayParts = shifted;
       }
       rendered = renderPreserving(token, next, order);
     } else if (action.kind === "setYear") {
       if (parts.year === undefined) continue;
       if (action.fromYear !== undefined && parts.year !== action.fromYear) continue;
       next = { ...parts, year: action.year };
+      weekdayParts =
+        next.year !== undefined && next.day !== undefined
+          ? { year: next.year, month: next.month, day: next.day }
+          : undefined;
       rendered = renderPreserving(token, next, order);
     } else if (action.kind === "setDate") {
       next = { ...action.date };
+      weekdayParts = action.date;
       rendered = renderPreserving(token, next, order);
     } else {
       if (parts.year === undefined || parts.day === undefined) continue;
       next = parts;
+      weekdayParts = { year: parts.year, month: parts.month, day: parts.day };
       rendered = renderFormatted(
         { year: parts.year, month: parts.month, day: parts.day },
         action.target,
@@ -530,29 +638,31 @@ export function applyDateActionToText(
 
     if (rendered !== token.raw) {
       // A weekday name sitting right before the date (“Due Friday,
-      // January 31”) moves with it, so the two never disagree. Yearless
-      // dates cannot be checked against a calendar, so they stay as written.
+      // January 31”) moves with it, so the two never disagree. For a
+      // yearless date the weekday is only touched when it already matches
+      // the calendar under the assumed year — proof the assumption is right.
       let replaceFrom = token.start;
       let replacement = rendered;
-      if (next.year !== undefined && next.day !== undefined) {
+      if (weekdayParts) {
         const before = result.slice(Math.max(0, token.start - 32), token.start);
         const weekday =
           /\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s*,?\s*$/i.exec(
             before,
           );
-        if (weekday) {
-          const weekdayNames = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-          ];
+        if (
+          weekday &&
+          (weekdayGuardName === undefined ||
+            weekdayGuardName.toLowerCase() === weekday[1].toLowerCase())
+        ) {
           const actual =
-            weekdayNames[
-              new Date(Date.UTC(next.year, next.month - 1, next.day)).getUTCDay()
+            WEEKDAY_NAMES[
+              new Date(
+                Date.UTC(
+                  weekdayParts.year,
+                  weekdayParts.month - 1,
+                  weekdayParts.day,
+                ),
+              ).getUTCDay()
             ];
           const written = weekday[1];
           const restyled =

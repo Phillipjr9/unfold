@@ -49,6 +49,11 @@ import {
 } from "@/lib/types";
 import { apiFetch, apiJson, createProject, savesInBrowser } from "@/lib/workspace-client";
 import { Inspector } from "./Inspector";
+import {
+  buildSegments,
+  proposalEditText,
+  proposalEditWillChange,
+} from "./proposal";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
 import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
@@ -1324,7 +1329,7 @@ export function Workspace() {
       for (const page of pagesRef.current) {
         for (const block of page.blocks) currentById.set(block.id, block);
       }
-      const ticked = proposal.edits.filter((edit) => edit.accepted);
+      const ticked = proposal.edits.filter(proposalEditWillChange);
       const fresh = ticked.filter((edit) => {
         const current = currentById.get(edit.blockId);
         return current !== undefined && current.text === edit.beforeText;
@@ -1344,12 +1349,24 @@ export function Workspace() {
         });
         return;
       }
-      const plainEdits: AiEdit[] = fresh.map((edit) => {
-        const plain: AiEdit = { blockId: edit.blockId };
-        if (edit.text !== undefined) plain.text = edit.text;
-        if (edit.style !== undefined) plain.style = edit.style;
-        return plain;
-      });
+      const plainEdits: AiEdit[] = fresh
+        .map((edit) => {
+          const plain: AiEdit = { blockId: edit.blockId };
+          const text = proposalEditText(edit);
+          if (text !== undefined && text !== edit.beforeText) {
+            plain.text = text;
+          }
+          if (edit.style !== undefined && edit.accepted) {
+            plain.style = edit.style;
+          }
+          return plain;
+        })
+        .filter(
+          (edit) =>
+            edit.text !== undefined ||
+            (edit.style !== undefined &&
+              Object.keys(edit.style).length > 0),
+        );
       const message =
         stale > 0
           ? `${proposal.message.replace(/[.\\s]+$/, "")} · ${stale} ${stale === 1 ? "change was" : "changes were"} skipped because that block changed after the proposal was made.`
@@ -1383,6 +1400,33 @@ export function Workspace() {
       count: 0,
       at: stampNow(),
     });
+  };
+
+  /** Tick or untick one changed run inside a block's proposed text. */
+  const toggleAiProposalHunk = (
+    blockId: string,
+    segmentIndex: number,
+    accepted: boolean,
+  ) => {
+    setAiProposal((previous) =>
+      previous === null
+        ? previous
+        : {
+            ...previous,
+            edits: previous.edits.map((edit) =>
+              edit.blockId !== blockId || !edit.segments
+                ? edit
+                : {
+                    ...edit,
+                    segments: edit.segments.map((segment, index) =>
+                      index === segmentIndex && segment.kind === "change"
+                        ? { ...segment, accepted }
+                        : segment,
+                    ),
+                  },
+            ),
+          },
+    );
   };
 
   const toggleAiProposalEdit = (blockId: string, accepted: boolean) => {
@@ -1489,11 +1533,16 @@ export function Workspace() {
         });
         const proposalEdits = usableEdits.map((edit) => {
           const origin = origins.get(edit.blockId);
+          const beforeText = origin?.text ?? "";
           return {
             ...edit,
-            beforeText: origin?.text ?? "",
+            beforeText,
             pageIndex: origin?.pageIndex ?? 0,
             accepted: true,
+            segments:
+              typeof edit.text === "string"
+                ? buildSegments(beforeText, edit.text)
+                : undefined,
           };
         });
         setAiProposal({
@@ -2279,6 +2328,7 @@ export function Workspace() {
             aiInstruction={aiInstruction}
             aiProposal={aiProposal}
             onToggleProposalEdit={toggleAiProposalEdit}
+            onToggleProposalHunk={toggleAiProposalHunk}
             onAcceptProposal={() => void acceptAiProposal()}
             onRejectProposal={rejectAiProposal}
             onAiScopeChange={setAiScope}

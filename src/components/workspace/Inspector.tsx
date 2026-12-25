@@ -27,6 +27,11 @@ import { FontSelect, type FontGroup } from "./FontSelect";
 import { Icon } from "@/components/Icon";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
+import {
+  countChangedBlocks,
+  countTickedUnits,
+  proposalEditWillChange,
+} from "./proposal";
 
 const DOCUMENT_PROMPTS = [
   "Make this more concise. Keep every number exactly as it is.",
@@ -114,6 +119,11 @@ export type InspectorProps = {
   /** Proposed edits awaiting review, or null when there is nothing to review. */
   aiProposal: AiProposal | null;
   onToggleProposalEdit: (blockId: string, accepted: boolean) => void;
+  onToggleProposalHunk: (
+    blockId: string,
+    segmentIndex: number,
+    accepted: boolean,
+  ) => void;
   onAcceptProposal: () => void;
   onRejectProposal: () => void;
   onAiScopeChange: (scope: AiScope) => void;
@@ -253,6 +263,7 @@ export function Inspector({
   aiInstruction,
   aiProposal,
   onToggleProposalEdit,
+  onToggleProposalHunk,
   onAcceptProposal,
   onRejectProposal,
   onAiScopeChange,
@@ -275,9 +286,10 @@ export function Inspector({
   const selectionAvailable = Boolean(selectedBlock);
   const selectionBlocked = aiScope === "selection" && !selectionAvailable;
   const proposalPending = aiProposal !== null;
-  const proposalAcceptedCount = aiProposal
-    ? aiProposal.edits.filter((edit) => edit.accepted).length
-    : 0;
+  const tickedUnits = aiProposal
+    ? countTickedUnits(aiProposal)
+    : { ticked: 0, total: 0 };
+  const changedBlocks = aiProposal ? countChangedBlocks(aiProposal) : 0;
   const applyDisabled =
     aiBusy ||
     selectionBlocked ||
@@ -708,7 +720,7 @@ export function Inspector({
             <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/45">
               <span>Proposed changes</span>
               <span>
-                {proposalAcceptedCount} of {aiProposal.edits.length} ticked
+                {tickedUnits.ticked} of {tickedUnits.total} ticked
               </span>
             </div>
             <p className="mt-1.5 text-[12.5px] leading-5 text-paper/85">
@@ -725,51 +737,106 @@ export function Inspector({
                 const styleLine = edit.style
                   ? describeProposalStyle(edit.style)
                   : "";
+                const changeSegments = (edit.segments ?? [])
+                  .map((segment, segmentIndex) => ({ segment, segmentIndex }))
+                  .filter(({ segment }) => segment.kind === "change");
                 return (
                   <li
                     key={edit.blockId}
                     className={cn(
                       "rounded-lg border border-white/10 bg-black/20 p-2.5 transition-opacity",
-                      !edit.accepted && "opacity-50",
+                      !proposalEditWillChange(edit) && "opacity-50",
                     )}
                   >
-                    <label className="flex cursor-pointer items-start gap-2">
-                      <input
-                        type="checkbox"
-                        checked={edit.accepted}
-                        disabled={aiBusy}
-                        onChange={(event) =>
-                          onToggleProposalEdit(
-                            edit.blockId,
-                            event.target.checked,
-                          )
-                        }
-                        aria-label={`Apply the proposed change on page ${edit.pageIndex + 1}`}
-                        className="mt-0.5 h-4 w-4 flex-none accent-butter"
-                      />
+                    <div className="flex items-start gap-2">
+                      {edit.style ? (
+                        <input
+                          type="checkbox"
+                          checked={edit.accepted}
+                          disabled={aiBusy}
+                          onChange={(event) =>
+                            onToggleProposalEdit(
+                              edit.blockId,
+                              event.target.checked,
+                            )
+                          }
+                          aria-label={`Apply the style change on page ${edit.pageIndex + 1}`}
+                          className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                        />
+                      ) : null}
                       <span className="min-w-0 flex-1">
                         <span className="block font-mono text-[9px] uppercase tracking-[0.16em] text-paper/40">
                           Page {edit.pageIndex + 1}
                         </span>
-                        {typeof edit.text === "string" ? (
-                          <>
-                            <span className="mt-1 block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
-                              {snippet(edit.beforeText) || "(empty)"}
-                            </span>
-                            <span className="mt-1 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
-                              {edit.text.trim()
-                                ? snippet(edit.text)
-                                : "(cleared)"}
-                            </span>
-                          </>
-                        ) : null}
                         {styleLine ? (
-                          <span className="mt-1 block text-[11px] leading-4 text-butter/90">
+                          <span className="mt-0.5 block text-[11px] leading-4 text-butter/90">
                             {styleLine}
                           </span>
                         ) : null}
                       </span>
-                    </label>
+                    </div>
+                    {changeSegments.length > 0 ? (
+                      <ol className="mt-2 space-y-1.5">
+                        {changeSegments.map(({ segment, segmentIndex }) =>
+                          segment.kind === "change" ? (
+                            <li key={segmentIndex}>
+                              <label className="flex cursor-pointer items-start gap-2 rounded-md bg-white/[0.04] p-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={segment.accepted}
+                                  disabled={aiBusy}
+                                  onChange={(event) =>
+                                    onToggleProposalHunk(
+                                      edit.blockId,
+                                      segmentIndex,
+                                      event.target.checked,
+                                    )
+                                  }
+                                  aria-label={`Apply this change on page ${edit.pageIndex + 1}`}
+                                  className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                                />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
+                                    {snippet(segment.before) || "(added)"}
+                                  </span>
+                                  <span className="mt-0.5 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
+                                    {segment.after.trim()
+                                      ? snippet(segment.after)
+                                      : "(removed)"}
+                                  </span>
+                                </span>
+                              </label>
+                            </li>
+                          ) : null,
+                        )}
+                      </ol>
+                    ) : typeof edit.text === "string" ? (
+                      <label className="mt-2 flex cursor-pointer items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={edit.accepted}
+                          disabled={aiBusy}
+                          onChange={(event) =>
+                            onToggleProposalEdit(
+                              edit.blockId,
+                              event.target.checked,
+                            )
+                          }
+                          aria-label={`Apply the proposed change on page ${edit.pageIndex + 1}`}
+                          className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
+                            {snippet(edit.beforeText) || "(empty)"}
+                          </span>
+                          <span className="mt-1 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
+                            {edit.text.trim()
+                              ? snippet(edit.text)
+                              : "(cleared)"}
+                          </span>
+                        </span>
+                      </label>
+                    ) : null}
                   </li>
                 );
               })}
@@ -778,7 +845,7 @@ export function Inspector({
               <button
                 type="button"
                 onClick={onAcceptProposal}
-                disabled={aiBusy || proposalAcceptedCount === 0}
+                disabled={aiBusy || changedBlocks === 0}
                 className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-butter px-4 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {aiBusy ? (
@@ -789,8 +856,8 @@ export function Inspector({
                 ) : (
                   <>
                     <Icon name="check.webp" size={16} />
-                    Apply {proposalAcceptedCount}{" "}
-                    {proposalAcceptedCount === 1 ? "change" : "changes"}
+                    Apply {changedBlocks}{" "}
+                    {changedBlocks === 1 ? "change" : "changes"}
                   </>
                 )}
               </button>
@@ -804,8 +871,9 @@ export function Inspector({
               </button>
             </div>
             <p className="mt-2 text-[11px] leading-5 text-paper/45">
-              Nothing has changed yet. Applying saves a version snapshot, and
-              Undo (Ctrl/⌘ Z) still works afterwards.
+              Nothing has changed yet. Untick any piece you don’t want —
+              changes apply piece by piece. Applying saves a version
+              snapshot, and Undo (Ctrl/⌘ Z) still works afterwards.
             </p>
           </div>
         ) : null}

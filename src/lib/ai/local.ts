@@ -16,6 +16,7 @@ import {
   findDateTokens,
   formatDateLong,
   inferNumericOrder,
+  latestFullDate,
   parseDateInstruction,
 } from "./dates";
 
@@ -1000,8 +1001,17 @@ export function localAsk(
       };
     }
     const order = inferNumericOrder(allTokens);
+    const contextDate = latestFullDate(
+      usable.map((block) => block.text),
+      order,
+    );
     const edits = collectEdits(usable, (block) => {
-      const next = applyDateActionToText(block.text, dateAction, order);
+      const next = applyDateActionToText(
+        block.text,
+        dateAction,
+        order,
+        contextDate,
+      );
       return next !== block.text ? next : null;
     });
     if (edits.length === 0) {

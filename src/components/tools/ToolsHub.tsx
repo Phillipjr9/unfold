@@ -36,6 +36,8 @@ import {
   textFile,
   writableText,
 } from "@/lib/tools/helpers";
+import { localAsk } from "@/lib/ai/local";
+import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog";
 import { editPicture } from "@/lib/tools/picture";
 import { MAX_FILE_BYTES } from "@/lib/types";
@@ -88,6 +90,235 @@ function ToolFromUrl({ onTool }: { onTool: (id: ToolId) => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool]);
   return null;
+}
+
+/**
+ * AI clean-up for a text result (PDF to TXT/Markdown/CSV, OCR). The result
+ * text opens in an editor; the AI proposes a cleaned version — through the
+ * server engine when the text fits one request, in the browser otherwise —
+ * and nothing is downloaded until the person keeps the proposal.
+ */
+function AiTextPanel({ name, url }: { name: string; url: string }) {
+  const [text, setText] = useState<string | null>(null);
+  const [instruction, setInstruction] = useState("");
+  const [proposal, setProposal] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    setBusy(true);
+    try {
+      const response = await fetch(url);
+      setText(await response.text());
+      setProposal(null);
+      setNote("Loaded. Ask for a clean-up, then review the proposal before downloading.");
+    } catch {
+      setNote("That result could not be opened as text here.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const propose = async (ask: string) => {
+    const trimmed = ask.trim();
+    if (text === null || !trimmed || busy) return;
+    setBusy(true);
+    setNote("");
+    let next: string | null = null;
+    let message = "";
+    if (text.length <= 19000) {
+      try {
+        const response = await fetch("/api/ai/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            instruction: trimmed,
+            scope: "selection",
+            selectedIds: ["tool-text"],
+            pages: [
+              {
+                pageIndex: 0,
+                blocks: [{ id: "tool-text", text, fontSize: 11 }],
+              },
+            ],
+          }),
+        });
+        if (response.ok) {
+          const data = (await response.json()) as {
+            edits?: Array<{ blockId: string; text?: string }>;
+            message?: string;
+          };
+          next = data.edits?.find((edit) => edit.blockId === "tool-text")
+            ?.text ?? null;
+          message = data.message ?? "";
+        }
+      } catch {
+        next = null;
+      }
+    }
+    if (next === null) {
+      const local = localAsk(
+        trimmed,
+        [{ id: "tool-text", text, fontSize: 11 }],
+        "selection",
+      );
+      next = local.edits[0]?.text ?? null;
+      message = local.message;
+    }
+    setBusy(false);
+    if (next === null || next === text) {
+      setProposal(null);
+      setNote(message || "No changes were needed for that request.");
+    } else {
+      setProposal(next);
+      setNote(message);
+    }
+  };
+
+  const downloadCleaned = () => {
+    if (text === null) return;
+    const ext = name.match(/\.(txt|md|csv)$/i)?.[0] ?? ".txt";
+    const file = textFile(text, `${fileStem(name).replace(/-ai$/, "")}-ai${ext}`);
+    const objectUrl = URL.createObjectURL(file.blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = file.name;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
+  };
+
+  const words = (value: string) => value.match(/\S+/g)?.length ?? 0;
+
+  return (
+    <div className="w-full rounded-xl border border-ink/10 bg-white/60 p-3 text-left">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="flex items-center gap-1.5 text-sm font-semibold text-ink">
+          <Icon name="sparkles.webp" size={18} />
+          Polish this text with AI
+        </p>
+        {text === null ? (
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={busy}
+            className="inline-flex min-h-9 cursor-pointer items-center rounded-full bg-ink px-4 py-1.5 text-xs font-semibold text-paper transition-colors hover:bg-flame disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {busy ? "Opening…" : "Open result text"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={downloadCleaned}
+            className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-full bg-ink px-4 py-1.5 text-xs font-semibold text-paper transition-colors hover:bg-flame"
+          >
+            <Icon name="download.webp" size={16} />
+            Download cleaned text
+          </button>
+        )}
+      </div>
+
+      {text !== null ? (
+        <>
+          <textarea
+            aria-label="Tool result text"
+            value={text}
+            rows={9}
+            spellCheck
+            onChange={(event) => {
+              setText(event.target.value);
+              setProposal(null);
+            }}
+            className="mt-2.5 w-full resize-y rounded-xl border border-ink/10 bg-white px-3 py-2.5 text-[13px] leading-6 text-ink outline-none focus:border-flame/60"
+          />
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {QUICK_ACTIONS.map((action) => (
+              <button
+                key={action.label}
+                type="button"
+                title={action.instruction}
+                disabled={busy || !text.trim()}
+                onClick={() => void propose(action.instruction)}
+                className="cursor-pointer rounded-full border border-ink/15 bg-white px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/60 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void propose(instruction);
+            }}
+          >
+            <input
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+              placeholder="Or type an instruction, e.g. keep every number, just fix grammar"
+              aria-label="Instruction for AI text clean-up"
+              maxLength={600}
+              className="min-w-0 flex-1 rounded-full border border-ink/15 bg-white px-3.5 py-2 text-[13px] text-ink outline-none placeholder:text-soft/70 focus:border-flame/60"
+            />
+            <button
+              type="submit"
+              disabled={busy || !instruction.trim() || !text.trim()}
+              className="inline-flex min-h-9 flex-none cursor-pointer items-center rounded-full bg-flame px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {busy ? "Thinking…" : "Propose edits"}
+            </button>
+          </form>
+
+          {proposal !== null && text !== null ? (
+            <div className="mt-3 rounded-xl border border-flame/30 bg-flame/[0.05] p-3">
+              <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-soft">
+                <span>Proposed clean-up</span>
+                <span>
+                  {words(text)} → {words(proposal)} words
+                </span>
+              </div>
+              {note ? (
+                <p className="mt-1.5 text-xs leading-5 text-ink/80">{note}</p>
+              ) : null}
+              <pre className="thin-scrollbar mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-white p-2.5 font-sans text-[12px] leading-5 text-ink">
+                {proposal}
+              </pre>
+              <div className="mt-2.5 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setText(proposal);
+                    setProposal(null);
+                    setNote("Kept. Download the cleaned text when ready.");
+                  }}
+                  className="min-h-10 cursor-pointer rounded-full bg-flame px-4 text-sm font-semibold text-white transition-colors hover:bg-ink"
+                >
+                  Keep changes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProposal(null);
+                    setNote("Proposal rejected — the text is unchanged.");
+                  }}
+                  className="min-h-10 cursor-pointer rounded-full border border-ink/20 px-4 text-sm font-medium text-ink transition-colors hover:border-ink/50"
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          ) : note ? (
+            <p className="mt-2 text-xs leading-5 text-soft" aria-live="polite">
+              {note}
+            </p>
+          ) : null}
+        </>
+      ) : note ? (
+        <p className="mt-2 text-xs leading-5 text-soft" aria-live="polite">
+          {note}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 export function ToolsHub() {
@@ -847,12 +1078,15 @@ export function ToolsHub() {
                 // eslint-disable-next-line @next/next/no-img-element
                 <img src={result.url} alt="The edited picture" className="max-h-80 max-w-full rounded-xl border border-ink/10 bg-white" />
               ) : null}
+              {/\.(txt|md|csv)$/i.test(result.name) ? (
+                <AiTextPanel key={result.url} name={result.name} url={result.url} />
+              ) : null}
             </div>
           ) : null}
         </section>
 
         <p className="mt-8 max-w-3xl text-xs leading-5 text-soft">
-          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. For precise editing, use the workspace editor.
+          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. Text results (TXT, Markdown, CSV, OCR) can be polished with AI before you download them. For precise editing, use the workspace editor.
         </p>
       </main>
       {sharing ? <ShareDialog prepare={async () => ({ files: sharing })} onClose={() => setSharing(null)} /> : null}
