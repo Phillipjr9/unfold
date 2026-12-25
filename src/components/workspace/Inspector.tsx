@@ -18,6 +18,7 @@ import type {
   AiScope,
   AiStatus,
   BlockAlign,
+  BlockStyle,
   RevisionSummary,
   TextBlock,
 } from "@/lib/types";
@@ -25,21 +26,53 @@ import { AiAvatar } from "@/components/AiAvatar";
 import { FontSelect, type FontGroup } from "./FontSelect";
 import { Icon } from "@/components/Icon";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
-import type { AiMessage, BlockStylePatch } from "./types";
+import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
 
 const DOCUMENT_PROMPTS = [
-  "Make this more concise.",
-  "Use a professional tone.",
-  "Fix grammar and polish.",
+  "Make this more concise. Keep every number exactly as it is.",
+  "Use a professional tone throughout.",
+  "Fix grammar and polish — don't change the meaning.",
   "Use a confident, direct tone.",
 ];
 
 const SELECTION_PROMPTS = [
-  "Make this shorter.",
+  "Make this shorter, but keep all names and numbers.",
   "Simplify this in plain language.",
   "Turn this into bullet points.",
   "Use a friendlier tone.",
 ];
+
+/** A proposal's before/after text, trimmed so long blocks stay scannable. */
+function snippet(value: string): string {
+  return value.length > 240 ? `${value.slice(0, 240).trimEnd()}…` : value;
+}
+
+/** “Style: Georgia, bold, 14pt, centred” for a proposal's style-only part. */
+function describeProposalStyle(style: Partial<BlockStyle>): string {
+  const parts: string[] = [];
+  if (style.fontFamily) {
+    parts.push(getFontLabel(style.fontFamily, style.fontName));
+  }
+  if (typeof style.fontSize === "number") parts.push(`${style.fontSize}pt`);
+  if (style.bold === true) parts.push("bold");
+  else if (style.bold === false) parts.push("not bold");
+  if (style.italic === true) parts.push("italic");
+  else if (style.italic === false) parts.push("not italic");
+  if (style.color) parts.push(`colour ${style.color}`);
+  if (style.align) {
+    parts.push(
+      style.align === "left"
+        ? "left-aligned"
+        : style.align === "right"
+          ? "right-aligned"
+          : "centred",
+    );
+  }
+  if (typeof style.lineHeight === "number") {
+    parts.push(`line spacing ${style.lineHeight}`);
+  }
+  return parts.length > 0 ? `Style: ${parts.join(", ")}` : "";
+}
 
 /** The catalog's other names: fonts Unfold doesn't ship itself. */
 const DEVICE_GROUPS = FONT_GROUPS.map((group) => ({
@@ -78,6 +111,11 @@ export type InspectorProps = {
   aiMessage: AiMessage | null;
   aiScope: AiScope;
   aiInstruction: string;
+  /** Proposed edits awaiting review, or null when there is nothing to review. */
+  aiProposal: AiProposal | null;
+  onToggleProposalEdit: (blockId: string, accepted: boolean) => void;
+  onAcceptProposal: () => void;
+  onRejectProposal: () => void;
   onAiScopeChange: (scope: AiScope) => void;
   onAiInstructionChange: (value: string) => void;
   onAsk: () => void;
@@ -213,6 +251,10 @@ export function Inspector({
   aiMessage,
   aiScope,
   aiInstruction,
+  aiProposal,
+  onToggleProposalEdit,
+  onAcceptProposal,
+  onRejectProposal,
   onAiScopeChange,
   onAiInstructionChange,
   onAsk,
@@ -232,15 +274,22 @@ export function Inspector({
 }: InspectorProps) {
   const selectionAvailable = Boolean(selectedBlock);
   const selectionBlocked = aiScope === "selection" && !selectionAvailable;
+  const proposalPending = aiProposal !== null;
+  const proposalAcceptedCount = aiProposal
+    ? aiProposal.edits.filter((edit) => edit.accepted).length
+    : 0;
   const applyDisabled =
-    aiBusy || selectionBlocked || aiInstruction.trim().length === 0;
+    aiBusy ||
+    selectionBlocked ||
+    proposalPending ||
+    aiInstruction.trim().length === 0;
   const prompts = aiScope === "selection" ? SELECTION_PROMPTS : DOCUMENT_PROMPTS;
   const engineBadge = `${aiStatus?.label ?? "Local engine"}${
     aiStatus?.generative && aiStatus.model ? ` · ${aiStatus.model}` : ""
   }`;
   const engineHelp = aiStatus?.generative
     ? aiStatus.hint
-    : "Built-in engine · polish, tone, tighten, plain language, bullets, fonts, and replace. Connect a model key on the server for freeform rewrites.";
+    : "Built-in engine · polish, tone, shorten, summarize, plain language, lists, casing, styling, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
   const historyBusy = snapshotBusy || restoringRevisionId !== null;
   const badge = selectedBlock
     ? selectedBlock.isNew
@@ -496,7 +545,7 @@ export function Inspector({
                     key={action.label}
                     type="button"
                     title={action.instruction}
-                    disabled={aiBusy}
+                    disabled={aiBusy || proposalPending}
                     onClick={() => onQuickAi(action.instruction)}
                     className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/50 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -632,12 +681,12 @@ export function Inspector({
           {aiBusy ? (
             <>
               <span className="spinner" aria-hidden="true" />
-              Editing…
+              Thinking…
             </>
           ) : (
             <>
               <Icon name="sparkles.webp" size={20} />
-              Apply with AI
+              Propose edits with AI
             </>
           )}
         </button>
@@ -645,8 +694,121 @@ export function Inspector({
         <p className="mt-2.5 text-[11px] leading-5 text-paper/45">
           {selectionBlocked
             ? "Select a block on the page first, or switch the scope to the whole document."
-            : engineHelp}
+            : proposalPending
+              ? "Review the proposal below — apply or discard it before asking again."
+              : engineHelp}
         </p>
+
+        {aiProposal ? (
+          <div
+            className="mt-3 rounded-xl border border-butter/40 bg-white/[0.06] p-3"
+            aria-live="polite"
+            data-ai-proposal="true"
+          >
+            <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/45">
+              <span>Proposed changes</span>
+              <span>
+                {proposalAcceptedCount} of {aiProposal.edits.length} ticked
+              </span>
+            </div>
+            <p className="mt-1.5 text-[12.5px] leading-5 text-paper/85">
+              {aiProposal.message}
+            </p>
+            {aiProposal.fallbackReason &&
+            aiProposal.fallbackReason !== aiProposal.message ? (
+              <p className="mt-1 text-[11px] leading-5 text-paper/50">
+                {aiProposal.fallbackReason}
+              </p>
+            ) : null}
+            <ol className="thin-scrollbar mt-2.5 max-h-72 space-y-2 overflow-y-auto pr-1">
+              {aiProposal.edits.map((edit) => {
+                const styleLine = edit.style
+                  ? describeProposalStyle(edit.style)
+                  : "";
+                return (
+                  <li
+                    key={edit.blockId}
+                    className={cn(
+                      "rounded-lg border border-white/10 bg-black/20 p-2.5 transition-opacity",
+                      !edit.accepted && "opacity-50",
+                    )}
+                  >
+                    <label className="flex cursor-pointer items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={edit.accepted}
+                        disabled={aiBusy}
+                        onChange={(event) =>
+                          onToggleProposalEdit(
+                            edit.blockId,
+                            event.target.checked,
+                          )
+                        }
+                        aria-label={`Apply the proposed change on page ${edit.pageIndex + 1}`}
+                        className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-mono text-[9px] uppercase tracking-[0.16em] text-paper/40">
+                          Page {edit.pageIndex + 1}
+                        </span>
+                        {typeof edit.text === "string" ? (
+                          <>
+                            <span className="mt-1 block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
+                              {snippet(edit.beforeText) || "(empty)"}
+                            </span>
+                            <span className="mt-1 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
+                              {edit.text.trim()
+                                ? snippet(edit.text)
+                                : "(cleared)"}
+                            </span>
+                          </>
+                        ) : null}
+                        {styleLine ? (
+                          <span className="mt-1 block text-[11px] leading-4 text-butter/90">
+                            {styleLine}
+                          </span>
+                        ) : null}
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ol>
+            <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              <button
+                type="button"
+                onClick={onAcceptProposal}
+                disabled={aiBusy || proposalAcceptedCount === 0}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-butter px-4 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {aiBusy ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    Applying…
+                  </>
+                ) : (
+                  <>
+                    <Icon name="check.webp" size={16} />
+                    Apply {proposalAcceptedCount}{" "}
+                    {proposalAcceptedCount === 1 ? "change" : "changes"}
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onRejectProposal}
+                disabled={aiBusy}
+                className="inline-flex h-10 cursor-pointer items-center rounded-full border border-white/20 px-4 text-sm font-medium text-paper/85 transition-colors hover:border-white/50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Discard
+              </button>
+            </div>
+            <p className="mt-2 text-[11px] leading-5 text-paper/45">
+              Nothing has changed yet. Applying saves a version snapshot, and
+              Undo (Ctrl/⌘ Z) still works afterwards.
+            </p>
+          </div>
+        ) : null}
 
         <div aria-live="polite" data-ai-message="true">
           {aiMessage ? (

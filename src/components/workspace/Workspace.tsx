@@ -31,6 +31,7 @@ import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takeHandoff } from "@/lib/pending-file";
 import {
+  type AiEdit,
   type AiScope,
   type AiStatus,
   type AskResponse,
@@ -50,7 +51,7 @@ import { apiFetch, apiJson, createProject, savesInBrowser } from "@/lib/workspac
 import { Inspector } from "./Inspector";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
-import type { AiMessage, BlockStylePatch } from "./types";
+import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
 
 type BusyState = { label: string; percent?: number };
 type NoticeKind = "success" | "error" | "info";
@@ -62,7 +63,7 @@ const FALLBACK_AI_STATUS: AiStatus = {
   label: "Local engine",
   generative: false,
   model: null,
-  hint: "Built-in editing handles polish, tone, tightening, plain language, bullets, and find-and-replace. Connect a model key on the server for freeform rewrites and translation.",
+  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, and find-and-replace — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {
@@ -391,6 +392,8 @@ export function Workspace() {
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState<AiMessage | null>(null);
+  /** Edits the AI proposed but the person has not applied yet. */
+  const [aiProposal, setAiProposal] = useState<AiProposal | null>(null);
   const [aiScope, setAiScope] = useState<AiScope>("document");
   const [aiInstruction, setAiInstruction] = useState("");
   /** An edit typed on the home page, waiting for its document to open. */
@@ -617,6 +620,7 @@ export function Workspace() {
     setAddTextMode(false);
     setZoom(1);
     setAiMessage(null);
+    setAiProposal(null);
     setAiInstruction("");
     setAiScope("document");
     setDocNotice(null);
@@ -658,6 +662,7 @@ export function Workspace() {
     setSelectedBlockId(null);
     setRevisions([]);
     setAiMessage(null);
+    setAiProposal(null);
     setAiInstruction("");
     setAiScope("document");
     setAddTextMode(false);
@@ -1239,6 +1244,160 @@ export function Workspace() {
     }
   };
 
+  /**
+   * Land a set of AI edits in the document: a picture's words given another
+   * font (and no size) are resized to match, the result becomes undoable,
+   * and a version snapshot is saved under the instruction that made it.
+   */
+  const applyAiEdits = async (
+    edits: AiEdit[],
+    meta: {
+      instruction: string;
+      message: string;
+      engineLabel: string;
+      fallbackReason?: string | null;
+    },
+    activeProjectId: string,
+  ): Promise<boolean> => {
+    const editMap = new Map(edits.map((edit) => [edit.blockId, edit] as const));
+    const edited = (block: TextBlock) => {
+      const edit = editMap.get(block.id);
+      if (!edit) return block;
+      const next: TextBlock = {
+        ...block,
+        ...(typeof edit.text === "string" ? { text: edit.text } : {}),
+        ...(edit.style ?? {}),
+      };
+      if (edit.style?.fontFamily !== undefined) {
+        Object.assign(next, withRequestedFont(block, edit.style, fonts));
+      }
+      return syncBlock(next);
+    };
+    // A picture's words given another font, and no size, are resized to match.
+    const sizes = new Map<string, number>();
+    for (const page of pagesRef.current) {
+      for (const block of page.blocks) {
+        const style = editMap.get(block.id)?.style;
+        if (!block.ocr || block.isNew || style?.fontFamily === undefined || style.fontSize !== undefined) continue;
+        const next = edited(block);
+        if (next.fontFamily !== block.fontFamily || next.docFont !== block.docFont) {
+          sizes.set(block.id, await sizeInFont(page, block, next, fonts));
+        }
+      }
+    }
+    if (projectIdRef.current !== activeProjectId) return false;
+    applyPages((previous) =>
+      previous.map((page) => ({
+        ...page,
+        blocks: page.blocks.map((block) => {
+          const fontSize = sizes.get(block.id);
+          const next = edited(block);
+          return fontSize === undefined ? next : syncBlock({ ...next, fontSize, autoSize: fontSize });
+        }),
+      })),
+    );
+    setAiMessage({
+      role: "assistant",
+      text: meta.message,
+      engine: meta.engineLabel,
+      count: edits.length,
+      note:
+        meta.fallbackReason && meta.fallbackReason !== meta.message
+          ? meta.fallbackReason
+          : null,
+      at: stampNow(),
+    });
+    setAiInstruction("");
+    await createRevision(`AI · ${meta.instruction}`, activeProjectId);
+    return true;
+  };
+
+  /** Apply the ticked edits in the pending proposal, skipping stale ones. */
+  const acceptAiProposal = async () => {
+    if (!aiProposal || aiBusy) return;
+    const activeProjectId = projectIdRef.current;
+    if (!activeProjectId) return;
+    const proposal = aiProposal;
+    setAiBusy(true);
+    try {
+      const currentById = new Map<string, TextBlock>();
+      for (const page of pagesRef.current) {
+        for (const block of page.blocks) currentById.set(block.id, block);
+      }
+      const ticked = proposal.edits.filter((edit) => edit.accepted);
+      const fresh = ticked.filter((edit) => {
+        const current = currentById.get(edit.blockId);
+        return current !== undefined && current.text === edit.beforeText;
+      });
+      const stale = ticked.length - fresh.length;
+      if (fresh.length === 0) {
+        setAiProposal(null);
+        setAiMessage({
+          role: "assistant",
+          text:
+            stale > 0
+              ? "Those blocks changed after the proposal was made, so nothing was applied. Ask again when you’re ready."
+              : "No changes were ticked, so nothing was applied.",
+          engine: proposal.engineLabel,
+          count: 0,
+          at: stampNow(),
+        });
+        return;
+      }
+      const plainEdits: AiEdit[] = fresh.map((edit) => {
+        const plain: AiEdit = { blockId: edit.blockId };
+        if (edit.text !== undefined) plain.text = edit.text;
+        if (edit.style !== undefined) plain.style = edit.style;
+        return plain;
+      });
+      const message =
+        stale > 0
+          ? `${proposal.message.replace(/[.\\s]+$/, "")} · ${stale} ${stale === 1 ? "change was" : "changes were"} skipped because that block changed after the proposal was made.`
+          : proposal.message;
+      const applied = await applyAiEdits(
+        plainEdits,
+        {
+          instruction: proposal.instruction,
+          message,
+          engineLabel: proposal.engineLabel,
+          fallbackReason: proposal.fallbackReason,
+        },
+        activeProjectId,
+      );
+      if (applied && projectIdRef.current === activeProjectId) {
+        setAiProposal(null);
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const rejectAiProposal = () => {
+    if (aiBusy) return;
+    const engineLabel = aiProposal?.engineLabel;
+    setAiProposal(null);
+    setAiMessage({
+      role: "assistant",
+      text: "Proposal discarded — nothing was changed.",
+      engine: engineLabel,
+      count: 0,
+      at: stampNow(),
+    });
+  };
+
+  const toggleAiProposalEdit = (blockId: string, accepted: boolean) => {
+    setAiProposal((previous) =>
+      previous === null
+        ? previous
+        : {
+            ...previous,
+            edits: previous.edits.map((edit) =>
+              edit.blockId === blockId ? { ...edit, accepted } : edit,
+            ),
+          },
+    );
+  };
+
   const runAi = async (
     instructionOverride?: string,
     scopeOverride?: AiScope,
@@ -1274,6 +1433,7 @@ export function Workspace() {
 
     setAiBusy(true);
     setAiMessage(null);
+    setAiProposal(null);
 
     try {
       const payload = {
@@ -1318,60 +1478,36 @@ export function Workspace() {
       );
 
       if (usableEdits.length > 0) {
-        const editMap = new Map(
-          usableEdits.map((edit) => [edit.blockId, edit] as const),
-        );
-        const edited = (block: TextBlock) => {
-          const edit = editMap.get(block.id);
-          if (!edit) return block;
-          const next: TextBlock = {
-            ...block,
-            ...(typeof edit.text === "string" ? { text: edit.text } : {}),
-            ...(edit.style ?? {}),
-          };
-          if (edit.style?.fontFamily !== undefined) {
-            Object.assign(next, withRequestedFont(block, edit.style, fonts));
-          }
-          return syncBlock(next);
-        };
-        // A picture's words given another font, and no size, are resized to match.
-        const sizes = new Map<string, number>();
-        for (const page of pagesRef.current) {
+        // Preview first: stage the edits for review instead of applying
+        // them. Each carries the text it would replace, so the person can
+        // tick the changes they want and accept or discard the rest.
+        const origins = new Map<string, { text: string; pageIndex: number }>();
+        pagesRef.current.forEach((page, pageIndex) => {
           for (const block of page.blocks) {
-            const style = editMap.get(block.id)?.style;
-            if (!block.ocr || block.isNew || style?.fontFamily === undefined || style.fontSize !== undefined) continue;
-            const next = edited(block);
-            if (next.fontFamily !== block.fontFamily || next.docFont !== block.docFont) {
-              sizes.set(block.id, await sizeInFont(page, block, next, fonts));
-            }
+            origins.set(block.id, { text: block.text, pageIndex });
           }
-        }
-        if (projectIdRef.current !== activeProjectId) return;
-        applyPages((previous) =>
-          previous.map((page) => ({
-            ...page,
-            blocks: page.blocks.map((block) => {
-              const fontSize = sizes.get(block.id);
-              const next = edited(block);
-              return fontSize === undefined ? next : syncBlock({ ...next, fontSize, autoSize: fontSize });
-            }),
-          })),
-        );
-
-        setAiMessage({
-          role: "assistant",
-          text: response.message,
-          engine: response.engineLabel,
-          count: usableEdits.length,
-          note:
-            response.fallbackReason && response.fallbackReason !== response.message
-              ? response.fallbackReason
-              : null,
+        });
+        const proposalEdits = usableEdits.map((edit) => {
+          const origin = origins.get(edit.blockId);
+          return {
+            ...edit,
+            beforeText: origin?.text ?? "",
+            pageIndex: origin?.pageIndex ?? 0,
+            accepted: true,
+          };
+        });
+        setAiProposal({
+          instruction,
+          message: response.message,
+          engineLabel: response.engineLabel,
+          fallbackReason: response.fallbackReason,
+          edits: proposalEdits,
           at: stampNow(),
         });
-        setAiInstruction("");
-        await createRevision(`AI · ${instruction}`, activeProjectId);
-        return { failed: false, text: response.message };
+        return {
+          failed: false,
+          text: `Unfold AI proposed ${proposalEdits.length} ${proposalEdits.length === 1 ? "change" : "changes"} — review them in the AI panel to apply.`,
+        };
       } else {
         setAiMessage({
           role: "assistant",
@@ -1426,6 +1562,7 @@ export function Workspace() {
       setAddTextMode(false);
       setZoom(1);
       setAiMessage(null);
+      setAiProposal(null);
       setDocNotice(null);
 
       await createRevision(
@@ -2140,6 +2277,10 @@ export function Workspace() {
             aiMessage={aiMessage}
             aiScope={aiScope}
             aiInstruction={aiInstruction}
+            aiProposal={aiProposal}
+            onToggleProposalEdit={toggleAiProposalEdit}
+            onAcceptProposal={() => void acceptAiProposal()}
+            onRejectProposal={rejectAiProposal}
             onAiScopeChange={setAiScope}
             onAiInstructionChange={setAiInstruction}
             onAsk={() => void runAi()}

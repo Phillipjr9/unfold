@@ -18,16 +18,16 @@ const CHIPS = ["Make it shorter", "More formal", "Plain language", "Bullet point
 const BUILT_IN_IDEAS = [
   "Make it shorter",
   "Fix spelling and grammar",
+  "Keep every number, just fix grammar",
+  "Turn this into a numbered list",
   "Replace “Friday” with “Monday”",
-  "Make it sound more formal",
-  "Change the title to Launch plan",
 ];
 
 /** Shown instead once a model is connected, which takes free-form requests. */
 const MODEL_IDEAS = [
   "Make the opening paragraph shorter",
   "Translate this into French",
-  "Rewrite the summary for a client",
+  "Rewrite the summary for a client, keeping every number",
   "Fix spelling and grammar",
   "Change every Friday to Monday",
 ];

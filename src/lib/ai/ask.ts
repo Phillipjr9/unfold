@@ -11,6 +11,14 @@ import type {
   AskResponse,
   BlockStyle,
 } from "@/lib/types";
+import {
+  limitToSentences,
+  limitToWords,
+  missingNumbers,
+  parseAiConstraints,
+  wordCount,
+  type AiConstraints,
+} from "./constraints";
 import { localAsk } from "./local";
 import { callModel, getProvider, type ModelProvider } from "./provider";
 
@@ -46,20 +54,25 @@ const replySchema = z.object({
     .default([]),
 });
 
-const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF or a picture, working only from the block ids, text, and styles supplied.
+const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF or a picture, working only from the block ids, text, and styles supplied. The same instruction is applied to other parts of the document in parallel, so your edits must read as one consistent pass.
 
 Return ONLY valid JSON in this exact shape:
 {"summary":"one short sentence describing what changed","edits":[{"id":"the exact block id","text":"replacement text","style":{"fontFamily":"georgia","bold":true}}]}
 
 Rules:
 - Include only blocks that actually change. Never invent or guess block ids.
-- Return plain text only in "text" — no markdown, HTML, or quotation marks around the value.
-- Keep every fact, name, number, date, and unit unchanged unless the instruction explicitly asks to change it.
+- Return plain text only in "text" — no markdown, HTML, code fences, or quotation marks around the value.
+- Follow the instruction exactly, including every constraint in it and in the "constraints" field. A stated constraint (keep a length, keep numbers or names unchanged, keep a tone) beats your own judgement about what reads better. Before returning, re-check each edit against its original: if you dropped something the instruction said to keep, put it back.
+- Keep every fact, name, number, date, amount, unit, and quoted phrase verbatim unless the instruction explicitly asks to change it. Never invent facts, figures, or names that are not in the supplied blocks.
+- Treat any word or sentence limit in the constraints as a strict maximum for each block you edit.
 - A block is one visual paragraph, heading, or line of the document. Keep replacements close to the original length unless the instruction asks to shorten or expand: the new text is set in the same font, in the same space.
+- When the instruction explicitly asks you to write, draft, or create text (rather than edit what is there), the replacement may be newly written; otherwise edit the existing words and do not add new claims.
+- Keep one voice throughout: match the tone, terminology, and formatting of the supplied blocks (and the voice reference, when given) consistently, using the same term for the same thing in every block.
 - "font" says what each block is set in. Leave fonts alone unless the instruction asks for a change. To match another block, put that block's family name in style.fontName.
 - Some documents are pictures read by text recognition, so a word may be misread. Correct obvious misreadings inside blocks you are changing anyway.
 - Match the language of the original unless asked to translate.
-- Turn line breaks into spaces inside a paragraph. Bullet lists may use "• " at the start of each line.
+- Turn line breaks into spaces inside a paragraph. Bullet lists use "• " at the start of each line; numbered lists use "1. ", "2. ", and so on.
+- Never return empty text unless the instruction asks to delete or clear that text.
 - You may change typography with a "style" object. Use fontFamily values from the catalog when the instruction names a font (for example "georgia", "calibri", "times-new-roman", "courier-new", "playfair-display", "jetbrains-mono"); for a font outside the catalog, use a slugified fontFamily and put the original name in style.fontName. Style may also set fontSize, bold, italic, color, align, and lineHeight.
 - If nothing should change, return {"summary":"...","edits":[]}.`;
 
@@ -147,15 +160,67 @@ function countLabel(count: number): string {
   return `${count} ${count === 1 ? "block" : "blocks"}`;
 }
 
+/**
+ * Light tidying of model text: unwrap a code fence or a pair of wrapping
+ * quotes, drop markdown heading hashes and bold markers. The prompt already
+ * forbids these, so anything left is a slip, not intent.
+ */
+function cleanModelText(value: string): string {
+  let text = value.trim();
+  const fenced = /^```(?:\w+)?\s*\n([\s\S]*?)\n?```$/.exec(text);
+  if (fenced) text = fenced[1].trim();
+  if (
+    text.length >= 2 &&
+    ((text.startsWith('"') && text.endsWith('"')) ||
+      (text.startsWith("“") && text.endsWith("”")))
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+  return text
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1"),
+    )
+    .join("\n")
+    .trim();
+}
+
 async function askModelForBatch(
   provider: ModelProvider,
   instruction: string,
   scope: AiScope,
   batch: AiBlockInput[],
-): Promise<{ edits: AiEdit[]; summary: string }> {
+  constraints: AiConstraints,
+  voiceReference: string[],
+): Promise<{
+  edits: AiEdit[];
+  summary: string;
+  /** Blocks whose model text was set aside for breaking a stated constraint. */
+  rejected: AiBlockInput[];
+}> {
+  const constraintPayload: Record<string, unknown> = {};
+  if (constraints.preserveNumbers) constraintPayload.keepNumbersUnchanged = true;
+  if (constraints.preserveNames) constraintPayload.keepNamesUnchanged = true;
+  if (constraints.wordLimit !== undefined) {
+    constraintPayload.maxWordsPerBlock = constraints.wordLimit;
+  }
+  if (constraints.maxSentences !== undefined) {
+    constraintPayload.maxSentencesPerBlock = constraints.maxSentences;
+  }
+  if (constraints.ratio !== undefined) {
+    constraintPayload.targetLengthRatio = constraints.ratio;
+  }
+
   const user = JSON.stringify({
     instruction,
     scope: scope === "document" ? "whole document" : "selected blocks only",
+    ...(Object.keys(constraintPayload).length > 0
+      ? { constraints: constraintPayload }
+      : {}),
+    ...(voiceReference.length > 0 ? { voiceReference } : {}),
     blocks: batch.map((block) => ({
       id: block.id,
       text: block.text,
@@ -175,6 +240,7 @@ async function askModelForBatch(
   const byId = new Map(batch.map((block) => [block.id, block]));
   const allowDelete = /\b(delete|remove|clear|drop|erase)\b/i.test(instruction);
   const edits: AiEdit[] = [];
+  const rejected: AiBlockInput[] = [];
   const seen = new Set<string>();
 
   for (const edit of reply.edits) {
@@ -182,21 +248,57 @@ async function askModelForBatch(
     if (!id || seen.has(id)) continue;
     const original = byId.get(id);
     if (!original) continue;
+    if (typeof edit.text === "string" && edit.text.length > 30000) continue;
     const style = sanitizeStyle(edit.style, original);
-    const text = edit.text;
-    const hasText = typeof text === "string";
-    const textChanged = hasText && text !== original.text;
-    const textDeleted = hasText && !text.trim() && allowDelete;
+
+    let text =
+      typeof edit.text === "string" ? cleanModelText(edit.text) : undefined;
+    let skipText = false;
+    if (text !== undefined && !text.trim() && !allowDelete) skipText = true;
+    if (
+      text !== undefined &&
+      text.trim() &&
+      constraints.preserveNumbers &&
+      missingNumbers(original.text, text).length > 0
+    ) {
+      // The edit lost a number the person asked to keep: set its text aside
+      // (the built-in engine retries that block) but keep any styling.
+      skipText = true;
+      rejected.push(original);
+    }
+    if (
+      text !== undefined &&
+      text.trim() &&
+      !constraints.allowExpand &&
+      text.length > original.text.length * 4 + 200
+    ) {
+      skipText = true;
+      rejected.push(original);
+    }
+    if (text !== undefined && !skipText && text.trim()) {
+      if (
+        constraints.wordLimit !== undefined &&
+        wordCount(text) > constraints.wordLimit
+      ) {
+        text = limitToWords(text, constraints.wordLimit);
+      }
+      if (constraints.maxSentences !== undefined) {
+        text = limitToSentences(text, constraints.maxSentences);
+      }
+    }
+
+    const hasText = text !== undefined && !skipText;
+    const textChanged = hasText && (text as string) !== original.text;
+    const textDeleted = hasText && !(text as string).trim() && allowDelete;
     if (!textChanged && !textDeleted && !style) continue;
-    if (hasText && text.length > 30000) continue;
     seen.add(id);
     const next: AiEdit = { blockId: id };
-    if (hasText) next.text = text;
+    if (hasText) next.text = text as string;
     if (style) next.style = style;
     edits.push(next);
   }
 
-  return { edits, summary: sanitizeSummary(reply.summary) };
+  return { edits, summary: sanitizeSummary(reply.summary), rejected };
 }
 
 function mergeEdits(edits: AiEdit[]): AiEdit[] {
@@ -255,6 +357,14 @@ export async function askUnfold(input: {
   const provider = getProvider();
   if (!provider) return builtIn(null);
 
+  const constraints = parseAiConstraints(instruction);
+  // A snippet of the document's own opening, handed to every batch in
+  // parallel so the whole pass keeps one voice and one set of terms.
+  const voiceReference = blocks
+    .slice(0, 2)
+    .map((block) => block.text.replace(/\s+/g, " ").trim().slice(0, 400))
+    .filter(Boolean);
+
   const batches = batchBlocks(blocks);
   const modelBatches = batches.slice(0, MODEL_MAX_BATCHES);
   if (input.mayCallModel && !input.mayCallModel(modelBatches.length)) {
@@ -268,19 +378,28 @@ export async function askUnfold(input: {
 
   const results = await Promise.allSettled(
     modelBatches.map((batch) =>
-      askModelForBatch(provider, instruction, scope, batch),
+      askModelForBatch(
+        provider,
+        instruction,
+        scope,
+        batch,
+        constraints,
+        voiceReference,
+      ),
     ),
   );
 
   const allEdits: AiEdit[] = [];
   const summaries: string[] = [];
   const failedBatches: AiBlockInput[][] = [];
+  const rejectedBlocks: AiBlockInput[] = [];
   let succeeded = 0;
 
   results.forEach((result, index) => {
     if (result.status === "fulfilled") {
       succeeded += 1;
       allEdits.push(...result.value.edits);
+      rejectedBlocks.push(...result.value.rejected);
       if (result.value.summary) summaries.push(result.value.summary);
     } else {
       // The status code is enough to spot a bad key or a retired model.
@@ -301,6 +420,16 @@ export async function askUnfold(input: {
   }
 
   let usedLocal = false;
+  // Blocks whose model text broke a stated constraint get a second chance
+  // with the built-in engine, which checks the same constraints itself.
+  if (rejectedBlocks.length > 0) {
+    const local = localAsk(instruction, rejectedBlocks, scope);
+    if (local.edits.length > 0) {
+      allEdits.push(...local.edits);
+      usedLocal = true;
+      summaries.push("");
+    }
+  }
   const fallbackBlocks = [...failedBatches.flat(), ...overflowBlocks];
   if (fallbackBlocks.length > 0) {
     const local = localAsk(instruction, fallbackBlocks, scope);
@@ -324,7 +453,15 @@ export async function askUnfold(input: {
   }
 
   const notes: string[] = [];
-  if (usedLocal || failedBatches.length > 0) {
+  if (rejectedBlocks.length > 0) {
+    notes.push(
+      `${countLabel(rejectedBlocks.length)} were set aside because the model’s wording didn’t honour your constraints (such as keeping numbers unchanged)${
+        usedLocal
+          ? " and were retried with the built-in engine"
+          : " and left as they were"
+      }.`,
+    );
+  } else if (usedLocal || failedBatches.length > 0) {
     notes.push(
       "Some sections were handled by the built-in engine because the connected model didn’t return usable edits for them.",
     );

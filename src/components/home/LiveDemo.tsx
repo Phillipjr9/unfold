@@ -451,10 +451,19 @@ export function LiveDemo() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setIndex(index - 1)}
+                    onClick={() => {
+                      // Rejecting drops the proposal from the history
+                      // altogether — the paragraph goes back to how it was.
+                      setVersions(versions.slice(0, index));
+                      setIndex(index - 1);
+                      setNote({
+                        text: "Proposal rejected — nothing changed.",
+                        quiet: true,
+                      });
+                    }}
                     className="cursor-pointer rounded-xl border border-white/15 py-2 text-paper/85 transition-colors hover:border-white/40"
                   >
-                    Undo
+                    Reject
                   </button>
                 </div>
               ) : (

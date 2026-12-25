@@ -135,7 +135,7 @@ export function getAiStatus(): AiStatus {
       label: "Local engine",
       generative: false,
       model: null,
-      hint: "Built-in editing handles polish, tone, tightening, plain language, bullets, and find-and-replace. Connect a model key on the server for freeform rewrites and translation.",
+      hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and keeps numbers or names when you ask it to. Connect a model key on the server for freeform rewrites, drafting, and translation.",
     };
   }
   return {
@@ -143,7 +143,7 @@ export function getAiStatus(): AiStatus {
     label: provider.engineLabel,
     generative: true,
     model: provider.model,
-    hint: `${provider.engineLabel} (${provider.model}) is connected. Freeform rewrites, tone matching, translation, and longer edits are available.`,
+    hint: `${provider.engineLabel} (${provider.model}) is connected. Freeform rewrites, drafting, translation, and longer edits are available — and stated limits like keeping numbers unchanged are checked before anything is proposed.`,
   };
 }
 
