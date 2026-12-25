@@ -12,6 +12,7 @@ import {
   layoutChanged,
   layoutRetyped,
   movedBlock,
+  printedLineCover,
   retypedBlocks,
   setLinesOf,
   settledPage,
@@ -65,6 +66,16 @@ const NO_SHIFTS: Shift[] = [];
 /** A cover's identity for its texture patch: the block and where it lies. */
 const coverKey = (blockId: string, cover: Rect) =>
   `${blockId}:${cover.x.toFixed(2)},${cover.y.toFixed(2)},${cover.width.toFixed(2)},${cover.height.toFixed(2)}`;
+
+/**
+ * Covers for a changed block in the live preview: its layout's covers once
+ * laid out, and until then (or if laying out never arrives) covers over its
+ * printed lines — the live text shows the whole block, so the words it
+ * replaced must not show beside or behind it, above all where the new words
+ * are shorter than the old ones they stand in for.
+ */
+const liveCovers = (block: TextBlock, laid: Rect[] | undefined): Rect[] =>
+  laid ?? (block.edited && !block.isNew ? (block.lines ?? []).map(printedLineCover(block)) : []);
 
 type Source = { sourceType?: SourceType; source?: ArrayBuffer | null; bitmap?: Picture };
 
@@ -425,7 +436,7 @@ export function PageCanvas({
     const py = picture.height / page.height;
     const margin = 30;
     for (const block of page.blocks) {
-      for (const raw of retyped.get(block.id)?.layout.covers ?? []) {
+      for (const raw of liveCovers(block, retyped.get(block.id)?.layout.covers)) {
         const cover = clampCover(raw, page.blocks);
         if (!cover) continue;
         try {
@@ -500,7 +511,7 @@ export function PageCanvas({
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
         {(covering ? page.blocks : []).flatMap((block) =>
-          (retyped.get(block.id)?.layout.covers ?? []).flatMap((raw) => {
+          liveCovers(block, retyped.get(block.id)?.layout.covers).flatMap((raw) => {
             const cover = clampCover(raw, page.blocks);
             if (!cover) return [];
             const patch = coverPatches.get(coverKey(block.id, cover));
@@ -581,7 +592,12 @@ export function PageCanvas({
             const font = resolveFont(block, block.text, fonts);
             const slant = font.italic ? "italic " : "";
             const metrics = fontMetrics(`${slant}${font.weight} 100px ${font.css}`, fontLoads);
-            const box = textBox(block, page);
+            // Until laid out, a centred or right-set single line is aligned in
+            // its printed line's own frame, as it will be laid out — not in
+            // the block's wider box, where it would float away from the line.
+            const printedLine = block.lines?.length === 1 && !block.isNew ? block.lines[0] : undefined;
+            const box =
+              printedLine && block.align !== "left" ? { x: printedLine.x, width: printedLine.width } : textBox(block, page);
             // Put the CSS baseline where the printed one is.
             const top =
               firstBaseline(block, metrics.ascent, metrics.descent) -

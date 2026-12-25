@@ -1289,7 +1289,7 @@ async function fittedBlock(block: TextBlock, page: PageState, setting: Setting):
 }
 
 /** What a block's printed line takes up, as far as the page's paper round it must be made bare. */
-function printedLineCover(block: TextBlock): (line: TextLine) => Rect {
+export function printedLineCover(block: TextBlock): (line: TextLine) => Rect {
   const own = block.original?.fontSize ?? block.fontSize;
   return (line) => {
     const top = line.top ?? line.baseline - own * 0.8;
