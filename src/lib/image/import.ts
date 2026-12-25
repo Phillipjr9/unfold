@@ -60,17 +60,28 @@ function pixelAt(pixels: Pixels, x: number, y: number): Rgb {
 /** Background from a ring around the line, text from what differs most inside it. */
 function colorsOf(pixels: Pixels, box: OcrBox): { ink: Rgb; paper: Rgb } {
   const pad = Math.max(3, Math.round((box.y1 - box.y0) * 0.25));
-  const buckets = new Map<number, { sum: Rgb; count: number }>();
+  const around: Rgb[] = [];
   for (let y = Math.max(0, box.y0 - pad); y < Math.min(pixels.height, box.y1 + pad); y += 1) {
     for (let x = Math.max(0, box.x0 - pad); x < Math.min(pixels.width, box.x1 + pad); x += 1) {
       if (x >= box.x0 && x < box.x1 && y >= box.y0 && y < box.y1) continue;
-      const color = pixelAt(pixels, x, y);
-      const key = ((color[0] >> 4) << 8) | ((color[1] >> 4) << 4) | (color[2] >> 4);
-      const bucket = buckets.get(key) ?? { sum: [0, 0, 0] as Rgb, count: 0 };
-      bucket.sum = [bucket.sum[0] + color[0], bucket.sum[1] + color[1], bucket.sum[2] + color[2]];
-      bucket.count += 1;
-      buckets.set(key, bucket);
+      around.push(pixelAt(pixels, x, y));
     }
+  }
+  // Paper is the dominant coarse colour on the ring's majority-luminance
+  // side. Neighbouring lines sit a few pixels away, and their concentrated
+  // black can outvote a diffuse patterned paper under a plain mode — picking
+  // black as the paper makes the ink sampling return the card itself, so
+  // edited words come back white (or pale grey) on patterned pages.
+  const luminanceOf = (c: Rgb) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const split = [...around].map(luminanceOf).sort((a, b) => a - b)[around.length >> 1] ?? 128;
+  const side = around.filter((c) => (split >= 128 ? luminanceOf(c) >= split : luminanceOf(c) <= split));
+  const buckets = new Map<number, { sum: Rgb; count: number }>();
+  for (const color of side.length ? side : around) {
+    const key = ((color[0] >> 5) << 10) | ((color[1] >> 5) << 5) | (color[2] >> 5);
+    const bucket = buckets.get(key) ?? { sum: [0, 0, 0] as Rgb, count: 0 };
+    bucket.sum = [bucket.sum[0] + color[0], bucket.sum[1] + color[1], bucket.sum[2] + color[2]];
+    bucket.count += 1;
+    buckets.set(key, bucket);
   }
   const common = [...buckets.values()].sort((a, b) => b.count - a.count)[0];
   const paper: Rgb = common

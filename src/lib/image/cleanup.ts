@@ -56,37 +56,84 @@ export function sampleInkPaper(
   const iy0 = Math.floor(y) - y0;
   const ix1 = Math.ceil(x + width) - x0;
   const iy1 = Math.ceil(y + height) - y0;
-  const ringChannels: number[][] = [[], [], []];
-  const inside: Array<{ color: Rgb; away: number }> = [];
+  const around: Rgb[] = [];
+  const inside: Rgb[] = [];
   for (let row = 0; row < y1 - y0; row += 1) {
     for (let col = 0; col < columns; col += 1) {
       const at = (row * columns + col) * 4;
       const color: Rgb = [data[at], data[at + 1], data[at + 2]];
-      if (col >= ix0 && col < ix1 && row >= iy0 && row < iy1) inside.push({ color, away: 0 });
-      else {
-        ringChannels[0].push(color[0]);
-        ringChannels[1].push(color[1]);
-        ringChannels[2].push(color[2]);
-      }
+      if (col >= ix0 && col < ix1 && row >= iy0 && row < iy1) inside.push(color);
+      else around.push(color);
     }
   }
-  const paper: Rgb = ringChannels[0].length
-    ? [median(ringChannels[0]), median(ringChannels[1]), median(ringChannels[2])]
+  const luminance = (c: Rgb) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  // Paper is the dominant coarse colour on the ring's majority-luminance
+  // side. A plain mode or median lets the concentrated black of neighbouring
+  // glyphs just outside a tight-lined box outvote a diffuse patterned paper
+  // — inverting paper and ink, filling the cover with ink colour and setting
+  // the new words in paper colour.
+  const sortedLuminance = around.map(luminance).sort((a, b) => a - b);
+  const split = sortedLuminance[sortedLuminance.length >> 1] ?? 128;
+  const side = around.filter((c) => (split >= 128 ? luminance(c) >= split : luminance(c) <= split));
+  const pool = side.length ? side : around;
+  const buckets = new Map<number, { sum: Rgb; count: number }>();
+  for (const color of pool) {
+    const key = ((color[0] >> 5) << 10) | ((color[1] >> 5) << 5) | (color[2] >> 5);
+    const bucket = buckets.get(key) ?? { sum: [0, 0, 0] as Rgb, count: 0 };
+    bucket.sum = [bucket.sum[0] + color[0], bucket.sum[1] + color[1], bucket.sum[2] + color[2]];
+    bucket.count += 1;
+    buckets.set(key, bucket);
+  }
+  const common = [...buckets.values()].sort((a, b) => b.count - a.count)[0];
+  const paper: Rgb = common
+    ? [common.sum[0] / common.count, common.sum[1] / common.count, common.sum[2] / common.count]
     : [255, 255, 255];
-  if (!inside.length) return { paper, ink: [20, 20, 20] };
-  for (const pixel of inside) {
-    pixel.away = Math.abs(pixel.color[0] - paper[0]) + Math.abs(pixel.color[1] - paper[1]) + Math.abs(pixel.color[2] - paper[2]);
-  }
-  inside.sort((a, b) => b.away - a.away);
-  const strongest = inside[Math.floor(inside.length * 0.01)]?.away ?? 0;
-  if (strongest < 40) {
-    const lightness = paper[0] + paper[1] + paper[2];
-    return { paper, ink: lightness > 380 ? [20, 20, 20] : [235, 235, 235] };
-  }
-  // The core of the strokes, skipping the soft edges that would pale the ink.
-  const core = inside.filter((pixel) => pixel.away >= strongest * 0.85);
-  const ink: Rgb = [0, 1, 2].map((c) => median(core.map((pixel) => pixel.color[c]))) as Rgb;
+  // Ink is the extreme decile inside, away from the paper's side of light.
+  const lightPaper = luminance(paper) >= 128;
+  const byLuminance = [...inside].sort((a, b) => (lightPaper ? luminance(a) - luminance(b) : luminance(b) - luminance(a)));
+  const extreme = byLuminance.slice(0, Math.max(1, Math.floor(byLuminance.length * 0.1)));
+  const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+  const sampledInk: Rgb = extreme.length
+    ? [0, 1, 2].map((c) => median(extreme.map((color) => color[c]))) as Rgb
+    : lightPaper ? [20, 20, 20] : [235, 235, 235];
+  const ink: Rgb =
+    distance(sampledInk, paper) >= 40 ? sampledInk : lightPaper ? [20, 20, 20] : [235, 235, 235];
   return { paper, ink };
+}
+
+/**
+ * Blocks whose sampled colours the picture itself disagrees with, corrected
+ * from the picture. Sampling at import can invert paper and ink on patterned
+ * pages (see `colorsOf` in import.ts) — black paper, white ink — and projects
+ * imported before that was fixed carry the inversion in storage: erasures
+ * then fill with ink colour and redrawn words come back in paper colour.
+ * Where the picture in hand (scaled by `sx`/`sy`) strongly disagrees with a
+ * block's stored paper or ink, the picture wins; agreeing colours are kept.
+ */
+export function repairedBlocks(
+  context: CanvasRenderingContext2D,
+  page: PageState,
+  sx: number,
+  sy: number,
+): TextBlock[] {
+  const distance = (a: readonly number[], b: readonly number[]) =>
+    Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+  const css = (c: Rgb) => `rgb(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])})`;
+  return page.blocks.map((block) => {
+    if (block.isNew || block.width < 4 || block.height < 4) return block;
+    const sampled = sampleInkPaper(context, block.x * sx, block.y * sy, block.width * sx, block.height * sy);
+    if (!sampled) return block;
+    const background =
+      distance(sampled.paper, rgb(block.background)) > 140 ? css(sampled.paper) : block.background;
+    const color = distance(sampled.ink, rgb(block.color)) > 140 ? css(sampled.ink) : block.color;
+    const original =
+      block.original && distance(sampled.ink, rgb(block.original.color)) > 140
+        ? { ...block.original, color: css(sampled.ink) }
+        : block.original;
+    return background === block.background && color === block.color && original === block.original
+      ? block
+      : { ...block, background, color, original };
+  });
 }
 
 /**

@@ -13,7 +13,7 @@ import { loadLibraryFace } from "@/lib/fonts/library";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
 import type { PageState, TextBlock, TextLine } from "@/lib/types";
-import { paintCovers } from "./cleanup";
+import { paintCovers, repairedBlocks } from "./cleanup";
 import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
@@ -900,7 +900,20 @@ export async function composePicture(
   } = {},
 ): Promise<{ composed: Map<string, Composed>; shifts: Shift[] }> {
   const composed = new Map<string, Composed>();
-  const page = settledPage(printedPage);
+  const settled = settledPage(printedPage);
+  const canvasAtEntry = context.canvas;
+  // Colours sampled when the picture was read can be inverted on patterned
+  // pages; resample them from the untouched picture here so every plan,
+  // erasure and redrawn word below uses the page's own paper and ink.
+  const page: PageState = {
+    ...settled,
+    blocks: repairedBlocks(
+      untouched ?? context,
+      settled,
+      canvasAtEntry.width / settled.width,
+      canvasAtEntry.height / settled.height,
+    ),
+  };
   const scanned = page.blocks.some((block) => block.ocr);
   // A page of the PDF's own text is redrawn as its saved PDF draws it: nothing in the picture moves.
   const changed = !room
