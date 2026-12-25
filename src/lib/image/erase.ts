@@ -19,6 +19,11 @@ export type EraseRegion = {
    * blend from above and below only.
    */
   dotted?: boolean;
+  /**
+   * Only the letters in these parts of the box are to go: printed text stands
+   * in the same style beside them and stays. Boxes are in the canvas's pixels.
+   */
+  inkOnly?: Array<{ x: number; y: number; width: number; height: number }>;
 };
 
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -140,6 +145,7 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       return (seed >>> 0) / 0xffffffff - 0.5;
     };
 
+    const drawn = region.inkOnly ? context.getImageData(left, top, image.width, image.height) : null;
     for (let j = 0; j < height; j += 1) {
       for (let i = 0; i < width; i += 1) {
         const wt = 1 / (j + 1) ** 2;
@@ -155,6 +161,54 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
         image.data[at + 3] = 255;
       }
     }
+    if (drawn && region.inkOnly) keepInk(image, drawn, x0, y0, width, height, region);
     context.putImageData(image, left, top);
+  }
+}
+
+/**
+ * Take out only the letters in a region, word by word, and leave the paper
+ * printed in the same style alone. How much ink each pixel had tells the two
+ * apart; it is cleared as far as the letters stand in the parts given.
+ */
+function keepInk(image: ImageData, drawn: ImageData, x0: number, y0: number, width: number, height: number, region: EraseRegion): void {
+  const { paper, ink, inkOnly } = region;
+  const all = Math.max(1, distance(paper, ink));
+  const near = Math.max(24, all * 0.22);
+  const full = Math.max(near + 24, all * 0.62);
+  const had = new Float32Array(width * height);
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      const at = ((y0 + j) * image.width + x0 + i) * 4;
+      const level = distance([drawn.data[at], drawn.data[at + 1], drawn.data[at + 2]], paper);
+      had[j * width + i] = Math.min(1, Math.max(0, (level - near) / (full - near)));
+    }
+  }
+  // Every pixel within two of a letter is cleared as much as it was ink: the letter's own edge goes too.
+  const reach = new Float32Array(width * height);
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      let best = 0;
+      for (let dj = -2; dj <= 2 && best < 1; dj += 1) {
+        for (let di = -2; di <= 2; di += 1) {
+          const y = j + dj;
+          const x = i + di;
+          if (Math.abs(di) + Math.abs(dj) > 2 || x < 0 || y < 0 || x >= width || y >= height) continue;
+          const inside = (inkOnly ?? []).some((box) => x0 + x >= box.x && x0 + x < box.x + box.width && y0 + y >= box.y && y0 + y < box.y + box.height);
+          if (inside) best = Math.max(best, had[y * width + x]);
+        }
+      }
+      reach[j * width + i] = best;
+    }
+  }
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      const centre = reach[j * width + i];
+      const was = (centre * 2 + (reach[j * width + i - 1] ?? centre) + (reach[j * width + i + 1] ?? centre) + (reach[(j - 1) * width + i] ?? centre) + (reach[(j + 1) * width + i] ?? centre)) / 6;
+      if (was <= 0) continue;
+      const at = ((y0 + j) * image.width + x0 + i) * 4;
+      const rest = 1 - was;
+      for (let c = 0; c < 3; c += 1) image.data[at + c] = drawn.data[at + c] * rest + image.data[at + c] * was;
+    }
   }
 }

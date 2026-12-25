@@ -100,7 +100,7 @@ const FAQS = [
   {
     question: "Will my edits use the same font?",
     answer:
-      "In a PDF, Unfold reuses the font stored in the file. PDFs often carry only the letters they used, so if your new words need others, it switches to a full copy of that family from its open library, or the closest one, and tells you which. A picture carries no font at all: Unfold compares letter shapes with 44 open families and picks the closest. That is an estimate, and you can change it.",
+      "In a PDF, Unfold reuses the font stored in the file. PDFs often carry only the letters they used, so if your new words need others, it switches to a full copy of that family from its open library, or the closest one, and tells you which. A picture carries no font at all: Unfold compares letter shapes with 62 open families and picks the closest. That is an estimate, and you can change it.",
   },
   {
     question: "Does AI keep my layout?",

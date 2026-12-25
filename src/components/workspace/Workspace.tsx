@@ -23,7 +23,9 @@ import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts 
 import { resolveFont } from "@/lib/fonts/resolve";
 import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
 import type { Composed } from "@/lib/image/compose";
+import { displaySizeOf } from "@/lib/fonts/layout";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
+import { sizeInFont } from "@/lib/image/resize";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
@@ -40,6 +42,7 @@ import {
   type RevisionSummary,
   type SourceType,
   type TextBlock,
+  type TextLine,
   MAX_FILE_BYTES,
   MAX_PAGES,
 } from "@/lib/types";
@@ -338,7 +341,12 @@ export function Workspace() {
   // The imported file: untouched PDF pages are copied from it, and pictures
   // are exported at its full size.
   const sourceRef = useRef<ArrayBuffer | null>(null);
+  // The same, for drawing a PDF's page again when its own words have moved.
+  const [pdfSource, setPdfSource] = useState<ArrayBuffer | null>(null);
+  // The imported picture, for drawing its page again at full size.
+  const [pictureFile, setPictureFile] = useState<ArrayBuffer | null>(null);
   const [sourceType, setSourceType] = useState<SourceType>("application/pdf");
+  const [pictureSource, setPictureSource] = useState<{ data: ArrayBuffer; type: string } | null>(null);
   const [fonts, setFonts] = useState<DocumentFont[]>([]);
   const [pageImages, setPageImages] = useState<Record<number, string>>({});
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -372,11 +380,12 @@ export function Workspace() {
   const [addTextMode, setAddTextMode] = useState(false);
   // How the changed text of a picture was last drawn, for the font note.
   const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
+  // The size changed text is set at on screen, where it was shrunk to stay in its place.
+  const [fitted, setFitted] = useState<{ of: unknown; sizes: Map<string, number> } | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mobileFilesOpen, setMobileFilesOpen] = useState(false);
   // Something worth knowing about how the file on screen was read.
   const [docNotice, setDocNotice] = useState<string | null>(null);
-  const [overflowWarning, setOverflowWarning] = useState(false);
 
   // AI ---------------------------------------------------------------------
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
@@ -422,6 +431,56 @@ export function Workspace() {
   // refreshed from event handlers, never read from refs during render.
   const canUndo = historyState.canUndo;
   const canRedo = historyState.canRedo;
+
+  // The page as its editor last set it: blocks may stand elsewhere, or be drawn smaller, than they are stored.
+  const [displayed, setDisplayed] = useState<{ of: unknown; page: PageState } | null>(null);
+  const reportDisplayed = useCallback(
+    (set: PageState) => {
+      setDisplayed((was) => (was && was.of === activePage && was.page.blocks.length === set.blocks.length && set.blocks.every((block, index) => block === was.page.blocks[index]) ? was : { of: activePage, page: set }));
+    },
+    [activePage],
+  );
+  // The size a block's letters are drawn at: smaller than its size where its words were shrunk to stay in their place.
+  const shownAs = useCallback(
+    (block: TextBlock | null) => {
+      if (!block) return block;
+      const shown = displayed?.of === activePage ? (displayed.page.blocks.find((each) => each.id === block.id) ?? block) : block;
+      // What was typed is offered as typed, not with the size its words were set at to stay in their place.
+      return shown.fittedSize === undefined ? shown : { ...shown, fontSize: block.fontSize };
+    },
+    [displayed, activePage],
+  );
+  // A size the user types is used as it is, also where the words had been set smaller to stay in their place.
+  const chosenSizeOf = useCallback((block: TextBlock) => {
+    const { fittedSize, ...rest } = block;
+    if (block.fittedSize !== undefined) rest.fontSize = Math.min(block.fontSize, block.fittedSize);
+    return rest;
+  }, []);
+  // Words set smaller to stay in their place are said so: the size they were printed in, where they are.
+  const fittedFromOf = (block: TextBlock) => {
+    const set = chosenSizeOf(block);
+    const shown = shownAs(block);
+    // Words set afresh in their place say so too: smaller, or as large as they were printed.
+    const smaller = shown?.reset ? (shown.fittedSize ?? Infinity) : Math.min(shown?.fittedSize ?? Infinity, fitted?.of === activePage ? (fitted.sizes.get(block.id) ?? Infinity) : Infinity);
+    return smaller < set.fontSize - 0.05 ? set.fontSize : undefined;
+  };
+  const drawnSizeOf = (block: TextBlock, drawn?: number) => {
+    const shown = shownAs(block);
+    const chosen = chosenSizeOf(block).fontSize;
+    // Words set afresh where a picture's printed ones could not take them: the size they are set at.
+    const setAfresh = shown?.reset ? (shown.fittedSize ?? shown.displaySize ?? drawn) : undefined;
+    if (setAfresh !== undefined) return Math.min(chosen, setAfresh);
+    return Math.min(chosen, drawn ?? Infinity, shown?.fittedSize ?? Infinity, shown?.displaySize ?? displaySizeOf(block));
+  };
+  const reportFitted = useCallback(
+    (sizes: Map<string, number>) => {
+      setFitted((was) => {
+        if (was && was.sizes.size === sizes.size && [...sizes].every(([id, size]) => was.sizes.get(id) === size)) return was;
+        return { of: activePage, sizes };
+      });
+    },
+    [activePage],
+  );
 
   // Helpers ----------------------------------------------------------------
   const refreshHistoryFlags = () => {
@@ -534,6 +593,9 @@ export function Workspace() {
     documentFonts: DocumentFont[],
   ) => {
     sourceRef.current = source;
+    setPictureFile(type === "application/pdf" ? null : source);
+    setPdfSource(type === "application/pdf" ? source : null);
+    setPictureSource(type === "application/pdf" ? null : { data: source, type });
     setSourceType(type);
     setFonts(documentFonts);
     releaseDocumentFonts(documentFonts);
@@ -578,6 +640,9 @@ export function Workspace() {
     pagesRef.current = [];
     projectIdRef.current = null;
     sourceRef.current = null;
+    setPictureFile(null);
+    setPdfSource(null);
+    setPictureSource(null);
     setFonts([]);
     releaseDocumentFonts([]);
     pastRef.current = [];
@@ -935,12 +1000,70 @@ export function Workspace() {
     updateSelectedBlock((block) => ({ ...block, text }));
   };
 
+  // Move a block where its words should stand, keeping it on the page. What was printed there stays where it was
+  // printed (`printed`), so the old words are still taken out there when the page is drawn.
+  const moveBlock = (blockId: string, dx: number, dy: number) => {
+    if (!activePage || (!dx && !dy)) return;
+    const pageId = activePage.id;
+    const shiftLine = (line: TextLine, mx: number, my: number): TextLine => ({
+      ...line,
+      x: line.x + mx,
+      baseline: line.baseline + my,
+      ...(line.top === undefined ? {} : { top: line.top + my }),
+      ...(line.words ? { words: line.words.map((word) => ({ ...word, x: word.x + mx })) } : {}),
+    });
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id !== pageId
+          ? page
+          : {
+              ...page,
+              blocks: page.blocks.map((block) => {
+                if (block.id !== blockId) return block;
+                const mx = clamp(dx, -block.x, Math.max(0, page.width - 12 - block.x));
+                const my = clamp(dy, -block.y, Math.max(0, page.height - 12 - block.y));
+                if (!mx && !my) return block;
+                return {
+                  ...block,
+                  edited: true,
+                  x: block.x + mx,
+                  y: block.y + my,
+                  column: block.column === undefined ? undefined : block.column + mx,
+                  limit: undefined,
+                  displaySize: undefined,
+                  fittedSize: undefined,
+                  printed: block.printed?.length
+                    ? block.printed
+                    : block.lines?.map((line) => ({ ...line, words: line.words?.map((word) => ({ ...word })) })),
+                  lines: block.lines?.map((line) => shiftLine(line, mx, my)),
+                };
+              }),
+            },
+      ),
+    );
+  };
+
   const updateSelectedStyle = (patch: BlockStylePatch) => {
     if (!activePage) return;
+    // A picture's words in another font are resized to look as big as before.
+    const page = activePage;
+    const was = selectedBlock;
+    const resize = patch.fontFamily !== undefined && patch.fontSize === undefined && was?.ocr && !was.isNew;
     updateSelectedBlock((block) => {
       const next: TextBlock = { ...block };
+      // A size or face chosen now stands in place of one the words were set smaller in.
+      if (block.fittedSize !== undefined && (patch.fontSize !== undefined || patch.fontFamily !== undefined)) {
+        next.fontSize = Math.min(block.fontSize, block.fittedSize);
+        delete next.fittedSize;
+        delete next.autoSize;
+      }
+      // Words set afresh in their place are set the way they were printed once a size or face is chosen for them.
+      if (block.reset && (patch.fontSize !== undefined || patch.fontFamily !== undefined)) delete next.reset;
 
-      if (patch.fontSize !== undefined) next.fontSize = clamp(patch.fontSize, 4, 200);
+      if (patch.fontSize !== undefined) {
+        next.fontSize = clamp(patch.fontSize, 4, 200);
+        delete next.displaySize;
+      }
       if (patch.fontFamily !== undefined) {
         next.letterSpacing = spacingFor(block, { fontFamily: patch.fontFamily, docFont: patch.docFont });
         next.fontFamily = patch.fontFamily;
@@ -987,6 +1110,27 @@ export function Workspace() {
 
       return next;
     });
+    if (!resize || !was) return;
+    const chosen = { ...was, fontFamily: patch.fontFamily!, fontName: patch.fontName, docFont: patch.docFont };
+    chosen.letterSpacing = spacingFor(was, chosen);
+    void sizeInFont(page, was, chosen, fonts).then((fontSize) =>
+      applyPages(
+        (previous) =>
+          previous.map((other) =>
+            other.id === page.id
+              ? {
+                  ...other,
+                  blocks: other.blocks.map((block) =>
+                    block.id === was.id && block.fontFamily === chosen.fontFamily && block.docFont === chosen.docFont
+                      ? syncBlock({ ...block, fontSize, autoSize: fontSize })
+                      : block,
+                  ),
+                }
+              : other,
+          ),
+        { record: false },
+      ),
+    );
   };
 
   const resetSelectedBlock = () => {
@@ -1177,21 +1321,39 @@ export function Workspace() {
         const editMap = new Map(
           usableEdits.map((edit) => [edit.blockId, edit] as const),
         );
+        const edited = (block: TextBlock) => {
+          const edit = editMap.get(block.id);
+          if (!edit) return block;
+          const next: TextBlock = {
+            ...block,
+            ...(typeof edit.text === "string" ? { text: edit.text } : {}),
+            ...(edit.style ?? {}),
+          };
+          if (edit.style?.fontFamily !== undefined) {
+            Object.assign(next, withRequestedFont(block, edit.style, fonts));
+          }
+          return syncBlock(next);
+        };
+        // A picture's words given another font, and no size, are resized to match.
+        const sizes = new Map<string, number>();
+        for (const page of pagesRef.current) {
+          for (const block of page.blocks) {
+            const style = editMap.get(block.id)?.style;
+            if (!block.ocr || block.isNew || style?.fontFamily === undefined || style.fontSize !== undefined) continue;
+            const next = edited(block);
+            if (next.fontFamily !== block.fontFamily || next.docFont !== block.docFont) {
+              sizes.set(block.id, await sizeInFont(page, block, next, fonts));
+            }
+          }
+        }
+        if (projectIdRef.current !== activeProjectId) return;
         applyPages((previous) =>
           previous.map((page) => ({
             ...page,
             blocks: page.blocks.map((block) => {
-              const edit = editMap.get(block.id);
-              if (!edit) return block;
-              const next: TextBlock = {
-                ...block,
-                ...(typeof edit.text === "string" ? { text: edit.text } : {}),
-                ...(edit.style ?? {}),
-              };
-              if (edit.style?.fontFamily !== undefined) {
-                Object.assign(next, withRequestedFont(block, edit.style, fonts));
-              }
-              return syncBlock(next);
+              const fontSize = sizes.get(block.id);
+              const next = edited(block);
+              return fontSize === undefined ? next : syncBlock({ ...next, fontSize, autoSize: fontSize });
             }),
           })),
         );
@@ -1380,6 +1542,26 @@ export function Workspace() {
     return () => window.removeEventListener("keydown", handler);
   }, [undo, redo]);
 
+  // Arrow keys nudge the selected block a point at a time (ten with Shift), as dragging it does.
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (!selectedBlockId || !activePageId || isTypingTarget(event.target)) return;
+      const step = event.shiftKey ? 10 : 1;
+      const moves: Record<string, [number, number]> = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      };
+      const move = moves[event.key];
+      if (!move) return;
+      event.preventDefault();
+      moveBlock(selectedBlockId, move[0], move[1]);
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  });
+
   useEffect(() => {
     // Keep selection pointers valid when a page or block disappears. Defer to a
     // frame so the effect never triggers a synchronous re-render cascade.
@@ -1413,39 +1595,7 @@ export function Workspace() {
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [pages, activePageId, selectedBlockId]);
-
-  // Warn when an edited original block has grown past its original footprint,
-  // because replacement text can only be repainted inside that box without
-  // covering neighbouring content.
-  useEffect(() => {
-    const measurable = Boolean(
-      selectedBlock &&
-        !selectedBlock.isNew &&
-        selectedBlockId &&
-        selectedBlock.edited,
-    );
-    const frame = window.requestAnimationFrame(() => {
-      if (!measurable || !selectedBlock || !selectedBlockId) {
-        setOverflowWarning(false);
-        return;
-      }
-      const element = document.querySelector<HTMLElement>(
-        `[data-block-id="${selectedBlockId}"]`,
-      );
-      if (!element) {
-        setOverflowWarning(false);
-        return;
-      }
-      // The block's original height is measured from the printed text, so
-      // allow part of a line for line-height differences before calling a
-      // replacement "too tall".
-      const limit = (selectedBlock.y + selectedBlock.height) * displayScale;
-      const tolerance = Math.max(3, selectedBlock.fontSize * displayScale * 0.45);
-      setOverflowWarning(element.offsetTop + element.scrollHeight > limit + tolerance);
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [pages, selectedBlock, selectedBlockId, displayScale]);
+  }, [pages, selectedBlockId, activePageId]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -1946,6 +2096,10 @@ export function Workspace() {
                   <PageCanvas
                     page={activePage}
                     fonts={fonts}
+                    pdfSource={sourceType === "application/pdf" ? (pdfSource ?? undefined) : undefined}
+                    bitmap={sourceType === "application/pdf" ? undefined : (pictureSource ?? undefined)}
+                    sourceType={sourceType}
+                    source={pictureFile}
                     imageUrl={
                       activePage.sourcePageIndex !== null
                         ? pageImages[activePage.sourcePageIndex]
@@ -1959,7 +2113,10 @@ export function Workspace() {
                       if (blockId) setAddTextMode(false);
                     }}
                     onPlaceText={addTextAt}
+                    onMoveBlock={moveBlock}
                     onComposed={setComposed}
+                    onFitted={reportFitted}
+                    onDisplayed={reportDisplayed}
                   />
                 </div>
                 <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
@@ -1972,11 +2129,12 @@ export function Workspace() {
 
           <Inspector
             projectId={projectId}
-            selectedBlock={selectedBlock}
+            selectedBlock={shownAs(selectedBlock)}
             fonts={fonts}
             drawnLetters={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.drawn : undefined}
             matchedFont={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.matched : undefined}
-            overflowWarning={overflowWarning}
+            drawnSize={selectedBlock ? drawnSizeOf(selectedBlock, composed?.get(selectedBlock.id)?.fontSize) : undefined}
+            fittedFrom={selectedBlock ? fittedFromOf(selectedBlock) : undefined}
             aiStatus={aiStatus}
             aiBusy={aiBusy}
             aiMessage={aiMessage}

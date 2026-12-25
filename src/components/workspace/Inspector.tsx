@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   clamp,
   cn,
@@ -67,7 +67,10 @@ export type InspectorProps = {
   drawnLetters?: string[];
   /** The font a picture was found to be set in, when new words are typeset in it. */
   matchedFont?: string;
-  overflowWarning: boolean;
+  /** The size the selected block's letters are drawn at, where that is known. */
+  drawnSize?: number;
+  /** The size the words were printed in, where the words now in the block are set smaller to stay there. */
+  fittedFrom?: number;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
   aiMessage: AiMessage | null;
@@ -125,13 +128,84 @@ function ToggleButton({
   );
 }
 
+/**
+ * The font size in points. What is typed is taken once it is a size: while a
+ * number is being typed ("3" on the way to "37") nothing is made of it, so the
+ * field never puts its least or most size in the way of the next key. The
+ * arrows still step through sizes, and Enter or leaving the field keeps what
+ * was typed.
+ */
+function SizeField({
+  value,
+  onCommit,
+  className,
+}: {
+  value: number;
+  onCommit: (size: number) => void;
+  className?: string;
+}) {
+  const [text, setText] = useState(String(value));
+  const [editing, setEditing] = useState(false);
+  const [shown, setShown] = useState(value);
+  // The size shown follows the block, unless it is being typed in.
+  if (shown !== value && !editing) {
+    setShown(value);
+    setText(String(value));
+  }
+  const commit = () => {
+    setEditing(false);
+    const next = Number(text);
+    if (text.trim() === "" || !Number.isFinite(next) || next < 4) {
+      setText(String(value));
+      return;
+    }
+    onCommit(next);
+  };
+  const step = (by: number) => {
+    const next = clamp((Number.isFinite(Number(text)) && text.trim() !== "" ? Number(text) : value) + by, 4, 200);
+    setText(String(next));
+    onCommit(next);
+  };
+  return (
+    <input
+      type="number"
+      min={4}
+      max={200}
+      step={0.5}
+      inputMode="decimal"
+      aria-label="Font size in points"
+      value={text}
+      onChange={(event) => {
+        setEditing(true);
+        setText(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          commit();
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          setEditing(false);
+          step(event.key === "ArrowUp" ? 0.5 : -0.5);
+        } else if (event.key === "Escape") {
+          setEditing(false);
+          setText(String(value));
+        }
+      }}
+      onBlur={commit}
+      className={className}
+    />
+  );
+}
+
 export function Inspector({
   projectId,
   selectedBlock,
   fonts,
   drawnLetters,
   matchedFont,
-  overflowWarning,
+  drawnSize,
+  fittedFrom,
   aiStatus,
   aiBusy,
   aiMessage,
@@ -250,21 +324,6 @@ export function Inspector({
               placeholder="This block is empty. Type to put words back."
               className="w-full resize-y rounded-xl border border-ink/10 bg-white/70 px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-ink outline-none transition placeholder:text-soft/55 focus:border-flame/55 focus:ring-2 focus:ring-flame/10"
             />
-
-            {overflowWarning ? (
-              <div
-                data-overflow-warning="true"
-                className="mt-2.5 flex items-start gap-2 rounded-xl border border-flame/30 bg-flame/[0.07] px-3 py-2 text-[11.5px] leading-5 text-ink"
-              >
-                <Icon name="warning.webp" size={16} className="mt-0.5" />
-                <span>
-                  This is taller than the original text box and may run over
-                  nearby content. Shorten it or reduce the font size — the
-                  export matches what you see here.
-                </span>
-              </div>
-            ) : null}
-
             <div className="mt-3 grid grid-cols-[minmax(0,1fr)_86px] gap-2">
               <label className="block">
                 <span className="sr-only">Font family</span>
@@ -316,23 +375,22 @@ export function Inspector({
               </label>
               <label className="block">
                 <span className="sr-only">Font size in points</span>
-                <input
-                  type="number"
-                  min={4}
-                  max={160}
-                  step={0.5}
-                  value={Math.round(selectedBlock.fontSize * 10) / 10}
-                  onChange={(event) => {
-                    if (event.target.value === "") return;
-                    const next = Number(event.target.value);
-                    if (!Number.isFinite(next)) return;
-                    onUpdateStyle({ fontSize: clamp(next, 4, 200) });
-                  }}
+                <SizeField
+                  key={selectedBlock.id}
+                  value={Math.round((drawnSize ?? selectedBlock.fontSize) * 10) / 10}
+                  onCommit={(next) => onUpdateStyle({ fontSize: clamp(next, 4, 200) })}
                   className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
                 />
               </label>
             </div>
 
+            {fittedFrom !== undefined && drawnSize !== undefined ? (
+              <p data-fit-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
+                <span className="font-semibold text-ink">Set smaller to fit.</span> These words take more room than the{" "}
+                {Math.round(fittedFrom * 10) / 10} pt printed there, so they are set at {Math.round(drawnSize * 10) / 10} pt. A size you type
+                is used as it is.
+              </p>
+            ) : null}
             {activeFont ? (
               <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
                 <span className="font-semibold text-ink">{activeFont.label}</span>

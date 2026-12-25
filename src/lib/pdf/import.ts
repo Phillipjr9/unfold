@@ -1014,7 +1014,7 @@ async function analyzePage(
   collector: FontCollector,
   printed: PrintedWidths,
   rereadUnseen: boolean,
-): Promise<{ width: number; height: number; blocks: TextBlock[]; image: string; scanned: boolean }> {
+): Promise<{ width: number; height: number; blocks: TextBlock[]; image: string; scanned: boolean; pictured: boolean }> {
   const viewport = page.getViewport({ scale: 1 });
   const { canvas, renderViewport } = await renderPageCanvas(page, viewport);
   const context = canvas.getContext("2d");
@@ -1061,6 +1061,8 @@ async function analyzePage(
     blocks,
     image,
     scanned: lines.length === 0 && hasInk(pixels),
+    // Words under the picture are not seen in the page's image: the page is drawn again, as a picture is, where they change.
+    pictured: layered,
   };
 }
 
@@ -1149,6 +1151,7 @@ export async function analyzePdf(
         height: analyzed.height,
         background: WHITE,
         blocks: analyzed.blocks,
+        ...(analyzed.pictured ? { pictured: true } : {}),
       });
       images[index] = analyzed.image;
       if (analyzed.scanned) scans.push(index);

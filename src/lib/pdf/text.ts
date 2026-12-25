@@ -315,6 +315,17 @@ export class PdfTextWriter {
     );
   }
 
+  /** Whether the fonts for a block have been fetched, so that `chain` answers at once. */
+  ready(resolved: ResolvedFont): boolean {
+    return resolved.faces.every((face) => {
+      if (face.type === "standard") return true;
+      if (face.type === "document") return this.faces.has(face.font.cssName);
+      const capitals = face.capitals ?? false;
+      if (capitals || face.scale || resolved.ligatures) return false;
+      return libraryFiles(face.family, face.weight, face.italic).every(({ url }) => this.faces.has(url));
+    });
+  }
+
   /** The fonts to try, in order, for a block. */
   async chain(resolved: ResolvedFont): Promise<PdfFace[]> {
     const chain: PdfFace[] = [];

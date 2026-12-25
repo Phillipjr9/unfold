@@ -13,6 +13,7 @@ import {
   type FontWeight,
   type LibraryFamily,
 } from "@/lib/fonts/library";
+import { leanOf } from "./geometry";
 
 export type InkWord = {
   text: string;
@@ -164,6 +165,11 @@ function write(context: CanvasRenderingContext2D, text: string, x: number, y: nu
 
 /** Lettering this short on the picture is compared as the picture would show it. */
 const SMALL = 48;
+/** The least lean that italic type shows, and one that upright type never does, in degrees. */
+const ITALIC = 2;
+const LEANING = 5;
+/** How much better a face must look to be taken against the way the strokes stand. */
+const AGAINST_LEAN = 0.03;
 
 class Matcher {
   private context: CanvasRenderingContext2D;
@@ -364,6 +370,7 @@ class Matcher {
   /**
    * The best faces for one line, most alike first. Words are in reading order.
    * The families in `also` are looked at closely whatever a first look says.
+   * Lettering whose strokes stand straight is all but certainly not italic.
    */
   async rank(words: InkWord[], also: LibraryFamily[] = []): Promise<FaceMatch[]> {
     const telling = [...words].sort((a, b) => b.text.length - a.text.length);
@@ -371,15 +378,22 @@ class Matcher {
       const chosen = new Set(telling.slice(0, count));
       return words.filter((word, index) => index === 0 || chosen.has(word));
     };
+    const lean = leanOf(words);
+    const weighed = (match: FaceMatch) => {
+      const against = lean !== null && (match.italic ? lean < ITALIC : lean >= LEANING);
+      return against ? { ...match, score: match.score - AGAINST_LEAN } : match;
+    };
 
-    // First the upright faces of every family, then every style of the closest ten.
+    // First the upright faces of every family, and the italic ones for lettering
+    // that leans or can't be told, then every style of the closest ten.
     const first: FaceMatch[] = [];
     const few = pick(3);
+    const styles = lean === null || lean >= ITALIC ? ["400", "700", "400i", "700i"] : ["400", "700"];
     for (const family of LIBRARY) {
-      for (const weight of [400, 700] as const) {
-        if (!family.styles.includes(String(weight))) continue;
-        const match = await this.score(family, weight, false, few);
-        if (match) first.push(match);
+      for (const style of styles) {
+        if (!family.styles.includes(style)) continue;
+        const match = await this.score(family, style.startsWith("7") ? 700 : 400, style.endsWith("i"), few);
+        if (match) first.push(weighed(match));
       }
     }
     first.sort((a, b) => b.score - a.score);
@@ -390,7 +404,7 @@ class Matcher {
     for (const family of shortlist) {
       for (const style of family.styles) {
         const match = await this.score(family, style.startsWith("7") ? 700 : 400, style.endsWith("i"), more);
-        if (match) final.push(match);
+        if (match) final.push(weighed(match));
       }
     }
     return final.sort((a, b) => b.score - a.score);

@@ -19,6 +19,7 @@ import {
 import type { BlockAlign, BlockStyle, PageState, SourceType, TextBlock } from "@/lib/types";
 import { printedOn, unprint, type Printed } from "./bars";
 import type { Rgb } from "./erase";
+import { tiltOf, type Ink } from "./geometry";
 import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
 import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
 import type { LibraryFamily } from "@/lib/fonts/library";
@@ -269,13 +270,14 @@ function trueHue(pixels: Pixels, box: OcrBox, ink: Rgb, paper: Rgb, smear: numbe
 }
 
 /**
- * A picture turned to read level, and the way back: photos of paper are rarely
- * quite straight, which would spoil every measurement.
+ * A picture turned by `angle` degrees to read level, and the way back: photos of
+ * paper are rarely quite straight, which would spoil every measurement.
  */
-function levelled(canvas: HTMLCanvasElement) {
-  const pixels = canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
-  const angle = skewOf(inkMap(pixels));
-  if (angle === 0) return { image: canvas, angle, back: (x: number, y: number) => [x, y] as const };
+function levelled(canvas: HTMLCanvasElement, pixels: Pixels, angle: number) {
+  if (angle === 0) {
+    const same = (x: number, y: number) => [x, y] as const;
+    return { image: canvas, angle, back: same, onto: same };
+  }
 
   const turn = (angle * Math.PI) / 180;
   const cos = Math.cos(turn);
@@ -293,12 +295,49 @@ function levelled(canvas: HTMLCanvasElement) {
   return {
     image,
     angle,
+    onto: (x: number, y: number) =>
+      [
+        image.width / 2 + (x - canvas.width / 2) * cos + (y - canvas.height / 2) * sin,
+        image.height / 2 - (x - canvas.width / 2) * sin + (y - canvas.height / 2) * cos,
+      ] as const,
     back: (x: number, y: number) =>
       [
         canvas.width / 2 + (x - image.width / 2) * cos - (y - image.height / 2) * sin,
         canvas.height / 2 + (x - image.width / 2) * sin + (y - image.height / 2) * cos,
       ] as const,
   };
+}
+
+/** How inked each pixel of a line's box is. */
+function inkOfLine(pixels: Pixels, box: OcrBox): Ink {
+  const { ink, paper } = colorsOf(pixels, box);
+  const x0 = Math.max(0, Math.floor(box.x0));
+  const y0 = Math.max(0, Math.floor(box.y0));
+  const width = Math.max(0, Math.min(pixels.width, Math.ceil(box.x1)) - x0);
+  const height = Math.max(0, Math.min(pixels.height, Math.ceil(box.y1)) - y0);
+  const mask = new Float32Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) mask[y * width + x] = inkiness(pixelAt(pixels, x0 + x, y0 + y), ink, paper);
+  }
+  return { mask, width, height };
+}
+
+/** Turning softens letters a little, so a word read better before it keeps that reading. */
+function surest(lines: OcrLine[], before: OcrLine[], onto: (x: number, y: number) => readonly [number, number]) {
+  const earlier = before.flatMap((line) => line.words);
+  for (const line of lines) {
+    let changed = false;
+    for (const word of line.words) {
+      const { x0, x1, y0, y1 } = word.box;
+      const was = earlier.find(({ box }) => {
+        const [x, y] = onto((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2);
+        return x >= x0 && x <= x1 && y >= y0 && y <= y1 && Math.abs((box.x1 - box.x0) / (x1 - x0) - 1) < 0.2;
+      });
+      if (!was || was.text === word.text || was.confidence <= word.confidence) continue;
+      [word.text, word.confidence, changed] = [was.text, was.confidence, true];
+    }
+    if (changed) line.text = line.words.map((word) => word.text).join(" ");
+  }
 }
 
 /** How far the background runs from a line before something else starts. */
@@ -430,9 +469,21 @@ export async function readPicture(
   enlarged = 1,
 ): Promise<TextBlock[]> {
   onProgress?.(0, "Reading the words…");
-  const level = levelled(canvas);
-  const { lines: found, leaders } = await recognizeLines(worker, level.image);
+  const whole: Pixels = canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
+  let level = levelled(canvas, whole, skewOf(inkMap(whole)));
+  let { lines: found, leaders } = await recognizeLines(worker, level.image);
   if (found.length === 0) return [];
+  // A picture with few words can't show its tilt until they have been found.
+  if (level.angle === 0) {
+    const tilt = tiltOf(found.map((line) => inkOfLine(whole, line.box)));
+    if (Math.abs(tilt.angle) >= 0.75 && tilt.gain >= 1.1) {
+      const before = found;
+      level = levelled(canvas, whole, tilt.angle);
+      ({ lines: found, leaders } = await recognizeLines(worker, level.image));
+      if (found.length === 0) return [];
+      surest(found, before, level.onto);
+    }
+  }
   const context = level.image.getContext("2d", { willReadFrequently: true })!;
   const pixels: Pixels = context.getImageData(0, 0, level.image.width, level.image.height);
 
@@ -557,6 +608,15 @@ export async function readPicture(
     return { x: px * pointsPerPixel, y: py * pointsPerPixel };
   };
 
+  /** The edge of the picture `size` clear of its sides, and the words' box kept inside it. */
+  const edged = (box: { x: number; right: number }, size: number) => {
+    const edge = size;
+    const width = box.right - box.x;
+    if (width <= 0 || width > pixels.width - edge * 2) return box;
+    const x = clamp(box.x, edge, pixels.width - edge - width);
+    return { x, right: x + width };
+  };
+
   return drafts.flatMap((draft): TextBlock[] => {
     const text = joinParagraphLines(draft.lines);
     if (!text) return [];
@@ -573,9 +633,21 @@ export async function readPicture(
         return dyed(shade, read[0].ink) ? [{ word, color: toHex(shade) }] : [];
       }),
     );
-    const starts = draft.lines.map((line) => place(line.x, line.y + line.height));
+    // A block whose box runs off the picture is held inside it, a word's width clear of its sides.
+    const held = draft.lines.map((each) => edged({ x: each.x, right: each.endX }, each.fontSize));
+    const starts = draft.lines.map((each, index) => place(held[index].x, each.y + each.height));
     const x = Math.min(...starts.map((start) => start.x));
-    const right = Math.max(...draft.lines.map((line, index) => starts[index].x + line.endX - line.x));
+    const right = Math.max(...held.map((box, index) => starts[index].x + box.right - box.x));
+    // A line the reader padded out with paper is no wider than its words.
+    const inked = draft.lines.map((each, index) => ({
+      x0: byRaw.get(each)!.box.x0 * pointsPerPixel + held[index].x - each.x,
+      x1: byRaw.get(each)!.box.x1 * pointsPerPixel + held[index].x - each.x,
+      level: each.y + each.height,
+    }));
+    const wordsLeft = Math.min(...inked.map((ink) => place(ink.x0, ink.level).x));
+    const wordsRight = Math.max(
+      ...inked.map((ink, index) => starts[index].x + ink.x1 - held[index].x),
+    );
     const y = starts[0].y - fontSize;
     const lineHeight =
       draft.lines.length > 1 ? clamp((last.y - first.y) / ((draft.lines.length - 1) * fontSize), 0.9, 2.25) : 1.2;
@@ -593,6 +665,7 @@ export async function readPicture(
       color: toHex(read[0].ink),
       align: justified ? "left" : alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
       lineHeight: round(lineHeight),
+      width: round(Math.max(4, wordsRight - wordsLeft)),
     };
     return [
       {
@@ -630,7 +703,7 @@ export async function readPicture(
             text: line.raw,
             x: round(start.x),
             baseline: round(start.y),
-            width: round(line.endX - line.x),
+            width: round(held[index].right - held[index].x),
             top: round(start.y - (baseline - box.y0 * pointsPerPixel)),
             height: round(height),
             words: places.map((word) => ({

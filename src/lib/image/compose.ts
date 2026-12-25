@@ -8,7 +8,7 @@
  * this, so they agree.
  */
 import type { DocumentFont } from "@/lib/fonts/document";
-import { justify, piecesOf, placeLines, textBox, type Rect } from "@/lib/fonts/layout";
+import { blockAtSize, fitOf, justify, keptRoom, piecesOf, placeLines, printedBounds, settledPage, textBox, type Kept, type Layout, type Rect } from "@/lib/fonts/layout";
 import { loadLibraryFace } from "@/lib/fonts/library";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { normalizeHexColor } from "@/lib/format";
@@ -18,7 +18,15 @@ import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
 import type { Seated } from "./print";
-import { growthOf, makeRoom, shiftOf, type Growth, type Shift } from "./reflow";
+import { asItsOwn, growthOf, makeRoom, printedBlock, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
+
+/** How far the words of a block read from a picture have been moved from where they were printed, along their line and down. */
+export function movedBy(shifts: Shift[], block: TextBlock): { dx: number; dy: number } {
+  const by = shiftOf(shifts, block);
+  if (!by) return { dx: 0, dy: 0 };
+  const slope = Math.tan(((block.angle ?? 0) * Math.PI) / 180);
+  return { dx: block.ocr && !block.isNew ? -slope * by : 0, dy: by };
+}
 
 /** A stretch of a changed block, in page points. */
 export type Placed = {
@@ -33,8 +41,8 @@ export type Placed = {
   fresh?: boolean;
   /** Its own colour, where it differs from the block's. */
   color?: string;
-  /** Its own weight and slant, where a picture's word differs from its block. */
-  style?: Seated;
+  /** Its own weight and slant, where a picture's word differs from its block; and its own size. */
+  style?: Seated & { size?: number };
   /** On a line left as it was printed. */
   printed?: boolean;
 };
@@ -49,7 +57,30 @@ export type Composed = {
   drawn?: string[];
   /** Set when new words are typeset in the font the picture was found to use. */
   matched?: string;
+  /** The size the words were set at, where they were shrunk to fit. */
+  fontSize?: number;
+  /** What on the picture moved to make room for these words, and where the block's own words went. */
+  shifts?: Shift[];
 };
+
+/** A picture's block with its words moved, by `dx` along the line and `dy` down. */
+export function nudged(block: TextBlock, dx: number, dy: number): TextBlock {
+  if ((!dx && !dy) || !block.lines?.length) return block;
+  const lines = block.lines.map((line) => ({ ...line, x: line.x + dx, baseline: line.baseline + dy }));
+  return { ...block, x: block.x + dx, y: block.y + dy, lines };
+}
+
+/** The page with each picture's blocks drawn in the size they are drawn, and set accordingly. */
+export function displayPage(page: PageState, composed: Map<string, Composed>): PageState {
+  if (!page.blocks.some((block) => composed.get(block.id)?.fontSize !== undefined)) return page;
+  return settledPage({
+    ...page,
+    blocks: page.blocks.map((block) => {
+      const size = composed.get(block.id)?.fontSize;
+      return size === undefined ? block : { ...block, displaySize: size };
+    }),
+  });
+}
 
 /** Canvas text doesn't wait for fonts, so load them before drawing. */
 export async function loadFonts(resolved: ResolvedFont, text: string): Promise<void> {
@@ -70,6 +101,15 @@ export function canvasFont(resolved: ResolvedFont, size: number): string {
 type Extent = { advance: number; left: number; right: number };
 type Measure = (text: string, style?: Seated) => Extent;
 
+/** Words of a block, in page points, in the face and size it was printed in. */
+export function printedMeasure(block: TextBlock, resolved: ResolvedFont): (text: string) => number {
+  const own = block.original?.fontSize ?? block.fontSize;
+  const spacing = (block.original?.letterSpacing ?? block.letterSpacing ?? 0) * own;
+  const context = document.createElement("canvas").getContext("2d")!;
+  context.font = canvasFont(resolved, 100);
+  return (text) => (context.measureText(text).width * own) / 100 + spacing * [...text].length;
+}
+
 /** Measurements in page points for a block's font, size and letter spacing. */
 function measurer(block: TextBlock, resolved: ResolvedFont): Measure {
   const context = document.createElement("canvas").getContext("2d")!;
@@ -89,6 +129,69 @@ function measurer(block: TextBlock, resolved: ResolvedFont): Measure {
 
 const slopeOf = (block: TextBlock) => Math.tan(((block.angle ?? 0) * Math.PI) / 180);
 
+/**
+ * Where the side of a frame or the end of a panel stops a block's lines growing:
+ * the nearest column on each side where plain paper gives way, all at once, to
+ * something that runs the whole height of the text and past it, as letters
+ * don't. A wash of colour or a textured paper has no such edge.
+ */
+function limitsOf(context: CanvasRenderingContext2D, page: PageState, block: TextBlock): { left: number; right: number } {
+  const limit = { left: 0, right: page.width };
+  const lines = block.lines;
+  if (!lines?.length) return limit;
+  const sx = context.canvas.width / page.width;
+  const sy = context.canvas.height / page.height;
+  const size = block.original?.fontSize ?? block.fontSize;
+  const slope = slopeOf(block);
+  const levels = lines.map((line) => line.baseline - slope * line.x);
+  const top = (Math.min(...levels) - size * 1.1) * sy;
+  const bottom = (Math.max(...levels) + size * 0.45) * sy;
+  const lean = (slope * sy) / sx;
+  const reach = Math.abs(lean) * context.canvas.width;
+  const y0 = Math.max(0, Math.floor(top - reach));
+  const height = Math.min(context.canvas.height, Math.ceil(bottom + reach)) - y0;
+  if (height < 2) return limit;
+  const { width, data } = context.getImageData(0, y0, context.canvas.width, height);
+  const paper = rgb(block.background);
+  const rows = Math.min(48, Math.max(8, Math.round(bottom - top)));
+  const differs = (at: number, other: ArrayLike<number>, from: number) =>
+    Math.abs(data[at] - other[from]) + Math.abs(data[at + 1] - other[from + 1]) + Math.abs(data[at + 2] - other[from + 2]) > 36;
+  /** The share of a column, standing as the text does, where `test` holds. */
+  const share = (x: number, test: (at: number) => boolean) => {
+    let held = 0;
+    let seen = 0;
+    for (let i = 0; i < rows; i += 1) {
+      const level = top + ((bottom - top) * i) / (rows - 1);
+      const y = Math.round(level + lean * x) - y0;
+      const column = Math.round(x - lean * (level - (top + bottom) / 2));
+      if (y < 0 || y >= height || column < 0 || column >= width) continue;
+      seen += 1;
+      if (test((y * width + column) * 4)) held += 1;
+    }
+    return seen > rows / 2 ? held / seen : 0;
+  };
+  /** Whether an edge stands at `x`, coming from the side `back` points to. */
+  const edge = (x: number, back: 1 | -1) =>
+    share(x, (at) => differs(at, data, at + back * 12)) > 0.85 && share(x + back * 3, (at) => differs(at, paper, 0)) < 0.3;
+  const gap = size * 0.4;
+  // From where the words are printed, not from the block's box: a centred heading's box may be padded out with paper.
+  const from = Math.min(...lines.map((line) => line.x));
+  const to = Math.max(...lines.map((line) => line.x + line.width));
+  for (let x = Math.ceil(to * sx) + 3; x < width; x += 1) {
+    if (edge(x, -1)) {
+      limit.right = x / sx - gap;
+      break;
+    }
+  }
+  for (let x = Math.floor(from * sx) - 3; x >= 0; x -= 1) {
+    if (edge(x, 1)) {
+      limit.left = (x + 1) / sx + gap;
+      break;
+    }
+  }
+  return limit;
+}
+
 /** Draw typeset text on a canvas whose units are page points. */
 export function drawPlaced(context: CanvasRenderingContext2D, block: TextBlock, resolved: ResolvedFont, placed: Placed[]) {
   const spacing = (block.letterSpacing ?? 0) * 100;
@@ -101,7 +204,8 @@ export function drawPlaced(context: CanvasRenderingContext2D, block: TextBlock, 
     context.fillStyle = piece.color ?? block.color;
     context.translate(piece.x, piece.baseline);
     context.rotate(((block.angle ?? 0) * Math.PI) / 180);
-    context.scale(block.fontSize / 100, block.fontSize / 100);
+    const size = piece.style?.size ?? block.fontSize;
+    context.scale(size / 100, size / 100);
     context.font = canvasFont(resolved, 100);
     context.fontKerning = "normal";
     if (spacing === 0) {
@@ -133,9 +237,48 @@ type Plan = {
   kept?: TextLine[];
 };
 
+/** A box in page points. */
+type InkBox = { x: number; y: number; width: number; height: number };
+
+/** A block whose new words are set afresh where its printed ones could not take them. */
+export type Reset = {
+  /** The new words, measured in the face they will be set in. */
+  setting: { measure: (text: string) => number };
+  /** How far below where it was printed the block's first line now stands. */
+  by: number;
+  /** The size the new words are set in, where they are set smaller to keep to their room. */
+  size?: number;
+};
+
 function rgb(hex: string): Rgb {
   const value = normalizeHexColor(hex, "#000000").slice(1);
   return [parseInt(value.slice(0, 2), 16), parseInt(value.slice(2, 4), 16), parseInt(value.slice(4, 6), 16)];
+}
+
+/**
+ * What longer words may take of the picture: nothing that runs into the next
+ * line of the block, or into anything printed beside it on the same rows.
+ */
+function roomBeside(page: PageState, block: TextBlock): { left: number; right: number } {
+  const size = block.original?.fontSize ?? block.fontSize;
+  const lines = block.lines ?? [];
+  const top = block.y;
+  const bottom = lines.length
+    ? Math.max(...lines.map((line) => line.baseline)) + size * 0.25
+    : block.y + block.height;
+  let left = 0;
+  let right = page.width;
+  for (const other of page.blocks) {
+    if (other === block || !other.text.trim() || !other.lines?.length) continue;
+    const near = other.lines.filter(
+      (line) => line.baseline + size * 0.25 > top && line.baseline - size * 0.8 < bottom,
+    );
+    for (const line of near) {
+      if (line.x + line.width <= block.x + 1) left = Math.max(left, line.x + line.width + size * 0.3);
+      if (line.x >= block.x + block.width - 1) right = Math.min(right, line.x - size * 0.3);
+    }
+  }
+  return { left, right };
 }
 
 /** Whether the printed words can be reused: same words, set the same way. */
@@ -501,7 +644,8 @@ function erasing(block: TextBlock, stays: Set<{ x: number; line: number }>): Era
   const size = block.original?.fontSize ?? block.fontSize;
   const pad = Math.max(0.75, size * 0.14);
   const slope = slopeOf(block);
-  const lines: TextLine[] = block.lines ?? [{ text: "", x: block.x, width: block.width, baseline: block.y + size }];
+  // What was printed is taken out where it was printed, even where the block has since been moved.
+  const lines: TextLine[] = block.printed?.length ? block.printed : (block.lines ?? [{ text: "", x: block.x, width: block.width, baseline: block.y + size }]);
   const staying = new Set([...stays].map((word) => `${word.line}:${word.x}`));
   return lines.flatMap((line, row) => {
     const words = line.words?.length ? line.words : [{ text: line.text, x: line.x, width: line.width }];
@@ -525,6 +669,51 @@ function erasing(block: TextBlock, stays: Set<{ x: number; line: number }>): Era
   });
 }
 
+/** A block's lines as they stand: what a block whose words are set as printed further down has. */
+function standingLayout(block: TextBlock): Layout {
+  const lines = block.lines ?? [];
+  return {
+    lines: lines.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width })),
+    kept: [],
+    covers: [],
+    moved: lines,
+    took: block.asPrinted ? [{ x: block.asPrinted.x, y: block.asPrinted.y, width: block.asPrinted.width, height: block.asPrinted.height }] : [],
+    asPrinted: block.asPrinted?.y ?? block.y,
+  };
+}
+
+/**
+ * A block read from a picture with its lines set elsewhere, by the caller: as
+ * a paragraph that has run on into the words below it is set, or those words
+ * as printed further down. `block` is where it now stands.
+ */
+function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?: number, styles?: Seated[]): Plan {
+  const lines = layout.lines;
+  const slope = slopeOf(block);
+  const origin = lines[0]?.x ?? block.x;
+  // Words set as printed keep their own ink.
+  const printed = layout.asPrinted !== undefined;
+  return {
+    erase: erasing(block, new Set()),
+    moves: [],
+    placed: lines.flatMap((line): Placed[] =>
+      (line.spread ? piecesOf(line, () => 0) : [{ text: line.text, x: line.x, width: line.width }]).map((piece) => ({
+        text: piece.text,
+        x: piece.x,
+        baseline: line.baseline + slope * (piece.x - origin),
+        width: line.spread ? measure(piece.text).advance : line.width,
+        // Words set in the picture's own lettering are painted on below, not here.
+        typeset: true,
+        ...((line.size ?? layout.size) !== undefined && (line.size ?? layout.size) !== block.fontSize
+          ? { style: { size: line.size ?? layout.size } }
+          : {}),
+        ...(printed ? { printed: true } : {}),
+      })),
+    ),
+    ...(printed ? { kept: block.lines ?? [] } : {}),
+  };
+}
+
 /** A restyled block is taken out whole and typeset afresh. */
 function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
   const value = block.text.trim();
@@ -534,7 +723,8 @@ function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
   const slope = slopeOf(block);
   const origin = block.lines?.[0]?.x ?? block.x;
   return {
-    erase: erasing(block, new Set()),
+    // Set afresh where printed words were, a name takes its own line and the free space beside it.
+    erase: block.reset && block.ocr ? erasing(block, new Set()).map((region) => widened(region, keptRoom(block, page))) : erasing(block, new Set()),
     moves: [],
     placed: justify(block, page, lines).flatMap((line) =>
       (line.spread ? piecesOf(line, (text) => measure(text).advance) : [line]).map((piece) => ({
@@ -551,6 +741,13 @@ function reset(block: TextBlock, page: PageState, measure: Measure): Plan {
 // ---------------------------------------------------------------------------
 // Painting.
 // ---------------------------------------------------------------------------
+
+/** `region`, taken in from `left` to `right` too, where that is wider. */
+function widened(region: EraseRegion, room: { left: number; right: number }): EraseRegion {
+  const left = Math.min(region.x, room.left - 2);
+  const right = Math.max(region.x + region.width, room.right + 2);
+  return { ...region, x: left, width: right - left };
+}
 
 /** Ignore differences this small between a word and its background: grain. */
 const GRAIN = 14;
@@ -584,22 +781,121 @@ function added(block: TextBlock, page: PageState, resolved: ResolvedFont, measur
  * painted out for text the caller retypes, and `grown` says which of that text
  * now takes more or fewer lines, so that room is made for it.
  */
+/** The block's words, divided again where hyphens broke them across lines. */
+function wordsOfText(text: string): string[] {
+  return text.split(/\s+/).filter(Boolean);
+}
+
+/**
+ * The words of a picture's own text that are set as they were printed further
+ * down: `moves` is where the page has moved them, and `was` is the page before
+ * it did. Each is returned where it now stands, as printed, for the picture to
+ * be drawn from.
+ */
+export function standingAsPrinted(page: PageState, moves: Shift[], before: PageState): PageState {
+  if (!moves.length || !page.blocks.some((block) => block.ocr && !block.isNew)) return page;
+  let changed = false;
+  const blocks = page.blocks.map((block, index) => {
+    const printed = before.blocks[index];
+    const was = printed?.asPrinted;
+    if (!printed || printed.id !== block.id || block.isNew || !block.ocr || !was) return block;
+    const by = shiftOf(moves, printedBlock(printed));
+    if (!by || !printed.lines?.length) return block;
+    changed = true;
+    return {
+      ...asItsOwn(shiftedBlock(moves, printed)),
+      asPrinted: was,
+      y: was.y + by,
+      lines: printed.lines.map((line) => ({ ...line, baseline: line.baseline + by, ...(line.top === undefined ? {} : { top: line.top + by }) })),
+    };
+  });
+  return changed ? { ...page, blocks } : page;
+}
+
+
+/** The words of a text, as they are compared with printed words. */
+function saidOf(text: string): string[] {
+  return text.trim().split(/\s+/).filter(Boolean);
+}
+
+/**
+ * A picture's block with its words set where they were printed. The printed
+ * lines in `kept` stand as they are printed. Where some stand, the words are
+ * set from the first of the others, as the page sets a line; where none do,
+ * the picture's own letters are taken out word by word and every word is set
+ * in its place, measured in the block's own face as the editor measured it.
+ */
+function standingPlan(block: TextBlock, kept: Kept, said: string[]): Plan {
+  const own = block.lines ?? [];
+  const rest = own.slice(kept.lines.length);
+  if (!rest.length) return { erase: [], moves: [], placed: [], kept: own };
+  const whole = { ...block, lines: own, ...block.original! };
+  const measured = printedMeasure(whole, resolveFont(whole, block.originalText, []));
+  const plain: Measure = (text) => ({ advance: measured(text), left: 0, right: measured(text) });
+  const words = said.length ? said : saidOf(kept.setting.text);
+  const exact = kept.setting.styled;
+  const plan = replan({ ...whole, lines: rest }, { id: "", sourcePageIndex: null, width: 0, height: 0, background: block.background, blocks: [] }, plain);
+  void words;
+  void exact;
+  // What stood where the words go is taken out word by word, and nothing printed beside it.
+  for (const region of plan.erase) region.inkOnly = rest.flatMap((line) => wordBoxes(block, line));
+  return kept.lines.length ? { ...plan, kept: own.slice(0, kept.lines.length) } : plan;
+}
+
+/** The boxes of a printed line's words, in page points, where their letters are taken out of the picture. */
+function wordBoxes(block: TextBlock, line: TextLine): Array<{ x: number; y: number; width: number; height: number }> {
+  const own = block.original?.fontSize ?? block.fontSize;
+  const ascent = line.top === undefined ? own * 0.95 : line.baseline - line.top;
+  const descent = (line.height ?? own * 1.25) - ascent;
+  const top = line.baseline - ascent;
+  const height = ascent + descent;
+  const words = line.words?.length ? line.words : [{ x: line.x, width: line.width }];
+  const slope = Math.tan(((block.angle ?? 0) * Math.PI) / 180);
+  return words.map((word) => ({ x: word.x, y: top + slope * (word.x - line.x), width: word.width, height }));
+}
+
 export async function composePicture(
   context: CanvasRenderingContext2D,
-  page: PageState,
+  printedPage: PageState,
   fonts: DocumentFont[],
   {
     typeset = true,
     picture = context.canvas,
     covers = [],
     grown = [],
-  }: { typeset?: boolean; picture?: object; covers?: Array<Rect & { color: string }>; grown?: Growth[] } = {},
+    made = [],
+    room = true,
+    keep = false,
+    laid,
+    kept,
+    bare = [],
+    resets,
+  }: {
+    typeset?: boolean;
+    picture?: object;
+    covers?: Array<Rect & { color: string }>;
+    grown?: Growth[];
+    /** Words already moved to make room: where they were printed, and how far they had moved. `from` is where a block set as printed was printed. */
+    made?: Array<{ block: TextBlock; lines: TextLine[]; at: Shift[]; from?: Rect }>;
+    room?: boolean;
+    keep?: boolean;
+    /** Where the caller has set the lines of a block read from a picture, in place of what it would set itself. */
+    laid?: Map<string, Layout>;
+    /** Picture blocks whose words are set where they were printed, and the printed lines they keep as they stand. */
+    kept?: Map<string, Kept>;
+    /** What is painted out of the picture once room has been made on it. */
+    bare?: Array<Rect & { color: string }>;
+    /** Blocks read from a picture whose new words are set afresh in their place. */
+    resets?: Map<string, Reset>;
+  } = {},
 ): Promise<{ composed: Map<string, Composed>; shifts: Shift[] }> {
-  const scanned = page.blocks.some((block) => block.ocr);
-  const changed = page.blocks.filter((block) =>
-    block.isNew ? scanned && Boolean(block.text.trim()) : Boolean(block.edited && block.ocr),
-  );
   const composed = new Map<string, Composed>();
+  const page = settledPage(printedPage);
+  const scanned = page.blocks.some((block) => block.ocr);
+  // A page of the PDF's own text is redrawn as its saved PDF draws it: nothing in the picture moves.
+  const changed = !room
+    ? []
+    : page.blocks.filter((block) => (block.isNew ? scanned && Boolean(block.text.trim()) : Boolean(block.edited && block.ocr)));
   const plans: Array<{ block: TextBlock; plan: Plan; resolved: ResolvedFont; lettering: Lettering | null }> = [];
   const canvas = context.canvas;
   const sx = canvas.width / page.width;
@@ -623,17 +919,108 @@ export async function composePicture(
     const value = block.text.trim();
     const resolved = resolveFont(block, value, fonts);
     await loadFonts(resolved, value || " ");
-    const lettering = value ? await letteringFor(letters, picture, page, block) : null;
+    let lettering = value ? await letteringFor(letters, picture, page, block) : null;
     // Added text the picture has no lettering for is typed like any other.
     if (block.isNew && !lettering) continue;
-    const measure = lettering ? inPoints(lettering, sx) : measurer(block, resolved);
+    let measure = lettering ? inPoints(lettering, sx) : measurer(block, resolved);
+    // Longer words stop at a frame's side, and at anything printed beside them.
+    const own = block.isNew ? { left: 0, right: page.width } : limitsOf(letters, page, block);
+    const beside = block.isNew ? own : roomBeside(page, block);
+    const limit = { left: Math.max(own.left, beside.left), right: Math.min(own.right, beside.right) };
+    let sized: TextBlock = block.isNew ? block : { ...block, limit };
+    // New words set afresh where the printed ones could not take them: in the face and size that was chosen, as
+    // small as they must be to keep to their line, over all that was printed there. The caller lays them out the same way.
+    const afresh = !block.isNew ? resets?.get(block.id) : undefined;
+    if (afresh && value) {
+      // Laid out by the caller, in the size chosen for the block and as small as keeps each line to its room: draw
+      // those very lines, at that size, over all that was printed there.
+      const laidHere = laid?.get(block.id);
+      if (laidHere?.reset) {
+        const drawSize = laidHere.size ?? block.fontSize;
+        const set = { ...sized, reset: true, fontSize: drawSize };
+        const plan = laidPlan(set, laidHere, measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles);
+        for (const region of plan.erase) region.inkOnly = (block.lines?.length ? block.lines : set.lines ?? []).flatMap((line) => wordBoxes(block, line));
+        plans.push({ block: set, plan, resolved, lettering });
+        const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text);
+        const matched = lettering?.matched;
+        composed.set(block.id, { resolved, placed: plan.placed, drawn: matched ? undefined : lettering?.missing(words.join(" ")), matched, fontSize: drawSize });
+        continue;
+      }
+      const was = block.original;
+      const own = was?.fontSize ?? block.fontSize;
+      const slope = slopeOf(block);
+      const first = block.lines?.[0];
+      const at = block.printed?.[0];
+      if (at) {
+        const width = was?.width ?? block.width;
+        const x = block.align === "center" ? block.x + (block.width - width) / 2 : block.align === "right" ? block.x + block.width - width : block.x;
+        const baseline = first && Math.abs(first.baseline - at.baseline) < 0.5 ? first.baseline + afresh.by : at.baseline + afresh.by;
+        const printedLine: TextLine = { text: block.originalText, x, baseline, width };
+        // Where its printed lines are printed from, each as far down from the first as it was.
+        const lines = [printedLine, ...(block.printed ?? []).slice(1).map((line) => ({ ...line, x: line.x + x - at.x, baseline: baseline + line.baseline - at.baseline }))];
+        sized = { ...sized, reset: true, lines, x, width, y: baseline - own * 0.95, height: own * 1.25 };
+      } else sized = { ...sized, reset: true };
+      if (afresh.size !== undefined) sized = { ...sized, fontSize: afresh.size };
+      let drawn = sized;
+      /** Set as small as the words must be to keep to their line, measured as they are drawn. */
+      const fitted = async (from: TextBlock) => {
+        let set = from;
+        for (let round = 0; round < 2; round += 1) {
+          const fit = fitOf(set, page, (text) => measure(text).advance);
+          if (fit >= 1) break;
+          set = blockAtSize(set, set.fontSize * fit);
+          lettering = await letteringFor(letters, picture, page, set);
+          measure = lettering ? inPoints(lettering, sx) : measurer(set, resolved);
+        }
+        return set;
+      };
+      drawn = await fitted(drawn);
+      const exact = lettering?.exact?.block;
+      const found = exact ? { ...drawn, ...exact, limit, reset: true } : drawn;
+      drawn = await fitted(found);
+      if (!lettering && afresh.size !== undefined) measure = measurer(drawn, resolved);
+      const plan = reset(drawn, page, measure);
+      for (const region of plan.erase) region.inkOnly = (block.lines?.length ? block.lines : drawn.lines ?? []).flatMap((line) => wordBoxes(block, line));
+      plans.push({ block: drawn, plan, resolved, lettering });
+      const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text);
+      const matched = lettering?.matched;
+      composed.set(block.id, { resolved, placed: plan.placed, drawn: matched ? undefined : lettering?.missing(words.join(" ")), matched, fontSize: drawn.fontSize });
+      continue;
+    }
     // Where the font is known, so is where each printed word really sits.
-    const found = lettering?.exact?.block ?? block;
+    const seated = lettering?.exact?.block;
+    const placed = seated ? { ...sized, ...seated, limit } : sized;
+    const room = block.isNew || !value ? 1 : fitOf(placed, page, (text) => measure(text).advance);
+    if (room < 1) {
+      sized = { ...sized, fontSize: block.fontSize * room };
+      lettering = await letteringFor(letters, picture, page, sized);
+      measure = lettering ? inPoints(lettering, sx) : measurer(sized, resolved);
+    }
+    const found = lettering?.exact?.block ? { ...sized, ...lettering.exact.block, limit } : sized;
+    // Words that no longer fit the room they have are set smaller, whatever face they are drawn in.
+    const fit = block.isNew || !value ? 1 : fitOf(found, page, (text) => measure(text).advance);
+    if (fit < 1) {
+      sized = { ...found, fontSize: found.fontSize * fit };
+      lettering = await letteringFor(letters, picture, page, sized);
+      measure = lettering ? inPoints(lettering, sx) : measurer(sized, resolved);
+    }
+    const set = lettering?.exact?.block ? { ...sized, ...lettering.exact.block, limit } : sized;
+    const laidHere = laid?.get(block.id);
+    // Words set where they were printed: the printed lines kept as they stand, and the rest set in their place, measured as the editor measured them.
+    const stoodHere = !block.isNew && laidHere?.stand !== undefined ? kept?.get(block.id) : undefined;
     const plan = block.isNew
       ? added(block, page, resolved, measure)
-      : asPrinted(block)
-        ? replan(found, page, measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles)
-        : reset(found, page, measure);
+      : set.reset
+        ? reset(set, page, measure)
+      : stoodHere && block.lines?.length && set.original
+        ? standingPlan(block, stoodHere, saidOf(sized.text))
+      : laidHere
+        ? laidPlan(set, laidHere, measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles)
+        : set.asPrinted !== undefined && set.lines?.length
+          ? laidPlan(set, standingLayout(set), measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles)
+          : asPrinted(sized) && !set.reset
+          ? replan(set, page, measure, lettering ? lettering.space / sx : undefined, lettering?.exact?.styles)
+          : reset(set, page, measure);
     if (!block.isNew) {
       const worn = dress(found, plan.placed, measure);
       const shade = (color: string) => lettering?.shade(color) ?? color;
@@ -643,16 +1030,63 @@ export async function composePicture(
     plans.push({ block: found, plan, resolved, lettering });
     const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text);
     const matched = lettering?.matched;
-    composed.set(block.id, { resolved, placed: plan.placed, drawn: matched ? undefined : lettering?.missing(words.join(" ")), matched });
+    composed.set(block.id, {
+      resolved,
+      placed: plan.placed,
+      drawn: matched ? undefined : lettering?.missing(words.join(" ")),
+      matched,
+      fontSize: laidHere?.size ?? (fit < 1 ? found.fontSize : undefined),
+    });
   }
 
   // Kept as printed, to see what follows what once old words are gone.
-  const growths = [
+  const smaller = (id: string) => Math.max(0, (page.blocks.find((block) => block.id === id)?.fontSize ?? 0) - (composed.get(id)?.fontSize ?? Infinity));
+  const growths: Growth[] = [
     ...grown,
-    ...plans.flatMap(({ block, plan }) => (block.isNew ? [] : (growthOf([block], plan.placed) ?? []))),
+    ...plans.flatMap(({ block, plan }) => (block.isNew ? [] : (growthOf([block], plan.placed, smaller(block.id)) ?? []))),
   ];
-  const printed = growths.length ? context.getImageData(0, 0, canvas.width, canvas.height) : null;
-  paintCovers(context, page, covers);
+  // With the old words gone and the new ones not yet down, make room for longer text.
+  const printed = growths.length || made.length ? context.getImageData(0, 0, canvas.width, canvas.height) : null;
+  // Words of the page's own text moved down to make room for new lines set past a column: lifted out, and set down again where the page now has them.
+  // Where a block set as printed was printed is made bare, as the words are set anew where the page now has them.
+  for (const { block, lines, at, from } of made) {
+    if (!from || !printed || !lines[0]) continue;
+    const own = block.original?.fontSize ?? block.fontSize;
+    const middle = lines[0].x + lines[0].width / 2;
+    const was = shiftAt(at, middle, lines[0].baseline) + shiftAt(at, middle, lines[0].baseline - own * 0.5);
+    if (Math.abs(was) < 0.5) continue;
+    const left = Math.max(0, Math.floor((from.x - own * 0.2) * sx));
+    const right = Math.min(canvas.width, Math.ceil((from.x + from.width + own * 0.2) * sx));
+    const top = Math.max(1, Math.floor((from.y - own * 0.02) * sy));
+    const bottom = Math.min(canvas.height - 1, Math.ceil((from.y + from.height + own * 0.02) * sy));
+    if (right - left < 1 || bottom - top < 1) continue;
+    const above = printed.data.slice(((top - 2) * printed.width + left) * 4, ((top - 2) * printed.width + right) * 4);
+    const below = printed.data.slice(((bottom + 1) * printed.width + left) * 4, ((bottom + 1) * printed.width + right) * 4);
+    const out = context.createImageData(right - left, bottom - top);
+    for (let row = 0; row < bottom - top; row += 1) {
+      const share = bottom - top > 1 ? row / (bottom - top - 1) : 0.5;
+      for (let column = 0; column < right - left; column += 1) {
+        for (let c = 0; c < 3; c += 1) out.data[(row * (right - left) + column) * 4 + c] = above[column * 4 + c] + (below[column * 4 + c] - above[column * 4 + c]) * share;
+        out.data[(row * (right - left) + column) * 4 + 3] = 255;
+      }
+    }
+    context.putImageData(out, left, top);
+  }
+  const liftedLines = made.flatMap(({ block, lines, at }) => {
+    const own = block.original?.fontSize ?? block.fontSize;
+    const first = lines[0];
+    const last = lines[lines.length - 1];
+    if (!first || !last) return [];
+    const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.2;
+    const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.2;
+    const top = first.baseline - own * 0.95;
+    const bottom = last.baseline + own * 0.3;
+    const middle = first.x + first.width / 2;
+    const was = shiftAt(at, middle, first.baseline) + shiftAt(at, middle, first.baseline - own * 0.5);
+    return [{ x0, x1, y0: top + was, y1: bottom + was, middle, own, base: first.baseline }];
+  });
+  // The caller paints out what stays printed once it knows where the rest is set.
+  if (!keep) paintCovers(context, page, covers);
 
   // Lines that change lose their underlines and highlights; they are redrawn below.
   for (const { block, plan } of plans) {
@@ -691,11 +1125,77 @@ export async function composePicture(
   });
   // With the old words gone and the new ones not yet down, make room for longer text.
   const shifts = printed ? makeRoom(context, page, growths, printed) : [];
+  // What the caller says is painted out of the picture, once room has been made on it.
+  for (const area of bare) {
+    context.fillStyle = area.color;
+    context.fillRect(area.x * sx, area.y * sy, area.width * sx, area.height * sy);
+  }
+  // Moved words are lifted out of the page and set down again where the page now has them.
+  for (const each of liftedLines) {
+    if (!printed) break;
+    const delta = shiftAt(shifts, each.middle, each.base) + shiftAt(shifts, each.middle, each.base - each.own * 0.5);
+    if (Math.abs(delta) < 0.5) continue;
+    const x = Math.max(0, Math.floor(each.x0 * sx));
+    const y = Math.max(0, Math.floor(each.y0 * sy));
+    const width = Math.min(canvas.width, Math.ceil(each.x1 * sx)) - x;
+    const height = Math.min(canvas.height, Math.ceil(each.y1 * sy)) - y;
+    if (width < 1 || height < 1) continue;
+    const ink = context.getImageData(x, y, width, height);
+    const edge = (row: number) => Math.min(printed.height - 1, Math.max(0, row));
+    const paper = [y - 2, y + height + 1].map((row) => printed.data.slice((edge(row) * printed.width + x) * 4, (edge(row) * printed.width + x) * 4 + width * 4));
+    const out = context.createImageData(width, height);
+    for (let row = 0; row < height; row += 1) {
+      const share = height > 1 ? row / (height - 1) : 0.5;
+      for (let px = 0; px < width; px += 1) {
+        const i = (row * width + px) * 4;
+        for (let c = 0; c < 3; c += 1) out.data[i + c] = paper[0][px * 4 + c] + (paper[1][px * 4 + c] - paper[0][px * 4 + c]) * share;
+        out.data[i + 3] = 255;
+      }
+    }
+    context.putImageData(out, x, y);
+    const target = y + Math.round(delta * sy);
+    if (target >= 0 && target + height <= canvas.height) context.putImageData(ink, x, target);
+  }
+  const moved: Array<{ block: TextBlock; dx: number; dy: number }> = [];
   for (const { block, plan } of plans) {
     // What the user added stays where it was put.
     const by = block.isNew ? 0 : shiftOf(shifts, block);
-    for (const piece of plan.placed) piece.baseline += by;
-    for (const each of bars) if (each.block === block) for (const bar of each.bars) bar.baseline += by;
+    const slope = slopeOf(block);
+    // Shorter than it was, a centred or right-set line moves back into place along its own tilt.
+    const first = block.lines?.[0];
+    let dx = 0;
+    if (!block.isNew && first && slope === 0 && block.align !== "left") {
+      // A picture's printed words are where they were inked, not the padded box round them.
+      const printedBoxes = block.ocr ? (block.lines ?? []).flatMap((line) => wordBoxes(block, line)) : [];
+      const printedLeft = printedBoxes.length ? Math.min(...printedBoxes.map((box) => box.x)) : Math.min(...block.lines!.map((line) => line.x));
+      const printedRight = printedBoxes.length ? Math.max(...printedBoxes.map((box) => box.x + box.width)) : Math.max(...block.lines!.map((line) => line.x + line.width));
+      const left = Math.min(...plan.placed.map((piece) => piece.x));
+      const right = Math.max(...plan.placed.map((piece) => piece.x + piece.width));
+      if (block.align === "center") dx = (printedLeft + printedRight - left - right) / 2;
+      else dx = printedRight - right;
+      if (Math.abs(dx) < 0.5 || !Number.isFinite(dx)) dx = 0;
+    }
+    const dy = by - slope * dx;
+    if (dx || dy) moved.push({ block, dx, dy });
+    for (const piece of plan.placed) {
+      piece.baseline += dy;
+      piece.x += dx;
+    }
+    for (const each of bars) {
+      if (each.block !== block) continue;
+      for (const bar of each.bars) {
+        bar.baseline += dy;
+        bar.x += dx;
+      }
+    }
+  }
+  for (const { block, dx, dy } of moved) {
+    const done = composed.get(block.id);
+    if (!done) continue;
+    composed.set(block.id, {
+      ...done,
+      shifts: [...(done.shifts ?? []), { cut: 0, end: 0, delta: dy, slope: 0, x0: 0, x1: 0, dx, block: block.id }],
+    });
   }
 
   lifted.forEach((word, index) => {
@@ -717,6 +1217,8 @@ export async function composePicture(
     if (!lettering) continue;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
+      // Lettering is cut at the size it was printed in: a piece set at another size is typeset in that size below.
+      if (piece.style?.size !== undefined && Math.abs(piece.style.size - block.fontSize) > 0.01) continue;
       lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0, piece.color, piece.style);
       piece.typeset = false;
       piece.fresh = true;
@@ -730,6 +1232,8 @@ export async function composePicture(
     context.restore();
   }
   context.save();
+  context.setTransform(sx, 0, 0, sy, 0, 0);
+  // One page is printed one way  context.save();
   context.setTransform(sx, 0, 0, sy, 0, 0);
   // One page is printed one way: any underline seen breaking says they all do.
   const skips = page.blocks.some((block) => block.lines?.some((line) => line.rules?.some((rule) => rule.skips)));

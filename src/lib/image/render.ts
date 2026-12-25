@@ -1,0 +1,509 @@
+"use client";
+
+/**
+ * A page drawn as a picture is saved: the original at full size, the words
+ * that changed set in their place, and everything else left as it was. The
+ * editor shows this drawing, and the JPEG and PNG exports save it. The PDF
+ * export lays it under its selectable text.
+ */
+import type { DocumentFont } from "@/lib/fonts/document";
+import {
+  asOwnLines,
+  barsOf,
+  displaySizeOf,
+  fittedSizes,
+  growthsOf,
+  layoutRetyped,
+  movedBlock,
+  retypedBlocks,
+  setLinesOf,
+  type Kept,
+  type Layout,
+  type SetLine,
+  type Setting,
+} from "@/lib/fonts/layout";
+import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
+import { renderScanPage } from "@/lib/pdf/import";
+import type { PageState, TextBlock, TextLine } from "@/lib/types";
+import { canvasFrom, erasePrinted, loadImage, paintCovers } from "./cleanup";
+import { canvasFont, composePicture, displayPage, drawPlaced, loadFonts, type Composed, type Reset } from "./compose";
+import { drawText, metricsOf, setText } from "./export";
+import { decodePicture, drawBitmap } from "./import";
+import { printedBlock, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
+
+export type PictureSource = {
+  sourceType?: string;
+  /** The imported file, at its full size. */
+  source?: ArrayBuffer | null;
+  /** The fonts read from an imported PDF. */
+  fonts?: DocumentFont[];
+  /** The page as the editor first showed it, where the file itself isn't at hand. */
+  imageUrl?: string;
+  /** The editor's small copy of a picture, where the file itself isn't at hand. */
+  bitmap?: { data: ArrayBuffer; type: string };
+};
+
+export type PictureDrawing = {
+  canvas: HTMLCanvasElement;
+  /** What each changed block was drawn with. */
+  composed: Map<string, Composed>;
+  /** The page as it is drawn: a block shrunk to fit, or moved by words above it, is so here. */
+  shown: PageState;
+  shifts: Shift[];
+};
+
+type Setting2 = Awaited<ReturnType<typeof setText>>;
+type Area = { x: number; y: number; width: number; height: number; color: string };
+type Made = { block: TextBlock; lines: TextLine[]; at: Shift[] };
+type Fonts = { fonts?: DocumentFont[] };
+type Measured = { measure: (text: string) => number; text: string };
+
+/** How a block was printed, over what it is now: what its printed words are set in. */
+function printedAs(block: TextBlock): TextBlock {
+  return block.original ? { ...block, ...block.original } : block;
+}
+
+/** A block whose words are set where they were printed: in the face and size it was printed in, where the page has them. */
+async function asPrintedText(
+  context: CanvasRenderingContext2D,
+  block: TextBlock,
+  page: PageState,
+  lines: TextLine[],
+  by: number,
+  setting: Setting,
+  input: Fonts,
+) {
+  const own: TextBlock = {
+    ...block,
+    lines: lines.map((line) => ({ ...line, baseline: line.baseline + by })),
+    ...block.original,
+    letterSpacing: block.original?.letterSpacing ?? 0,
+  };
+  context.font = canvasFont(resolveFont(own, block.originalText, input.fonts ?? []), 100);
+  const ownSize = own.fontSize;
+  const measure = (text: string) => (context.measureText(text).width * ownSize) / 100 + (own.letterSpacing ?? 0) * ownSize * [...text].length;
+  // The block's own words are measured in the face it was printed in, in whatever colours they are set.
+  const styled: Omit<Setting, "measured"> = {
+    text: setting.text,
+    measure,
+    metrics: metricsOf(context, context.font),
+    styled: setting.styled ?? ((text) => measure(text)),
+  };
+  return setText(context, own, page, input, own.lines, styled);
+}
+
+/** Lines set in a block's own face, where they are set. */
+function drawLines(
+  context: CanvasRenderingContext2D,
+  block: TextBlock,
+  resolved: ResolvedFont,
+  size: number,
+  lines: SetLine[],
+  measure: (value: string) => number,
+  ink = block.color,
+) {
+  context.textBaseline = "alphabetic";
+  context.fontKerning = "normal";
+  for (const line of lines) {
+    const at = line.size ?? size;
+    context.font = canvasFont(resolved, 100);
+    const fill = (bar: ReturnType<typeof barsOf>[number]) => {
+      context.fillStyle = bar.color;
+      context.fillRect(bar.x, bar.y, bar.width, bar.height);
+    };
+    barsOf(line, at, "under").forEach(fill);
+    context.fillStyle = ink;
+    if (!block.angle) {
+      context.save();
+      context.translate(line.x, line.baseline);
+      context.scale(at / 100, at / 100);
+      context.font = canvasFont(resolved, 100);
+      context.fillText(line.text, 0, 0);
+      context.restore();
+    } else {
+      // A tilted line runs along the tilt; its letters stand upright on it.
+      const slope = slopeOf(block);
+      let x = line.x;
+      for (const piece of [...line.text.matchAll(/\S+|\s+/g)].map((each) => each[0])) {
+        const width = measure(piece);
+        if (piece.trim()) {
+          context.save();
+          context.translate(x, line.baseline + slope * (x - line.x));
+          context.rotate(((block.angle ?? 0) * Math.PI) / 180);
+          context.scale(at / 100, at / 100);
+          context.font = canvasFont(resolved, 100);
+          context.fillText(piece, 0, 0);
+          context.restore();
+        }
+        x += width;
+      }
+    }
+    barsOf(line, at, "over").forEach(fill);
+  }
+}
+
+/** What was printed of a block, painted out in its paper from a canvas that has none of the page in it. `measure` is the face the block's words are set in now. */
+async function eraseFromBare(context: CanvasRenderingContext2D, page: PageState, block: TextBlock, lines: TextLine[], input: Fonts, measured: Measured) {
+  const own = block.original?.fontSize ?? block.fontSize;
+  if (!lines.length) return;
+  if (block.ocr && !block.isNew) {
+    // A picture's words: set again in the block's own face, so they are painted over in it.
+    const value = block.originalText;
+    const resolved = resolveFont(printedAs(block), value, input.fonts ?? []);
+    await loadFonts(resolved, value);
+    drawLines(context, block, resolved, own, lines, () => 0, block.background);
+    // What the letters' strokes reach above and below the lines' pens.
+    if (!block.angle) {
+      const x0 = Math.max(0, Math.min(...lines.map((line) => line.x)) - own * 0.3);
+      const x1 = Math.min(page.width, Math.max(...lines.map((line) => line.x + line.width)) + own * 0.3);
+      const y0 = Math.max(0, Math.min(...lines.map((line) => line.baseline)) - own * 0.25);
+      const y1 = Math.min(page.height, Math.max(...lines.map((line) => line.baseline)) + own * 0.08);
+      if (x1 > x0 && y1 > y0) {
+        context.fillStyle = block.background;
+        context.fillRect(x0, y0, x1 - x0, y1 - y0);
+      }
+    }
+    return;
+  }
+  // The PDF's own words: set again as they were printed, in the block's paper.
+  const printed = printedAs(block);
+  drawText(context, { ...printed, color: block.background }, await setText(context, { ...block, lines }, page, input, lines, { ...measured, metrics: { ascent: 0.9, descent: 0.23 } }));
+}
+
+/** The page with nothing on it but its paper. */
+function blankCanvas(page: PageState, like: HTMLCanvasElement): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = like.width;
+  canvas.height = like.height;
+  const context = canvas.getContext("2d")!;
+  context.fillStyle = page.background;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+async function sourceCanvas(page: PageState, from: PictureSource): Promise<HTMLCanvasElement> {
+  const picture = from.sourceType !== undefined && from.sourceType !== "application/pdf";
+  if (picture && from.source) {
+    const bitmap = await decodePicture(from.source, from.sourceType as string);
+    const canvas = drawBitmap(bitmap, 1);
+    bitmap.close();
+    return canvas;
+  }
+  if (page.sourcePageIndex !== null && from.source) {
+    // A PDF's own page is drawn again finely, as its saved PDF has it.
+    return await renderScanPage(from.source, page.sourcePageIndex, 3600, 4);
+  }
+  if (from.imageUrl) return canvasFrom(await loadImage(from.imageUrl));
+  if (from.bitmap) {
+    // The editor keeps a small copy of a picture; it is drawn at that size.
+    const bitmap = await decodePicture(from.bitmap.data, from.bitmap.type);
+    const canvas = drawBitmap(bitmap, 1);
+    bitmap.close();
+    return canvas;
+  }
+  throw new Error("The page isn’t ready yet. Give it a second and try again.");
+}
+
+/**
+ * Draw `page` as a picture, as `renderPicture` saves it: every word printed on
+ * it taken out where it changed, room made for longer text, and the new words
+ * set in their place. With `only`, the canvas has none of the page in it: it
+ * is given the page's paper, with every changed word painted out of it and set
+ * again, and whatever moved, and nothing else.
+ */
+export async function drawPicture(
+  page: PageState,
+  from: PictureSource,
+  { only = false }: { only?: boolean } = {},
+): Promise<PictureDrawing> {
+  const input: Fonts = { fonts: from.fonts ?? [] };
+  const original = page.sourcePageIndex !== null && !page.blocks.some((block) => block.ocr);
+  const whole = await sourceCanvas(page, from);
+  const canvas = only ? blankCanvas(page, whole) : whole;
+  const context = canvas.getContext("2d", { willReadFrequently: true })!;
+  /** The page as printed on this canvas: what is taken out of it is taken out from here. */
+  const was = page;
+  const source = (printed: PageState): PageState => (only ? was : printed);
+  const setOn = (block: TextBlock, printed: PageState, asPrinted?: TextBlock["lines"], styled?: Omit<Setting, "measured">) =>
+    setText(context, block, source(printed), input, asPrinted, styled);
+  /** Every changed block laid out. A block whose new words could not stand on its printed lines is set afresh there instead, by `layoutRetyped`, in the size it is drawn in. */
+  const layOut = async (state: PageState, moved: Shift[] | undefined, kept: Map<string, Kept>): Promise<string[]> => {
+    for (const block of retypedBlocks(state)) {
+      const asPrinted =
+        block.ocr && !block.isNew && block.lines?.length && !block.reset && block.fontSize === (block.original?.fontSize ?? block.fontSize) ? block.lines : undefined;
+      typed.set(block.id, await setOn(block, state, asPrinted));
+    }
+    kept.clear();
+    for (const [id, layout] of await layoutRetyped(state, (block) => typed.get(block.id)!.setting(), moved, kept)) typed.get(id)!.layout = layout;
+    return [...typed.entries()].filter(([, set]) => set.layout.reset).map(([id]) => id);
+  };
+  /** Where something is painted out of the page as it was printed: on a canvas with no page in it, that goes on the canvas itself. */
+  const printedOn = context;
+
+  // Changed words are placed first: it decides what has to be painted out.
+  let printed = page;
+  const typed = new Map<string, Setting2>();
+  for (const block of retypedBlocks(page)) typed.set(block.id, await setOn(block, page));
+  const keptHere = new Map<string, Kept>();
+  let afresh = await layOut(page, undefined, keptHere);
+  // Text set smaller to stay in its place is set in that size.
+  let fitted = fittedSizes(page, new Map([...typed].map(([id, set]) => [id, set.layout])));
+  for (const [id, size] of fitted) {
+    if (afresh.includes(id)) continue;
+    const block = page.blocks.find((each) => each.id === id);
+    // Already laid out in the size it is set at: measuring it again at its block's size would undo that.
+    if (block && !(block.ocr && typed.get(id)?.layout.size !== undefined)) typed.set(id, await setOn({ ...block, fittedSize: size }, page));
+  }
+  let composed = new Map<string, Composed>();
+  let shifts: Shift[] = [];
+  /** What was painted out of the picture before anything was set on it. */
+  let bare: Area[] = [];
+  // Picture blocks whose words are set where they were printed, and the printed lines they keep as they stand.
+  let keptAs = keptHere;
+  const took = (): Area[] =>
+    [...typed.values()].flatMap((set) =>
+      [...(set.layout.took ?? []), ...(set.layout.over ?? [])].map((area) => ({ ...area, color: page.background })),
+    );
+
+  if (page.sourcePageIndex !== null) {
+    const coversOf = () =>
+      page.blocks.flatMap((block) => (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })));
+    // The page's own text: new lines set past a column move what is printed below them.
+    let room: { shifts: Shift[]; covers: Array<Layout["covers"][number] & { color: string }> } = { shifts: [], covers: [] };
+    // The words moved: where they were printed, and where the page stood when they were moved.
+    const made: Made[] = [];
+    for (let pass = 0; original && pass < 3; pass += 1) {
+      const wide = page.blocks.flatMap((block) => {
+        const layout = typed.get(block.id)?.layout;
+        return layout?.wide ? [{ block, layout }] : [];
+      });
+      const found = roomForWide(page, wide);
+      if (!found.shifts.length && !found.covers.length) break;
+      const before = room.shifts;
+      room = { shifts: [...room.shifts, ...found.shifts], covers: [...room.covers, ...found.covers] };
+      const moved = page.blocks.flatMap((block) => {
+        const layout = typed.get(block.id)?.layout;
+        if (!layout?.moved?.length) return [];
+        if (!made.some((each) => each.block === block)) made.push({ block, lines: layout.moved, at: layout.wideAt ?? before });
+        return [movedBlock(block, layout)];
+      });
+      typed.clear();
+      for (const block of retypedBlocks(page)) typed.set(block.id, await setOn(block, page));
+      // Words moved from where they were printed are measured as they were.
+      const again = new Map<string, Setting2>();
+      for (const block of moved) again.set(block.id, await setOn(block, page));
+      for (const [id, layout] of await layoutRetyped(page, (block) => again.get(block.id)?.setting() ?? typed.get(block.id)!.setting(), room.shifts)) {
+        typed.get(id)!.layout = layout;
+      }
+      fitted = fittedSizes(page, new Map([...typed].map(([id, set]) => [id, set.layout])));
+    }
+    // What was printed where new words now go is painted out before anything is set, as in the editor.
+    // A page of the PDF's own text paints over what its moved words ran over once it has drawn the rest of it.
+    if (only) {
+      // Nothing of the page is in the canvas: what changed is painted out in the block's own paper, and set again in its place.
+      context.save();
+      context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
+      for (const block of retypedBlocks(page)) {
+        if (block.isNew || !block.lines?.length) continue;
+        const set = typed.get(block.id);
+        if (set) await eraseFromBare(context, page, block, block.lines, input, set);
+      }
+      for (const block of page.blocks) if (block.isNew && block.background !== page.background) {
+        context.fillStyle = block.background;
+        context.fillRect(block.x - 1, block.y - 1, block.width + 2, block.height + 2);
+      }
+      context.restore();
+    } else if (room.covers.length && original) {
+      paintCovers(printedOn, source(page), coversOf());
+      if (room.shifts.length) {
+        for (const cover of room.covers) paintCovers(printedOn, source(page), [cover]);
+        for (const each of made) erasePrinted(printedOn, coverLinesOf(each.block, each.lines, each.at));
+      } else erasePrinted(printedOn, room.covers);
+    } else if (!original) {
+      // Printed lines that new words were set over, and the place words moved down were printed in, are bare.
+      bare = took();
+      paintCovers(printedOn, source(page), coversOf());
+      if (bare.length) erasePrinted(printedOn, bare);
+    }
+    // On a canvas with no page in it, words set again in their own face are measured in it, so they are set where they were printed.
+    const again = new Map<string, Setting2>();
+    if (only) {
+      for (const block of retypedBlocks(page)) {
+        if (block.isNew || !block.ocr || block.asPrinted !== undefined || !typed.has(block.id) || !block.lines?.length) continue;
+        const whole = asOwnLines(block);
+        if (whole === block) continue;
+        const set = await setOn(whole, page);
+        again.set(block.id, { ...set, layout: typed.get(block.id)!.layout });
+      }
+    }
+    const measured = new Map([...typed, ...again]);
+    const grown = growthsOf(page, new Map([...measured].map(([id, set]) => [id, set.layout])), fitted);
+    // Blocks whose new words are set afresh in their place, and how those words are measured. A line of the block
+    // as printed is where the new words start, as far down as the page has moved it.
+    const resets = new Map<string, Reset>();
+    for (const id of afresh) {
+      const block = printed.blocks.find((each) => each.id === id);
+      if (!block) continue;
+      const laid = typed.get(id);
+      const line = laid?.layout.lines[0];
+      const by = line && laid?.layout.reset === undefined ? line.baseline - (block.printed?.[0]?.baseline ?? line.baseline) : 0;
+      resets.set(id, {
+        setting: { measure: laid ? laid.measure : (await setText(context, block, source(printed), input)).measure },
+        by: Math.abs(by) < 0.01 ? 0 : by,
+        size: laid?.layout.size,
+      });
+    }
+    const result = await composePicture(context, source(page), input.fonts ?? [], {
+      // The letters are set here, in the picture's own lettering or in the font matched to it, and nothing is left for the caller.
+      typeset: true,
+      covers: only ? [] : coversOf(),
+      grown,
+      made: original ? made : [],
+      laid: original ? undefined : new Map([...measured].map(([id, set]) => [id, set.layout])),
+      kept: original ? undefined : keptAs,
+      bare: original ? [] : took(),
+      resets: original ? undefined : resets,
+    });
+    composed = result.composed;
+    shifts = [...room.shifts, ...result.shifts];
+    // What the picture's words were set at decides where everything else on the page goes.
+    printed = displayPage(page, composed);
+    // Words of the PDF's own text moved down by lines set past a column are set as printed there, and as moved in a picture.
+    const wide = original ? room.shifts : result.shifts;
+    if (wide.length) {
+      const movedDown = (line: { x: number; width: number; baseline: number }) => shiftAt(wide, line.x + line.width / 2, line.baseline);
+      if (original) {
+        for (const block of page.blocks) {
+          const set = typed.get(block.id);
+          if (block.isNew || block.ocr || block.edited || !set) continue;
+          const lines = block.lines ?? [];
+          if (!lines.some((line) => movedDown(line) !== 0)) continue;
+          const wasBlock = printedBlock(block);
+          const kept = shiftedLayout(wide, wasBlock, { lines: [], kept: lines, covers: [] }).kept;
+          typed.set(block.id, await setOn(block, printed, kept));
+        }
+      } else {
+        // Words of a picture's own text moved down: laid out again where the page now stands, as the editor lays them out.
+        const again = new Map<string, Setting2>();
+        for (const block of printed.blocks) if (typed.has(block.id)) again.set(block.id, await setOn(block, printed));
+        keptAs = new Map();
+        for (const [id, layout] of await layoutRetyped(printed, (block) => again.get(block.id)!.setting(), shifts, keptAs)) {
+          again.get(id)!.layout = layout;
+        }
+        // What was painted out stays as it was painted.
+        for (const [id, set] of again) {
+          const wasLayout = typed.get(id)?.layout;
+          typed.set(id, { ...set, layout: { ...set.layout, took: wasLayout?.took ?? set.layout.took, over: wasLayout?.over ?? set.layout.over } });
+        }
+      }
+    }
+    // A block set smaller only changes its shown size, not where anything stands: the first layout, in the size it
+    // was set at, is the one to draw. Only words moved to make room are laid out again, where the page now stands.
+    if (printed !== page && shifts.length) {
+      typed.clear();
+      afresh = await layOut(printed, shifts, (keptAs = new Map()));
+      for (const [id, each] of keptAs) keptAs.set(id, { ...each, block: printed.blocks.find((block) => block.id === id) ?? each.block });
+    }
+    if (!only && !original && printed !== page && shifts.length) {
+      // The picture's words were set at another size: what they ran over is bare now, before anything is set there.
+      bare = took();
+      paintCovers(printedOn, source(page), coversOf());
+      if (bare.length) erasePrinted(printedOn, bare);
+    }
+    for (const block of printed.blocks) {
+      const set = typed.get(block.id);
+      if (set && !set.layout.moved) set.layout = shiftedLayout(shifts, block, set.layout);
+    }
+    if (!only && !original) {
+      // Printed lines new words were set over stay bare, as they were painted out.
+      bare = [...bare, ...took()];
+      if (bare.length) erasePrinted(printedOn, bare);
+    }
+  }
+  context.save();
+  context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
+
+  for (const block of printed.blocks) {
+    const done = composed.get(block.id);
+    const set = typed.get(block.id);
+    // The picture's own lettering is set on it already, and words that only stayed where they were printed, in the picture's own pixels.
+    if (done && (block.ocr || (done.placed.length > 0 && done.placed.every((piece) => !piece.typeset)))) continue;
+    // Words compose left for the caller to set: drawn where it placed them, in the block's face.
+    if (done) {
+      if (done.placed.some((piece) => piece.typeset)) drawPlaced(context, block, done.resolved, done.placed);
+      continue;
+    }
+    if (only && !set) {
+      // Nothing changed in this block: only its place in the page is drawn, if it moved.
+      if (shifts.length && !block.isNew && !block.ocr && !block.edited && block.lines?.length) {
+        if (shiftOf(shifts, printedBlock(block)) !== 0) drawAsMoved(context, block, printed, shifts, input);
+      }
+      continue;
+    }
+    if (!block.isNew && !block.edited && !set) {
+      // Words that only moved down as they were printed, where the page has moved since they were printed.
+      if (!only && shifts.length && !block.ocr && block.lines?.length && shiftOf(shifts, printedBlock(block)) !== 0) {
+        drawAsMoved(context, block, printed, shifts, input);
+      }
+      continue;
+    }
+    if (set && set.layout.stand !== undefined && block.lines?.length && block.original && !block.isNew && !block.ocr) {
+      // Words of a picture set where they were printed: in the face and size they were printed in, where the page has them.
+      const by = shiftOf(shifts, printedBlock(block));
+      drawText(context, block, await asPrintedText(context, block, source(printed), block.lines, by, set.setting(), input));
+      continue;
+    }
+    if (block.ocr && set && !block.isNew) {
+      // Words of a picture: drawn in the block's own face, in their new place. Set afresh, each line in the size it
+      // was set at, where the page was made bare of all that was printed there.
+      const size = set.layout.reset && set.layout.size !== undefined ? set.layout.size : Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
+      const value = block.text.trim() || block.originalText;
+      const resolved = resolveFont(block, value, input.fonts ?? []);
+      await loadFonts(resolved, value);
+      drawLines(context, block, resolved, size, setLinesOf(set.layout), set.measure);
+      continue;
+    }
+    if (!set && shifts.length && !block.isNew && !block.ocr) {
+      drawAsMoved(context, block, printed, shifts, input);
+      continue;
+    }
+    const size = Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
+    const drawnSet = set ?? (await setOn(size === block.fontSize ? block : { ...block, fontSize: size }, printed));
+    drawText(context, block, drawnSet);
+  }
+  context.restore();
+  return { canvas, composed, shown: printed, shifts };
+}
+
+/** A line of the PDF's own text, printed in the page as it was, now set lower down. */
+async function drawAsMoved(
+  context: CanvasRenderingContext2D,
+  block: TextBlock,
+  printed: PageState,
+  shifts: Shift[],
+  input: Fonts,
+) {
+  const wasBlock = printedBlock(block);
+  const lines = shiftedLayout(shifts, wasBlock, { lines: [], kept: block.lines ?? [], covers: [] }).kept;
+  drawText(context, block, await setText(context, { ...block, lines }, printed, input, lines));
+}
+
+/** Where the printed lines of a block were, as a cover for `erasePrinted`. */
+function coverLinesOf(block: TextBlock, lines: TextLine[], at: Shift[]): Area[] {
+  const own = block.original?.fontSize ?? block.fontSize;
+  const first = lines[0];
+  if (!first) return [];
+  const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.2;
+  const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.2;
+  const top = first.baseline - own * 0.95;
+  const bottom = lines[lines.length - 1].baseline + own * 0.3;
+  const middle = first.x + first.width / 2;
+  const slope = slopeOf(block);
+  const was = shiftAt(at, middle, first.baseline) + shiftAt(at, middle, first.baseline + slope * (x1 - first.x) - own * 0.5);
+  return [{ x: x0, y: top + was, width: x1 - x0, height: bottom - top, color: block.background }];
+}
+
+/** The canvas of a drawing saved as JPEG or PNG. */
+export function drawingFile(canvas: HTMLCanvasElement, format: "jpg" | "png"): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob(resolve, format === "png" ? "image/png" : "image/jpeg", 0.96));
+}

@@ -280,6 +280,74 @@ async function lookAgain(worker: Worker, ink: HTMLCanvasElement, lines: OcrLine[
   }
 }
 
+/** How long the longer side of a picture is made to find its largest lettering. */
+const DISPLAY_SIDE = 480;
+/** Lettering at least this tall, in pixels of the picture being read, is looked for that way. */
+const DISPLAY = 48;
+
+/**
+ * Display lettering, such as a name on a badge, is often taken for a drawing
+ * by page reading, and its strokes are wide enough for the ink map to take for
+ * background. Shrunk, it reads like any other line.
+ */
+async function readDisplay(worker: Worker, image: HTMLCanvasElement): Promise<OcrLine[]> {
+  const factor = DISPLAY_SIDE / Math.max(image.width, image.height);
+  if (factor >= 1) return [];
+  const small = document.createElement("canvas");
+  small.width = Math.max(1, Math.round(image.width * factor));
+  small.height = Math.max(1, Math.round(image.height * factor));
+  const context = small.getContext("2d", { willReadFrequently: true })!;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, 0, 0, small.width, small.height);
+  const pixels = context.getImageData(0, 0, small.width, small.height);
+  const map = inkMap(pixels, 96);
+  const ink = inkCanvas(map);
+  const up = (box: OcrBox): OcrBox => ({
+    x0: Math.round(box.x0 / factor),
+    y0: Math.round(box.y0 / factor),
+    x1: Math.round(box.x1 / factor),
+    y1: Math.round(box.y1 / factor),
+  });
+  const found: OcrLine[] = [];
+  for (const cluster of findClusters(map, 0.5)) {
+    if ((cluster.y1 - cluster.y0) / factor < DISPLAY || onAnEdge(pixels, cluster)) continue;
+    const read = (await readLeftover(worker, ink, cluster)).filter((line) => readable(line.text) > 1 && line.confidence >= 80);
+    const spanned = read.reduce((sum, line) => sum + (line.box.x1 - line.box.x0), 0);
+    if (spanned < (cluster.x1 - cluster.x0) * 0.6) continue;
+    for (const line of read) {
+      if (line.box.y1 - line.box.y0 < (cluster.y1 - cluster.y0) * 0.5) continue;
+      found.push({ ...line, box: up(line.box), words: line.words.map((word) => ({ ...word, box: up(word.box) })) });
+    }
+  }
+  return found;
+}
+
+/** Where a line goes to keep reading order: after what is left of it on its row, else before what is right of it or below. */
+function place(lines: OcrLine[], line: OcrLine): void {
+  let at = -1;
+  lines.forEach((other, index) => {
+    if (sameRow(other.box, line.box) && other.box.x0 < line.box.x0) at = index + 1;
+  });
+  if (at < 0) at = lines.findIndex((other) => sameRow(other.box, line.box) || other.box.y0 > line.box.y1);
+  lines.splice(at < 0 ? lines.length : at, 0, line);
+}
+
+/**
+ * Add display lettering the other readings missed. Where they made out only
+ * scraps of it, far shorter than it is, the scraps give way.
+ */
+function addDisplay(lines: OcrLine[], display: OcrLine[]): void {
+  const tall = (box: OcrBox) => box.y1 - box.y0;
+  for (const line of display) {
+    if (tall(line.box) < DISPLAY) continue;
+    const under = lines.filter((other) => overlaps(other.box, line.box));
+    if (under.some((other) => tall(other.box) > tall(line.box) * 0.6)) continue;
+    if (under.reduce((sum, other) => sum + readable(other.text), 0) > readable(line.text)) continue;
+    for (const scrap of under) lines.splice(lines.indexOf(scrap), 1);
+    place(lines, line);
+  }
+}
+
 /** The lines of text in a picture, with word boxes in its pixels. */
 export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): Promise<Reading> {
   const pixelsOf = (canvas: HTMLCanvasElement) =>
@@ -307,20 +375,13 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
     const tall = read.every((line) => line.box.y1 - line.box.y0 >= (cluster.y1 - cluster.y0) * 0.5);
     if (spanned < (cluster.x1 - cluster.x0) * 0.6 || !tall) continue;
     for (const line of read) {
-      if (lines.some((other) => overlaps(other.box, line.box))) continue;
-      // Keep reading order: after what is left of it on the row, else before
-      // what is right of it or further down.
-      let at = -1;
-      lines.forEach((other, index) => {
-        if (sameRow(other.box, line.box) && other.box.x0 < line.box.x0) at = index + 1;
-      });
-      if (at < 0) at = lines.findIndex((other) => sameRow(other.box, line.box) || other.box.y0 > line.box.y1);
-      lines.splice(at < 0 ? lines.length : at, 0, line);
+      if (!lines.some((other) => overlaps(other.box, line.box))) place(lines, line);
     }
   }
   if (fromPage.length > 0) {
     await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);
   }
+  addDisplay(lines, await readDisplay(worker, clean));
   await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
   return { lines, leaders: runs };
 }
