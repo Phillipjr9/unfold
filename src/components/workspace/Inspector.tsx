@@ -6,12 +6,13 @@ import {
   cn,
   FONT_GROUPS,
   FONT_LABELS,
+  FONT_STACKS,
   getFontLabel,
   resolveFontRequest,
   timeAgo,
 } from "@/lib/format";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { LIBRARY, libraryFamily } from "@/lib/fonts/library";
+import { LIBRARY, libraryCssName, libraryFamily } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import type {
   AiScope,
@@ -21,6 +22,7 @@ import type {
   TextBlock,
 } from "@/lib/types";
 import { AiAvatar } from "@/components/AiAvatar";
+import { FontSelect, type FontGroup } from "./FontSelect";
 import { Icon } from "@/components/Icon";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import type { AiMessage, BlockStylePatch } from "./types";
@@ -266,6 +268,58 @@ export function Inspector({
   const listed =
     fontValue.startsWith("doc:") || libraryFamily(fontValue) !== null || Boolean(FONT_LABELS[fontValue]);
 
+  // The chosen font's name, and the face to write it in — its own, so it can be told at a glance.
+  const currentFont = fontValue.startsWith("doc:")
+    ? families.find((font) => `doc:${font.key}` === fontValue)
+    : null;
+  const currentLabel = !listed
+    ? selectedBlock
+      ? getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)
+      : fontValue
+    : currentFont
+      ? currentFont.family
+      : (libraryFamily(fontValue)?.name ?? FONT_LABELS[fontValue] ?? fontValue);
+  const currentCss = activeFont?.css;
+  const ownOption = (family: (typeof LIBRARY)[number]) => ({
+    value: family.id,
+    label: family.name,
+    cssFamily: `"${libraryCssName(family)}"`,
+  });
+  const fontGroups: FontGroup[] = [
+    ...(!listed
+      ? [{ label: "", options: [{ value: fontValue, label: currentLabel, cssFamily: currentCss }] }]
+      : []),
+    ...(families.length > 0
+      ? [
+          {
+            label: "In this document",
+            options: families.map((font) => ({
+              value: `doc:${font.key}`,
+              label: font.family,
+              cssFamily: font.embedded ? font.cssName : `"${font.family}"`,
+              weight: font.bold ? 700 : 400,
+              italic: font.italic,
+            })),
+          },
+        ]
+      : []),
+    ...(LIBRARY.some((family) => family.files)
+      ? [{ label: "Your fonts", options: LIBRARY.filter((family) => family.files).map(ownOption) }]
+      : []),
+    {
+      label: "Included with Unfold",
+      options: LIBRARY.filter((family) => !family.files).map(ownOption),
+    },
+    ...DEVICE_GROUPS.map((group) => ({
+      label: `${group.category} (this device)`,
+      options: group.fonts.map((entry) => ({
+        value: entry.key,
+        label: entry.label,
+        cssFamily: FONT_STACKS[entry.key],
+      })),
+    })),
+  ];
+
   const chooseFont = (value: string) => {
     if (value.startsWith("doc:")) {
       const font = fonts.find((entry) => entry.key === value.slice(4));
@@ -325,54 +379,13 @@ export function Inspector({
               className="w-full resize-y rounded-xl border border-ink/10 bg-white/70 px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-ink outline-none transition placeholder:text-soft/55 focus:border-flame/55 focus:ring-2 focus:ring-flame/10"
             />
             <div className="mt-3 grid grid-cols-[minmax(0,1fr)_86px] gap-2">
-              <label className="block">
-                <span className="sr-only">Font family</span>
-                <select
-                  value={fontValue}
-                  onChange={(event) => chooseFont(event.target.value)}
-                  className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
-                >
-                  {!listed ? (
-                    <option value={fontValue}>
-                      {getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)}
-                    </option>
-                  ) : null}
-                  {families.length > 0 ? (
-                    <optgroup label="In this document">
-                      {families.map((font) => (
-                        <option key={font.key} value={`doc:${font.key}`}>
-                          {font.family}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null}
-                  {LIBRARY.some((family) => family.files) ? (
-                    <optgroup label="Your fonts">
-                      {LIBRARY.filter((family) => family.files).map((family) => (
-                        <option key={family.id} value={family.id}>
-                          {family.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null}
-                  <optgroup label="Included with Unfold">
-                    {LIBRARY.filter((family) => !family.files).map((family) => (
-                      <option key={family.id} value={family.id}>
-                        {family.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {DEVICE_GROUPS.map((group) => (
-                    <optgroup key={group.category} label={`${group.category} (this device)`}>
-                      {group.fonts.map((entry) => (
-                        <option key={entry.key} value={entry.key}>
-                          {entry.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </label>
+              <FontSelect
+                value={fontValue}
+                label={currentLabel}
+                cssFamily={currentCss}
+                groups={fontGroups}
+                onChange={chooseFont}
+              />
               <label className="block">
                 <span className="sr-only">Font size in points</span>
                 <SizeField
