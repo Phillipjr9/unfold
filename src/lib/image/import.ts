@@ -20,7 +20,7 @@ import type { BlockAlign, BlockStyle, PageState, SourceType, TextBlock } from "@
 import { printedOn, unprint, type Printed } from "./bars";
 import type { Rgb } from "./erase";
 import { tiltOf, type Ink } from "./geometry";
-import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
+import { inkMap, letterHeight, smallLetterHeight, skewOf, type Pixels } from "./inkmap";
 import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
 import type { LibraryFamily } from "@/lib/fonts/library";
 import { createOcrWorker, recognizeLines, type OcrBox, type OcrLine } from "./ocr";
@@ -818,10 +818,18 @@ export function displayImage(bitmap: ImageBitmap): string {
   return drawBitmap(bitmap, Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height))).toDataURL("image/jpeg", 0.92);
 }
 
+/**
+ * Whether the picture holds small lettering the first reading would miss:
+ * either the usual lettering is small, or — a headline over fine print —
+ * the smaller lettering is, even when most letters are large.
+ */
 function smallPrint(canvas: HTMLCanvasElement) {
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  const height = letterHeight(inkMap(context.getImageData(0, 0, canvas.width, canvas.height)));
-  return height > 0 && height < 14;
+  const map = inkMap(context.getImageData(0, 0, canvas.width, canvas.height));
+  const usual = letterHeight(map);
+  if (usual > 0 && usual < 14) return true;
+  const small = smallLetterHeight(map);
+  return small > 0 && small < 10;
 }
 
 export async function analyzeImage(
@@ -843,7 +851,7 @@ export async function analyzeImage(
   let canvas = drawBitmap(bitmap, scale);
   // Small print in a large picture, as in a desktop screenshot, is read enlarged too.
   if (scale === 1 && smallPrint(canvas)) {
-    scale = Math.min(2, 3200 / longest);
+    scale = Math.min(3, 3600 / longest);
     canvas = drawBitmap(bitmap, scale);
   }
 

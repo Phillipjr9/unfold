@@ -237,9 +237,9 @@ export function findLeaders(map: InkMap): { marks: Box[]; runs: Box[] } {
   return { marks, runs };
 }
 
-/** The height most letters stand at, in pixels; 0 when there is hardly any lettering. */
-export function letterHeight(map: InkMap): number {
-  const heights = blobs(map, 96)
+/** Heights of letter-sized marks, shortest first. */
+function letterHeights(map: InkMap): number[] {
+  return blobs(map, 96)
     .flatMap((box) => {
       const w = box.x1 - box.x0;
       const h = box.y1 - box.y0;
@@ -247,14 +247,35 @@ export function letterHeight(map: InkMap): number {
       return h >= 5 && h <= 120 && w >= 2 && w <= h * 2.5 ? [h] : [];
     })
     .sort((a, b) => a - b);
+}
+
+/** The height most letters stand at, in pixels; 0 when there is hardly any lettering. */
+export function letterHeight(map: InkMap): number {
+  const heights = letterHeights(map);
   return heights.length < 40 ? 0 : heights[heights.length >> 1];
+}
+
+/**
+ * The height of the smaller lettering: the fifteenth percentile, so a page
+ * whose body text is large but whose fine print is tiny still reports the
+ * tiny size. 0 when there is hardly any lettering.
+ */
+export function smallLetterHeight(map: InkMap): number {
+  const heights = letterHeights(map);
+  return heights.length < 40 ? 0 : heights[Math.floor(heights.length * 0.15)];
 }
 
 /**
  * Clumps of ink that could be words, for a second look at what was skipped.
  * None is taller than `share` of the picture's longer side.
  */
-export function findClusters(map: InkMap, share = 0.12, threshold = 96): Box[] {
+export function findClusters(
+  map: InkMap,
+  share = 0.12,
+  threshold = 96,
+  minHeight = 10,
+  limit = 80,
+): Box[] {
   const tallest = Math.max(map.width, map.height) * share;
   const found = blobs(map, threshold);
   const usual = found.map((box) => box.y1 - box.y0).filter((h) => h >= 8).sort((a, b) => a - b);
@@ -297,9 +318,9 @@ export function findClusters(map: InkMap, share = 0.12, threshold = 96): Box[] {
     home.y1 = Math.max(home.y1, part.y1);
   }
   return clusters
-    .filter((box) => box.y1 - box.y0 >= 10 && box.y1 - box.y0 <= tallest && box.x1 - box.x0 >= 4)
+    .filter((box) => box.y1 - box.y0 >= minHeight && box.y1 - box.y0 <= tallest && box.x1 - box.x0 >= 4)
     .sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0))
-    .slice(0, 80)
+    .slice(0, limit)
     .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
 }
 

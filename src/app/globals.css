@@ -142,6 +142,27 @@ body::after {
   }
 }
 
+/* The ambient sweep that drifts over a picture while it is being read:
+   progress may stall on a slow step, but the scan never looks frozen. */
+.scan-ambient {
+  animation: scan-sweep 3.2s ease-in-out infinite alternate;
+}
+
+@keyframes scan-sweep {
+  from {
+    top: -12%;
+  }
+  to {
+    top: 102%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-ambient {
+    animation: none;
+  }
+}
+
 /* Editable hotspot layer that sits on top of the original page image. */
 .pdf-block {
   position: absolute;

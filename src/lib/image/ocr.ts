@@ -527,6 +527,17 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
     await sweep(strictClusters, neutralCanvas(restPixels, left), true);
     await sweep(strictClusters, inkCanvas(left, true), true, true);
   }
+  // Fine print too small for the sweeps above, whose clusters start at 10px:
+  // covered pages leave it behind and even an enlarged whole-page read can
+  // miss low-contrast footnotes, stamps and fine labels. Each tiny leftover
+  // cluster is read on its own (enlarged many times over by readAlone); the
+  // sweep's certain gate and span checks are what keep specks and grain out.
+  const tinyClusters = findClusters(left, 0.12, 96, 5, 400)
+    .filter((box) => box.y1 - box.y0 < 12)
+    .slice(0, 40);
+  if (tinyClusters.length > 0) {
+    await sweep(tinyClusters, leftover, false);
+  }
   if (fromPage.length > 0) {
     await lookAgain(worker, inkCanvas(marks.length > 0 ? inkMap(pixelsOf(clean)) : map), fromPage);
   }

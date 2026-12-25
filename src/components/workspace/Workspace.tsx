@@ -257,27 +257,29 @@ function IconButton({
   );
 }
 
+/**
+ * A slim status pill, never a full-page modal: work going on must not cover
+ * the page being worked on. A picture being read is shown by ScanSurface.
+ */
 function BusyOverlay({ busy }: { busy: BusyState }) {
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-paper/70 px-4 backdrop-blur-sm"
+      className="pointer-events-none fixed left-1/2 top-4 z-[70] w-[min(92vw,340px)] -translate-x-1/2"
       role="status"
       aria-live="polite"
       aria-busy="true"
     >
-      <div className="w-full max-w-sm rounded-[26px] border border-ink/10 bg-paper-3 p-6 shadow-2xl">
-        <div className="flex items-center gap-3">
-          <span className="spinner spinner-lg flex-none text-flame" aria-hidden="true" />
-          <div>
-            <p className="font-serif text-xl leading-tight">
-              {busy.percent === undefined ? "Reopening your page…" : "Working on it."}
-            </p>
-            <p className="mt-0.5 text-xs text-soft">
-              Please keep this tab open.
-            </p>
-          </div>
+      <div className="rounded-2xl border border-ink/10 bg-paper-3/95 px-4 py-3 shadow-xl">
+        <div className="flex items-center gap-2.5">
+          <span className="spinner flex-none text-flame" aria-hidden="true" />
+          <p className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5">{busy.label}</p>
+          {typeof busy.percent === "number" ? (
+            <span className="flex-none text-[12px] tabular-nums text-soft">
+              {clamp(busy.percent, 0, 100)}%
+            </span>
+          ) : null}
         </div>
-        <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-ink/10">
+        <div className="mt-2 h-1 overflow-hidden rounded-full bg-ink/10">
           {typeof busy.percent === "number" ? (
             <div
               className="h-full rounded-full bg-flame transition-[width] duration-300"
@@ -287,7 +289,48 @@ function BusyOverlay({ busy }: { busy: BusyState }) {
             <div className="h-full w-1/3 animate-pulse rounded-full bg-flame" />
           )}
         </div>
-        <p className="mt-3 text-sm leading-6 text-soft">{busy.label}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The uploaded picture itself, being scanned: a beam travels down it as the
+ * reading advances (over a slow step it keeps sweeping), so opening a picture
+ * looks like the picture is being read — not like the page is loading.
+ */
+function ScanSurface({ scan }: { scan: { url: string; percent: number; label: string } }) {
+  const percent = clamp(scan.percent, 0, 100);
+  const corner = "absolute h-6 w-6 border-flame";
+  return (
+    <div
+      className="pointer-events-none fixed inset-0 z-[60] flex items-center justify-center bg-ink/[0.08] px-4"
+      role="status"
+      aria-live="polite"
+      aria-label={`Scanning the picture: ${scan.label}`}
+    >
+      <div>
+        <div className="relative inline-block shadow-2xl">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={scan.url} alt="" className="block max-h-[74vh] w-auto max-w-[92vw] bg-white" />
+          <div aria-hidden="true" className="absolute inset-0 overflow-hidden">
+            <div className="scan-ambient absolute inset-x-0 h-28 bg-gradient-to-b from-transparent via-flame/[0.09] to-transparent" />
+            <div
+              className="absolute inset-x-0 transition-[top] duration-300 ease-out"
+              style={{ top: `${percent}%` }}
+            >
+              <div className="h-[3px] w-full bg-flame shadow-[0_0_16px_3px_rgba(229,84,43,0.55)]" />
+              <div className="h-14 w-full bg-gradient-to-b from-flame/[0.16] to-transparent" />
+            </div>
+            <span className={`${corner} left-2 top-2 border-l-[3px] border-t-[3px]`} />
+            <span className={`${corner} right-2 top-2 border-r-[3px] border-t-[3px]`} />
+            <span className={`${corner} bottom-2 left-2 border-b-[3px] border-l-[3px]`} />
+            <span className={`${corner} bottom-2 right-2 border-b-[3px] border-r-[3px]`} />
+          </div>
+        </div>
+        <p className="mt-3 text-center text-[13px] font-medium text-ink">
+          {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+        </p>
       </div>
     </div>
   );
@@ -373,6 +416,8 @@ export function Workspace() {
   // Interface --------------------------------------------------------------
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
   const [busy, setBusy] = useState<BusyState | null>(null);
+  /** The picture currently being read, shown under the scanning beam. */
+  const [scanState, setScanState] = useState<{ url: string; percent: number; label: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const noticeFileRef = useRef<string | null>(null);
@@ -734,8 +779,15 @@ export function Workspace() {
 
     const picture = type !== "application/pdf";
     setBusy({ label: picture ? "Opening the picture…" : "Opening the PDF…", percent: 2 });
+    // The picture itself is shown being scanned, beam synced to the reading,
+    // so opening it never looks like the page is merely loading.
+    const scanUrl = picture ? URL.createObjectURL(new Blob([buffer], { type })) : null;
+    if (scanUrl) setScanState({ url: scanUrl, percent: 2, label: "Opening the picture…" });
     try {
-      const progress = (percent: number, label: string) => setBusy({ percent, label });
+      const progress = (percent: number, label: string) => {
+        setBusy({ percent, label });
+        setScanState((was) => (was ? { ...was, percent, label } : was));
+      };
       const analyzed = picture
         ? { ...(await analyzeImage(buffer, type, progress)), fonts: [], scannedPages: 0, unreadScans: 0 }
         : await analyzePdf(buffer, progress, { rereadUnseen: true });
@@ -753,6 +805,19 @@ export function Workspace() {
       const detail: ProjectDetail = { ...project, pages: analyzed.pages };
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
+      // A picture's words were read by OCR, which misreads look-alike
+      // characters. When a model is connected it checks the reading straight
+      // away and offers corrections preview-first, like any other AI edit —
+      // the scan's text is never silently overwritten.
+      const checkReading = picture && hasText && aiStatus?.generative === true;
+      if (checkReading) {
+        setQueuedEdit({
+          projectId: project.id,
+          instruction:
+            "This text was read automatically from a picture, so it may contain misreadings. Check every line for likely reading errors: digits read as letters or letters as digits (0/O, 1/l/I, 5/S, 8/B), mangled names, broken dates or amounts, and words no dictionary would produce. Propose a correction only where a reading is genuinely implausible; leave everything else exactly as it is, and never change a number or name that looks internally consistent.",
+        });
+      }
+
       if (!hasText) {
         setDocNotice(
           `No text could be read from this ${picture ? "picture" : "file"}. You can still add text on top and download it.`,
@@ -761,7 +826,7 @@ export function Workspace() {
       } else if (picture || analyzed.scannedPages > 0) {
         setDocNotice(
           `${picture ? "This is a picture" : "This file has scanned pages"}, so Unfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
-            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""
+            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""}${checkReading ? " Unfold AI is checking this reading for misreadings — any corrections will be offered for you to accept or discard." : ""}
           }`,
         );
         showNotice("success", `${fileName} is ready to edit.`);
@@ -771,6 +836,8 @@ export function Workspace() {
       return project.id;
     } finally {
       setBusy(null);
+      setScanState(null);
+      if (scanUrl) URL.revokeObjectURL(scanUrl);
       setLoadingWorkspace(false);
     }
   };
@@ -2572,6 +2639,7 @@ export function Workspace() {
       ) : null}
 
       {busy ? <BusyOverlay busy={busy} /> : null}
+      {scanState ? <ScanSurface scan={scanState} /> : null}
       {sharing && hasDocument ? <ShareDialog prepare={prepareShare} onClose={() => setSharing(false)} /> : null}
       {notice ? (
         <Toast notice={notice} onDismiss={() => setNotice(null)} />
