@@ -6,8 +6,9 @@
  * lacks come from the next one in the chain.
  */
 import type { PDFDocument, PDFFont, PDFName, PDFNumber, PDFPage, PDFRef } from "pdf-lib";
-import { libraryFiles } from "@/lib/fonts/library";
-import type { Face, ResolvedFont } from "@/lib/fonts/resolve";
+import { isCapital, libraryFiles } from "@/lib/fonts/library";
+import { ligate } from "@/lib/fonts/ligatures";
+import { joinsOf, type Face, type ResolvedFont } from "@/lib/fonts/resolve";
 import { keepGlyphs, woffToSfnt } from "@/lib/fonts/sfnt";
 
 type PdfLib = typeof import("pdf-lib");
@@ -22,11 +23,17 @@ type FontkitFont = {
   ascent: number;
   descent: number;
   layout(text: string, features?: Record<string, boolean>): {
-    glyphs: Array<{ id: number; advanceWidth: number }>;
+    glyphs: Glyph[];
     positions: Array<{ xAdvance: number }>;
   };
   hasGlyphForCodePoint(code: number): boolean;
+  glyphForCodePoint(code: number): Glyph;
+  _cmapProcessor: { getCharacterSet(): number[] };
 };
+
+type Glyph = { id: number; advanceWidth: number; codePoints: number[] };
+
+type Opened = { font: FontkitFont; joined: Glyph[] };
 
 /** One font file that text can be written with. */
 export type PdfFace = {
@@ -34,9 +41,15 @@ export type PdfFace = {
   scale: number;
   /** Collects the glyphs shown, for a font that is trimmed to them. */
   used?: Set<number>;
+  /** Collects the ligatures shown. */
+  joined?: Glyph[];
   has(code: number): boolean;
   /** Width in points, kerning included, letter spacing not. */
-  width(text: string, size: number): number;
+  width(text: string, size: number, features?: Record<string, boolean>): number;
+  /** Which of the font's own substitutions to make, where not the usual. */
+  features?: Record<string, boolean>;
+  /** Letters drawn joined by writing their one-character form, in a font with no other way. */
+  joins?: readonly string[];
   /** Fractions of the font size, when the file says. */
   ascent: number | null;
   descent: number | null;
@@ -45,8 +58,9 @@ export type PdfFace = {
   embed(): Promise<PDFFont>;
 };
 
-// Ligatures are off so that searching and copying give back the letters typed.
+// Ligatures are off unless the PDF's own text joins its letters.
 const FEATURES = { liga: false, clig: false, dlig: false, hlig: false };
+const JOINING = { liga: true, clig: false, dlig: false, hlig: false };
 
 const CP1252_EXTRAS = new Set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ");
 function isWinAnsi(code: number): boolean {
@@ -70,6 +84,36 @@ const LOOKALIKES: Record<string, string> = {
 export type Run = { face: PdfFace; text: string };
 export type Prepared = { runs: Run[]; simplified: number };
 
+const PRIVATE = 0xf0000;
+
+/**
+ * A font as fontkit reads it. pdf-lib lists widths and letters only for the
+ * glyphs code points reach, which most ligatures aren't, and draws up that list
+ * when saving. Each ligature put in `joined` gets a private code point, so it is
+ * written at its width and still copies and searches as the letters it joins.
+ */
+function openFont(fontkit: Fontkit, bytes: Uint8Array): Opened {
+  const font = (fontkit as unknown as { create(data: Uint8Array): FontkitFont }).create(bytes);
+  // fontkit leaves `cff` unset on OpenType files, so pdf-lib would file their
+  // outlines as TrueType ones, which readers can't draw.
+  if (font.directory.tables["CFF "]) font.cff = true;
+  const joined: Glyph[] = [];
+  const lookUp = font.glyphForCodePoint.bind(font);
+  font.glyphForCodePoint = (code) => joined[code - PRIVATE] ?? lookUp(code);
+  // fontkit's `characterSet` is fixed by its first reading, so make it from what it would have read.
+  const reached = font._cmapProcessor.getCharacterSet();
+  let listed: number[] | undefined;
+  Object.defineProperty(font, "characterSet", { get: () => (listed ??= [...joined.map((_, i) => PRIVATE + i), ...reached]) });
+  return { font, joined };
+}
+
+/** The letters a glyph shows, if it shows several: a ligature, by either route. */
+function joinedLetters(codes: number[]): number[] | null {
+  const text = String.fromCodePoint(...codes);
+  const letters = /^[\uFB00-\uFB06]$/.test(text) ? text.normalize("NFKC") : text;
+  return [...letters].length > 1 ? [...letters].map((char) => char.codePointAt(0)!) : null;
+}
+
 /** Split a line into runs by the first font that has each character. */
 export function prepare(value: string, faces: PdfFace[]): Prepared {
   const runs: Run[] = [];
@@ -80,8 +124,9 @@ export function prepare(value: string, faces: PdfFace[]): Prepared {
     else runs.push({ face, text });
   };
   const faceFor = (char: string) => faces.find((face) => face.has(char.codePointAt(0)!));
+  const joined = ligate(value.normalize("NFC"), faces.find((face) => face.joins)?.joins);
 
-  for (const char of value.normalize("NFC").replace(/\t/g, " ").replace(/[\r\n]/g, "")) {
+  for (const char of joined.replace(/\t/g, " ").replace(/[\r\n]/g, "")) {
     if (INVISIBLE.has(char)) continue;
     const own = faceFor(char);
     if (own) {
@@ -106,7 +151,7 @@ export function prepare(value: string, faces: PdfFace[]): Prepared {
 }
 
 export function measureRuns(runs: Run[], size: number, spacing: number): number {
-  return runs.reduce((total, run) => total + run.face.width(run.text, size) + spacing * [...run.text].length, 0);
+  return runs.reduce((total, run) => total + run.face.width(run.text, size, run.face.features) + spacing * [...run.text].length, 0);
 }
 
 export type TextStyle = {
@@ -129,27 +174,31 @@ export class PdfTextWriter {
   private resources = new Map<PDFPage, Map<PDFRef, PDFName>>();
   /** Copies of embedded fonts whose widths include a letter spacing. */
   private spaced = new Map<PDFFont, Map<number, PDFRef>>();
+  /** Shared with pdf-lib, which reads each file again to embed it. */
+  private opened = new Map<Uint8Array, Opened>();
 
   constructor(
     private pdfLib: PdfLib,
     private pdf: PDFDocument,
     private fontkit: Fontkit,
   ) {
-    // fontkit leaves `cff` unset on OpenType files, so pdf-lib would file their
-    // outlines as TrueType ones, which readers can't draw.
-    const create = (bytes: Uint8Array) => {
-      const font = (fontkit as unknown as { create(data: Uint8Array): FontkitFont }).create(bytes);
-      if (font.directory.tables["CFF "]) font.cff = true;
-      return font;
-    };
-    pdf.registerFontkit({ create } as unknown as Fontkit);
+    pdf.registerFontkit({ create: (bytes: Uint8Array) => this.open(bytes).font } as unknown as Fontkit);
+  }
+
+  private open(bytes: Uint8Array): Opened {
+    let opened = this.opened.get(bytes);
+    if (!opened) {
+      opened = openFont(this.fontkit, bytes);
+      this.opened.set(bytes, opened);
+    }
+    return opened;
   }
 
   private fromBytes(
     bytes: Uint8Array,
     { has, used, name }: { has?: (code: number) => boolean; used?: Set<number>; name?: string } = {},
   ): PdfFace {
-    const layout = this.fontkit.create(bytes) as unknown as FontkitFont;
+    const { font: layout, joined } = this.open(bytes);
     // Named "ABCDEF+Name", as PDFs do. pdf-lib's own "Name-1234" would read back
     // as some other font when the export is opened again.
     const tag = Array.from({ length: 6 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
@@ -159,10 +208,11 @@ export class PdfTextWriter {
     return {
       scale: 1,
       used,
+      joined,
       layout,
       has: has ?? ((code) => layout.hasGlyphForCodePoint(code)),
-      width: (text, size) =>
-        (layout.layout(text, FEATURES).positions.reduce((sum, position) => sum + position.xAdvance, 0) * size) /
+      width: (text, size, features = FEATURES) =>
+        (layout.layout(text, features).positions.reduce((sum, position) => sum + position.xAdvance, 0) * size) /
         layout.unitsPerEm,
       ascent: layout.ascent / layout.unitsPerEm,
       descent: -layout.descent / layout.unitsPerEm,
@@ -227,13 +277,17 @@ export class PdfTextWriter {
       const { font } = face;
       // The name the source PDF gave it, without that file's own tag or numbering.
       const name = font.key.replace(/^[A-Z]{6}\+|#\d+$/g, "");
-      return [
-        await this.cached(font.cssName, async () => this.fromBytes(font.bytes!, { has: (code) => font.chars.has(code), name })),
-      ];
+      const own = await this.cached(font.cssName, async () =>
+        this.fromBytes(font.bytes!, { has: (code) => font.chars.has(code), name }),
+      );
+      const joins = joinsOf(resolved);
+      return [joins ? { ...own, joins } : own];
     }
     const scale = face.scale ?? 1;
+    const capitals = face.capitals ?? false;
+    const files = libraryFiles(face.family, face.weight, face.italic).filter(({ subset }) => !capitals || subset !== "latin-ext");
     return Promise.all(
-      libraryFiles(face.family, face.weight, face.italic).map(async ({ url }) => {
+      files.map(async ({ url }) => {
         const plain = () =>
           this.cached(url, async () => {
             const response = await fetch(url);
@@ -242,14 +296,34 @@ export class PdfTextWriter {
             // The user's own fonts may be licensed: only the letters used go along.
             return this.fromBytes(bytes, { used: face.family.files ? new Set() : undefined });
           });
-        if (scale === 1) return plain();
-        // The same file, set larger or smaller.
-        return this.cached(`${url}@${scale}`, async () => {
-          const base = await plain();
-          return { ...base, scale, width: (text: string, size: number) => base.width(text, size * scale) };
-        });
+        // The same file, set larger or smaller, for every letter or only the tall ones.
+        const sized =
+          scale === 1 && !capitals
+            ? plain()
+            : this.cached(`${url}@${scale}${capitals ? ":capitals" : ""}`, async () => {
+                const base = await plain();
+                return {
+                  ...base,
+                  scale,
+                  has: capitals ? (code: number) => isCapital(code) && base.has(code) : base.has,
+                  width: (text: string, size: number, features?: Record<string, boolean>) =>
+                    base.width(text, size * scale, features),
+                };
+              });
+        return resolved.ligatures ? { ...(await sized), features: JOINING } : sized;
       }),
     );
+  }
+
+  /** Whether the fonts for a block have been fetched, so that `chain` answers at once. */
+  ready(resolved: ResolvedFont): boolean {
+    return resolved.faces.every((face) => {
+      if (face.type === "standard") return true;
+      if (face.type === "document") return this.faces.has(face.font.cssName);
+      const capitals = face.capitals ?? false;
+      if (capitals || face.scale || resolved.ligatures) return false;
+      return libraryFiles(face.family, face.weight, face.italic).every(({ url }) => this.faces.has(url));
+    });
   }
 
   /** The fonts to try, in order, for a block. */
@@ -257,6 +331,11 @@ export class PdfTextWriter {
     const chain: PdfFace[] = [];
     for (const face of resolved.faces) chain.push(...(await this.load(face, resolved)));
     return chain;
+  }
+
+  /** Fill a box measured from the top left. */
+  fill(page: PDFPage, box: { x: number; y: number; width: number; height: number }, color: [number, number, number]): void {
+    page.drawRectangle({ ...box, y: page.getHeight() - box.y - box.height, color: this.pdfLib.rgb(...color) });
   }
 
   /** Write runs from `x` along the baseline, both measured from the top left. */
@@ -342,11 +421,16 @@ export class PdfTextWriter {
     const { layout } = run.face;
     if (!layout) return lib.showText(font.encodeText(run.text));
 
-    const { glyphs, positions } = layout.layout(run.text, FEATURES);
+    const { glyphs, positions } = layout.layout(run.text, run.face.features ?? FEATURES);
     const parts = [];
     let hex = "";
     for (const [index, glyph] of glyphs.entries()) {
       run.face.used?.add(glyph.id);
+      const letters = joinedLetters(glyph.codePoints);
+      if (letters) {
+        glyph.codePoints = letters;
+        if (!run.face.joined?.includes(glyph)) run.face.joined?.push(glyph);
+      }
       hex += glyph.id.toString(16).padStart(4, "0");
       const adjust = ((glyph.advanceWidth - positions[index].xAdvance) * 1000) / layout.unitsPerEm;
       if (Math.abs(adjust) >= 1) {

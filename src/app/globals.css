@@ -21,6 +21,10 @@
   --color-sage: #dde5d4;
   --color-butter: #f1d879;
   --color-sky: #d3e2e6;
+  /* The homepage's dark surfaces. */
+  --color-night: #0c1310;
+  --color-night-2: #131c18;
+  --color-night-3: #1a2420;
 
   --animate-float: float 7s ease-in-out infinite;
   --animate-float-slow: float 9.5s ease-in-out infinite;
@@ -138,6 +142,27 @@ body::after {
   }
 }
 
+/* The ambient sweep that drifts over a picture while it is being read:
+   progress may stall on a slow step, but the scan never looks frozen. */
+.scan-ambient {
+  animation: scan-sweep 3.2s ease-in-out infinite alternate;
+}
+
+@keyframes scan-sweep {
+  from {
+    top: -12%;
+  }
+  to {
+    top: 102%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-ambient {
+    animation: none;
+  }
+}
+
 /* Editable hotspot layer that sits on top of the original page image. */
 .pdf-block {
   position: absolute;
@@ -194,6 +219,18 @@ body::after {
 .pdf-block:focus-visible {
   outline: 2px solid var(--color-flame);
   outline-offset: 2px;
+}
+
+/* The on-page editor over a block being edited in place: it takes the
+   typing, but the words themselves are drawn by the block's hotspot under
+   it, set by their baselines — so its own letters are not drawn at all,
+   only its caret (in the block's colour, set inline). */
+.page-editor {
+  -webkit-text-fill-color: transparent;
+}
+
+.page-editor::selection {
+  background: transparent;
 }
 
 .document-shadow {

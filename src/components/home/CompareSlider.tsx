@@ -68,7 +68,7 @@ export function CompareSlider() {
 
   return (
     <figure>
-      <div className="document-shadow relative select-none overflow-hidden rounded-[22px] border border-ink/10 bg-white">
+      <div className="relative select-none overflow-hidden rounded-[22px] border border-white/15 bg-white shadow-[0_50px_100px_-40px_rgba(0,0,0,0.85)]">
         <div
           className="relative aspect-[27/26] cursor-ew-resize touch-pan-y"
           onPointerDown={onPointerDown}
@@ -128,7 +128,7 @@ export function CompareSlider() {
           </div>
         </div>
       </div>
-      <figcaption className="mt-3 text-center text-xs text-soft">
+      <figcaption className="mt-3 text-center text-xs text-paper/55">
         The sample brief before and after one rewrite, exported from Unfold. Drag to compare.
       </figcaption>
     </figure>

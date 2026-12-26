@@ -10,6 +10,7 @@ export const blockStyleSchema = z.object({
   fontName: z.string().max(160).optional(),
   docFont: z.string().max(200).optional(),
   letterSpacing: z.number().min(-0.2).max(1).optional(),
+  candidates: z.array(z.string().min(1).max(80)).max(6).optional(),
   bold: z.boolean(),
   italic: z.boolean(),
   color: rgbColor,
@@ -30,7 +31,12 @@ export const textBlockSchema = blockStyleSchema.extend({
   edited: z.boolean(),
   original: blockStyleSchema.nullable(),
   ocr: z.boolean().optional(),
+  printed: z.array(z.object({ text: z.string().max(20000), x: z.number().min(-2000).max(20000), baseline: z.number().min(-2000).max(20000), width: z.number().min(0).max(20000) }).passthrough()).max(2000).optional(),
+  autoSize: z.number().min(4).max(300).optional(),
   angle: z.number().min(-15).max(15).optional(),
+  justified: z.boolean().optional(),
+  column: z.number().min(-2000).max(20000).optional(),
+  kerned: z.boolean().optional(),
   lines: z
     .array(
       z.object({
@@ -51,6 +57,21 @@ export const textBlockSchema = blockStyleSchema.extend({
           .max(1000)
           .optional(),
         leader: z.tuple([z.number().min(-2000).max(20000), z.number().min(-2000).max(20000)]).optional(),
+        lead: z.number().min(-2000).max(20000).optional(),
+        rules: z
+          .array(
+            z.object({
+              from: z.number().min(-2000).max(20000),
+              to: z.number().min(-2000).max(20000),
+              top: z.number().min(-3).max(3),
+              bottom: z.number().min(-3).max(3),
+              color: rgbColor,
+              skips: z.boolean().optional(),
+            }),
+          )
+          .max(100)
+          .optional(),
+        tints: z.array(z.object({ word: z.number().int().min(0).max(5000), color: rgbColor })).max(1000).optional(),
       }),
     )
     .max(5000)
@@ -63,6 +84,7 @@ export const pageStateSchema = z.object({
   width: z.number().min(72).max(5000),
   height: z.number().min(72).max(5000),
   background: rgbColor,
+  pictured: z.boolean().optional(),
   blocks: z.array(textBlockSchema).max(400),
 });
 

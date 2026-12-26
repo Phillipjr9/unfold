@@ -19,7 +19,7 @@ import { standInFor } from "./standin";
 
 export type Face =
   | { type: "document"; font: DocumentFont }
-  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean; scale?: number }
+  | { type: "library"; family: LibraryFamily; weight: FontWeight; italic: boolean; scale?: number; capitals?: boolean }
   | { type: "standard"; name: StandardFontName };
 
 export type ResolvedFont = {
@@ -31,6 +31,8 @@ export type ResolvedFont = {
   label: string;
   note: string;
   origin: "embedded" | "library" | "standard" | "system";
+  /** Letters the PDF showed joined in this font, to be joined again. */
+  ligatures?: string[];
 };
 
 export type FontChoice = {
@@ -41,6 +43,10 @@ export type FontChoice = {
   italic: boolean;
   /** Read from a picture, so the font is an estimate. */
   ocr?: boolean;
+  /** Printed with kerning, which the PDF's copy of the font doesn't carry. */
+  kerned?: boolean;
+  /** In ems. */
+  letterSpacing?: number;
   /** The block as it was imported. */
   original?: { fontFamily: string } | null;
 };
@@ -105,6 +111,12 @@ function spelled(codes: number[]): string {
 }
 
 function fromDocument(choice: FontChoice, text: string, font: DocumentFont, fonts: DocumentFont[]): ResolvedFont {
+  const resolved = faceFromDocument(choice, text, font, fonts);
+  const seen = fonts.filter((other) => other.family === font.family).flatMap((other) => other.ligatures ?? []);
+  return seen.length ? { ...resolved, ligatures: [...new Set(seen)] } : resolved;
+}
+
+function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, fonts: DocumentFont[]): ResolvedFont {
   const weight: FontWeight = choice.bold ? 700 : 400;
   const twin = matchLibraryFamily(font.family);
   const stand = standInFor(font);
@@ -119,12 +131,15 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
     const lacking = wantedCodes(text).filter((code) => !embedded.some((other) => other.chars.has(code)));
     const scale = embedded[0].standScale ?? 1;
     const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
+    const capScale = embedded[0].capScale;
+    const capitals: Face[] = capScale === undefined ? [] : [{ ...fallback, scale: capScale, capitals: true }];
     const source = stand.files ? "your font file" : twin?.name === font.family ? "Unfold's copy of it" : stand.name;
     const spare = spareFor(stand, weight, choice.italic);
     return {
-      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), fallback, ...spare],
+      faces: [...embedded.map((other): Face => ({ type: "document", font: other })), ...capitals, fallback, ...spare],
       css: [
         ...embedded.map((other) => `"${other.cssName}"`),
+        ...(capScale === undefined ? [] : [`"${libraryCssName(stand, capScale, true)}"`]),
         `"${libraryCssName(stand, scale)}"`,
         ...spare.map((other) => `"${libraryCssName(other.family)}"`),
         GENERIC[font.category],
@@ -162,9 +177,32 @@ function fromDocument(choice: FontChoice, text: string, font: DocumentFont, font
   return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${substitute}.`);
 }
 
+/** Letters to write in their one-character form, the only way the PDF's own copy of a font joins them. */
+export function joinsOf(resolved: ResolvedFont): string[] | undefined {
+  if (!resolved.ligatures || resolved.faces[0]?.type !== "document") return undefined;
+  for (const face of resolved.faces) if (face.type === "document" && face.font.ligatures) return face.font.ligatures;
+  return undefined;
+}
+
 export function resolveFont(choice: FontChoice, text: string, fonts: DocumentFont[]): ResolvedFont {
+  const resolved = chooseFont(choice, text, fonts);
+  // Letter spacing pulls joined letters apart, so spaced text is set without them, as browsers do.
+  return choice.letterSpacing && resolved.ligatures ? { ...resolved, ligatures: undefined } : resolved;
+}
+
+function chooseFont(choice: FontChoice, text: string, fonts: DocumentFont[]): ResolvedFont {
   const documentFont = choice.docFont ? fonts.find((font) => font.key === choice.docFont) : undefined;
-  if (documentFont) return fromDocument(choice, text, documentFont, fonts);
+  if (documentFont) {
+    const twin = choice.kerned ? libraryFamily(documentFont.twin ?? "") : null;
+    if (!twin) return fromDocument(choice, text, documentFont, fonts);
+    // The PDF's own copy stays behind it, for any letter ours doesn't have.
+    const own = fonts.filter(
+      (font) => font.embedded && font.family === documentFont.family && font.bold === choice.bold && font.italic === choice.italic,
+    );
+    const note = "The font in your PDF, set from Unfold's copy of it so its letters stay kerned.";
+    const kept = libraryResult(twin, choice.bold, choice.italic, note, own.map((font): Face => ({ type: "document", font })));
+    return { ...kept, ligatures: documentFont.ligatures };
+  }
 
   const family = libraryFamilyForKey(choice.fontFamily, choice.fontName);
   if (family) {

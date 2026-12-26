@@ -1,43 +1,83 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   clamp,
   cn,
   FONT_GROUPS,
   FONT_LABELS,
+  FONT_STACKS,
   getFontLabel,
   resolveFontRequest,
   timeAgo,
 } from "@/lib/format";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { LIBRARY, libraryFamily } from "@/lib/fonts/library";
+import { LIBRARY, libraryCssName, libraryFamily } from "@/lib/fonts/library";
 import { resolveFont } from "@/lib/fonts/resolve";
 import type {
   AiScope,
   AiStatus,
   BlockAlign,
+  BlockStyle,
   RevisionSummary,
   TextBlock,
 } from "@/lib/types";
 import { AiAvatar } from "@/components/AiAvatar";
+import { FontSelect, type FontGroup } from "./FontSelect";
 import { Icon } from "@/components/Icon";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
-import type { AiMessage, BlockStylePatch } from "./types";
+import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
+import {
+  countChangedBlocks,
+  countTickedUnits,
+  proposalEditWillChange,
+} from "./proposal";
 
 const DOCUMENT_PROMPTS = [
-  "Make this more concise.",
-  "Use a professional tone.",
-  "Fix grammar and polish.",
+  "Make this more concise. Keep every number exactly as it is.",
+  "Use a professional tone throughout.",
+  "Fix grammar and polish — don't change the meaning.",
   "Use a confident, direct tone.",
 ];
 
 const SELECTION_PROMPTS = [
-  "Make this shorter.",
+  "Make this shorter, but keep all names and numbers.",
   "Simplify this in plain language.",
   "Turn this into bullet points.",
   "Use a friendlier tone.",
 ];
+
+/** A proposal's before/after text, trimmed so long blocks stay scannable. */
+function snippet(value: string): string {
+  return value.length > 240 ? `${value.slice(0, 240).trimEnd()}…` : value;
+}
+
+/** “Style: Georgia, bold, 14pt, centred” for a proposal's style-only part. */
+function describeProposalStyle(style: Partial<BlockStyle>): string {
+  const parts: string[] = [];
+  if (style.fontFamily) {
+    parts.push(getFontLabel(style.fontFamily, style.fontName));
+  }
+  if (typeof style.fontSize === "number") parts.push(`${style.fontSize}pt`);
+  if (style.bold === true) parts.push("bold");
+  else if (style.bold === false) parts.push("not bold");
+  if (style.italic === true) parts.push("italic");
+  else if (style.italic === false) parts.push("not italic");
+  if (style.color) parts.push(`colour ${style.color}`);
+  if (style.align) {
+    parts.push(
+      style.align === "left"
+        ? "left-aligned"
+        : style.align === "right"
+          ? "right-aligned"
+          : "centred",
+    );
+  }
+  if (typeof style.lineHeight === "number") {
+    parts.push(`line spacing ${style.lineHeight}`);
+  }
+  return parts.length > 0 ? `Style: ${parts.join(", ")}` : "";
+}
 
 /** The catalog's other names: fonts Unfold doesn't ship itself. */
 const DEVICE_GROUPS = FONT_GROUPS.map((group) => ({
@@ -65,12 +105,27 @@ export type InspectorProps = {
    * the picture and were drawn to match.
    */
   drawnLetters?: string[];
-  overflowWarning: boolean;
+  /** The font a picture was found to be set in, when new words are typeset in it. */
+  matchedFont?: string;
+  /** The size the selected block's letters are drawn at, where that is known. */
+  drawnSize?: number;
+  /** The size the words were printed in, where the words now in the block are set smaller to stay there. */
+  fittedFrom?: number;
   aiStatus: AiStatus | null;
   aiBusy: boolean;
   aiMessage: AiMessage | null;
   aiScope: AiScope;
   aiInstruction: string;
+  /** Proposed edits awaiting review, or null when there is nothing to review. */
+  aiProposal: AiProposal | null;
+  onToggleProposalEdit: (blockId: string, accepted: boolean) => void;
+  onToggleProposalHunk: (
+    blockId: string,
+    segmentIndex: number,
+    accepted: boolean,
+  ) => void;
+  onAcceptProposal: () => void;
+  onRejectProposal: () => void;
   onAiScopeChange: (scope: AiScope) => void;
   onAiInstructionChange: (value: string) => void;
   onAsk: () => void;
@@ -123,17 +178,94 @@ function ToggleButton({
   );
 }
 
+/**
+ * The font size in points. What is typed is taken once it is a size: while a
+ * number is being typed ("3" on the way to "37") nothing is made of it, so the
+ * field never puts its least or most size in the way of the next key. The
+ * arrows still step through sizes, and Enter or leaving the field keeps what
+ * was typed.
+ */
+function SizeField({
+  value,
+  onCommit,
+  className,
+}: {
+  value: number;
+  onCommit: (size: number) => void;
+  className?: string;
+}) {
+  const [text, setText] = useState(String(value));
+  const [editing, setEditing] = useState(false);
+  const [shown, setShown] = useState(value);
+  // The size shown follows the block, unless it is being typed in.
+  if (shown !== value && !editing) {
+    setShown(value);
+    setText(String(value));
+  }
+  const commit = () => {
+    setEditing(false);
+    const next = Number(text);
+    if (text.trim() === "" || !Number.isFinite(next) || next < 4) {
+      setText(String(value));
+      return;
+    }
+    onCommit(next);
+  };
+  const step = (by: number) => {
+    const next = clamp((Number.isFinite(Number(text)) && text.trim() !== "" ? Number(text) : value) + by, 4, 200);
+    setText(String(next));
+    onCommit(next);
+  };
+  return (
+    <input
+      type="number"
+      min={4}
+      max={200}
+      step={0.5}
+      inputMode="decimal"
+      aria-label="Font size in points"
+      value={text}
+      onChange={(event) => {
+        setEditing(true);
+        setText(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          commit();
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          setEditing(false);
+          step(event.key === "ArrowUp" ? 0.5 : -0.5);
+        } else if (event.key === "Escape") {
+          setEditing(false);
+          setText(String(value));
+        }
+      }}
+      onBlur={commit}
+      className={className}
+    />
+  );
+}
+
 export function Inspector({
   projectId,
   selectedBlock,
   fonts,
   drawnLetters,
-  overflowWarning,
+  matchedFont,
+  drawnSize,
+  fittedFrom,
   aiStatus,
   aiBusy,
   aiMessage,
   aiScope,
   aiInstruction,
+  aiProposal,
+  onToggleProposalEdit,
+  onToggleProposalHunk,
+  onAcceptProposal,
+  onRejectProposal,
   onAiScopeChange,
   onAiInstructionChange,
   onAsk,
@@ -153,15 +285,23 @@ export function Inspector({
 }: InspectorProps) {
   const selectionAvailable = Boolean(selectedBlock);
   const selectionBlocked = aiScope === "selection" && !selectionAvailable;
+  const proposalPending = aiProposal !== null;
+  const tickedUnits = aiProposal
+    ? countTickedUnits(aiProposal)
+    : { ticked: 0, total: 0 };
+  const changedBlocks = aiProposal ? countChangedBlocks(aiProposal) : 0;
   const applyDisabled =
-    aiBusy || selectionBlocked || aiInstruction.trim().length === 0;
+    aiBusy ||
+    selectionBlocked ||
+    proposalPending ||
+    aiInstruction.trim().length === 0;
   const prompts = aiScope === "selection" ? SELECTION_PROMPTS : DOCUMENT_PROMPTS;
   const engineBadge = `${aiStatus?.label ?? "Local engine"}${
     aiStatus?.generative && aiStatus.model ? ` · ${aiStatus.model}` : ""
   }`;
   const engineHelp = aiStatus?.generative
     ? aiStatus.hint
-    : "Built-in engine · polish, tone, tighten, plain language, bullets, fonts, and replace. Connect a model key on the server for freeform rewrites.";
+    : "Built-in engine · polish, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
   const historyBusy = snapshotBusy || restoringRevisionId !== null;
   const badge = selectedBlock
     ? selectedBlock.isNew
@@ -173,7 +313,9 @@ export function Inspector({
 
   const families = documentFamilies(fonts);
   const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
-  const fontNote = drawnLetters
+  const fontNote = matchedFont
+    ? `Set in ${matchedFont}, which matches this picture’s lettering.`
+    : drawnLetters
     ? drawnLetters.length === 0
       ? "Set in this picture’s own letters."
       : `Set in this picture’s own letters. ${drawnLetters.slice(0, 8).join(" ")} ${
@@ -186,6 +328,58 @@ export function Inspector({
   const fontValue = ownFont ? `doc:${ownFont.key}` : (selectedBlock?.fontFamily ?? "");
   const listed =
     fontValue.startsWith("doc:") || libraryFamily(fontValue) !== null || Boolean(FONT_LABELS[fontValue]);
+
+  // The chosen font's name, and the face to write it in — its own, so it can be told at a glance.
+  const currentFont = fontValue.startsWith("doc:")
+    ? families.find((font) => `doc:${font.key}` === fontValue)
+    : null;
+  const currentLabel = !listed
+    ? selectedBlock
+      ? getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)
+      : fontValue
+    : currentFont
+      ? currentFont.family
+      : (libraryFamily(fontValue)?.name ?? FONT_LABELS[fontValue] ?? fontValue);
+  const currentCss = activeFont?.css;
+  const ownOption = (family: (typeof LIBRARY)[number]) => ({
+    value: family.id,
+    label: family.name,
+    cssFamily: `"${libraryCssName(family)}"`,
+  });
+  const fontGroups: FontGroup[] = [
+    ...(!listed
+      ? [{ label: "", options: [{ value: fontValue, label: currentLabel, cssFamily: currentCss }] }]
+      : []),
+    ...(families.length > 0
+      ? [
+          {
+            label: "In this document",
+            options: families.map((font) => ({
+              value: `doc:${font.key}`,
+              label: font.family,
+              cssFamily: font.embedded ? font.cssName : `"${font.family}"`,
+              weight: font.bold ? 700 : 400,
+              italic: font.italic,
+            })),
+          },
+        ]
+      : []),
+    ...(LIBRARY.some((family) => family.files)
+      ? [{ label: "Your fonts", options: LIBRARY.filter((family) => family.files).map(ownOption) }]
+      : []),
+    {
+      label: "Included with Unfold",
+      options: LIBRARY.filter((family) => !family.files).map(ownOption),
+    },
+    ...DEVICE_GROUPS.map((group) => ({
+      label: `${group.category} (this device)`,
+      options: group.fonts.map((entry) => ({
+        value: entry.key,
+        label: entry.label,
+        cssFamily: FONT_STACKS[entry.key],
+      })),
+    })),
+  ];
 
   const chooseFont = (value: string) => {
     if (value.startsWith("doc:")) {
@@ -245,89 +439,32 @@ export function Inspector({
               placeholder="This block is empty. Type to put words back."
               className="w-full resize-y rounded-xl border border-ink/10 bg-white/70 px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-ink outline-none transition placeholder:text-soft/55 focus:border-flame/55 focus:ring-2 focus:ring-flame/10"
             />
-
-            {overflowWarning ? (
-              <div
-                data-overflow-warning="true"
-                className="mt-2.5 flex items-start gap-2 rounded-xl border border-flame/30 bg-flame/[0.07] px-3 py-2 text-[11.5px] leading-5 text-ink"
-              >
-                <Icon name="warning.webp" size={16} className="mt-0.5" />
-                <span>
-                  This is taller than the original text box and may run over
-                  nearby content. Shorten it or reduce the font size — the
-                  export matches what you see here.
-                </span>
-              </div>
-            ) : null}
-
             <div className="mt-3 grid grid-cols-[minmax(0,1fr)_86px] gap-2">
-              <label className="block">
-                <span className="sr-only">Font family</span>
-                <select
-                  value={fontValue}
-                  onChange={(event) => chooseFont(event.target.value)}
-                  className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
-                >
-                  {!listed ? (
-                    <option value={fontValue}>
-                      {getFontLabel(selectedBlock.fontFamily, selectedBlock.fontName)}
-                    </option>
-                  ) : null}
-                  {families.length > 0 ? (
-                    <optgroup label="In this document">
-                      {families.map((font) => (
-                        <option key={font.key} value={`doc:${font.key}`}>
-                          {font.family}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null}
-                  {LIBRARY.some((family) => family.files) ? (
-                    <optgroup label="Your fonts">
-                      {LIBRARY.filter((family) => family.files).map((family) => (
-                        <option key={family.id} value={family.id}>
-                          {family.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null}
-                  <optgroup label="Included with Unfold">
-                    {LIBRARY.filter((family) => !family.files).map((family) => (
-                      <option key={family.id} value={family.id}>
-                        {family.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {DEVICE_GROUPS.map((group) => (
-                    <optgroup key={group.category} label={`${group.category} (this device)`}>
-                      {group.fonts.map((entry) => (
-                        <option key={entry.key} value={entry.key}>
-                          {entry.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </label>
+              <FontSelect
+                value={fontValue}
+                label={currentLabel}
+                cssFamily={currentCss}
+                groups={fontGroups}
+                onChange={chooseFont}
+              />
               <label className="block">
                 <span className="sr-only">Font size in points</span>
-                <input
-                  type="number"
-                  min={4}
-                  max={160}
-                  step={0.5}
-                  value={Math.round(selectedBlock.fontSize * 10) / 10}
-                  onChange={(event) => {
-                    if (event.target.value === "") return;
-                    const next = Number(event.target.value);
-                    if (!Number.isFinite(next)) return;
-                    onUpdateStyle({ fontSize: clamp(next, 4, 200) });
-                  }}
+                <SizeField
+                  key={selectedBlock.id}
+                  value={Math.round((drawnSize ?? selectedBlock.fontSize) * 10) / 10}
+                  onCommit={(next) => onUpdateStyle({ fontSize: clamp(next, 4, 200) })}
                   className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
                 />
               </label>
             </div>
 
+            {fittedFrom !== undefined && drawnSize !== undefined ? (
+              <p data-fit-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
+                <span className="font-semibold text-ink">Set smaller to fit.</span> These words take more room than the{" "}
+                {Math.round(fittedFrom * 10) / 10} pt printed there, so they are set at {Math.round(drawnSize * 10) / 10} pt. A size you type
+                is used as it is.
+              </p>
+            ) : null}
             {activeFont ? (
               <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
                 <span className="font-semibold text-ink">{activeFont.label}</span>
@@ -420,7 +557,7 @@ export function Inspector({
                     key={action.label}
                     type="button"
                     title={action.instruction}
-                    disabled={aiBusy}
+                    disabled={aiBusy || proposalPending}
                     onClick={() => onQuickAi(action.instruction)}
                     className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/50 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -556,12 +693,12 @@ export function Inspector({
           {aiBusy ? (
             <>
               <span className="spinner" aria-hidden="true" />
-              Editing…
+              Thinking…
             </>
           ) : (
             <>
               <Icon name="sparkles.webp" size={20} />
-              Apply with AI
+              Propose edits with AI
             </>
           )}
         </button>
@@ -569,8 +706,177 @@ export function Inspector({
         <p className="mt-2.5 text-[11px] leading-5 text-paper/45">
           {selectionBlocked
             ? "Select a block on the page first, or switch the scope to the whole document."
-            : engineHelp}
+            : proposalPending
+              ? "Review the proposal below — apply or discard it before asking again."
+              : engineHelp}
         </p>
+
+        {aiProposal ? (
+          <div
+            className="mt-3 rounded-xl border border-butter/40 bg-white/[0.06] p-3"
+            aria-live="polite"
+            data-ai-proposal="true"
+          >
+            <div className="flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/45">
+              <span>Proposed changes</span>
+              <span>
+                {tickedUnits.ticked} of {tickedUnits.total} ticked
+              </span>
+            </div>
+            <p className="mt-1.5 text-[12.5px] leading-5 text-paper/85">
+              {aiProposal.message}
+            </p>
+            {aiProposal.fallbackReason &&
+            aiProposal.fallbackReason !== aiProposal.message ? (
+              <p className="mt-1 text-[11px] leading-5 text-paper/50">
+                {aiProposal.fallbackReason}
+              </p>
+            ) : null}
+            <ol className="thin-scrollbar mt-2.5 max-h-72 space-y-2 overflow-y-auto pr-1">
+              {aiProposal.edits.map((edit) => {
+                const styleLine = edit.style
+                  ? describeProposalStyle(edit.style)
+                  : "";
+                const changeSegments = (edit.segments ?? [])
+                  .map((segment, segmentIndex) => ({ segment, segmentIndex }))
+                  .filter(({ segment }) => segment.kind === "change");
+                return (
+                  <li
+                    key={edit.blockId}
+                    className={cn(
+                      "rounded-lg border border-white/10 bg-black/20 p-2.5 transition-opacity",
+                      !proposalEditWillChange(edit) && "opacity-50",
+                    )}
+                  >
+                    <div className="flex items-start gap-2">
+                      {edit.style ? (
+                        <input
+                          type="checkbox"
+                          checked={edit.accepted}
+                          disabled={aiBusy}
+                          onChange={(event) =>
+                            onToggleProposalEdit(
+                              edit.blockId,
+                              event.target.checked,
+                            )
+                          }
+                          aria-label={`Apply the style change on page ${edit.pageIndex + 1}`}
+                          className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                        />
+                      ) : null}
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-mono text-[9px] uppercase tracking-[0.16em] text-paper/40">
+                          Page {edit.pageIndex + 1}
+                        </span>
+                        {styleLine ? (
+                          <span className="mt-0.5 block text-[11px] leading-4 text-butter/90">
+                            {styleLine}
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                    {changeSegments.length > 0 ? (
+                      <ol className="mt-2 space-y-1.5">
+                        {changeSegments.map(({ segment, segmentIndex }) =>
+                          segment.kind === "change" ? (
+                            <li key={segmentIndex}>
+                              <label className="flex cursor-pointer items-start gap-2 rounded-md bg-white/[0.04] p-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={segment.accepted}
+                                  disabled={aiBusy}
+                                  onChange={(event) =>
+                                    onToggleProposalHunk(
+                                      edit.blockId,
+                                      segmentIndex,
+                                      event.target.checked,
+                                    )
+                                  }
+                                  aria-label={`Apply this change on page ${edit.pageIndex + 1}`}
+                                  className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                                />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
+                                    {snippet(segment.before) || "(added)"}
+                                  </span>
+                                  <span className="mt-0.5 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
+                                    {segment.after.trim()
+                                      ? snippet(segment.after)
+                                      : "(removed)"}
+                                  </span>
+                                </span>
+                              </label>
+                            </li>
+                          ) : null,
+                        )}
+                      </ol>
+                    ) : typeof edit.text === "string" ? (
+                      <label className="mt-2 flex cursor-pointer items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={edit.accepted}
+                          disabled={aiBusy}
+                          onChange={(event) =>
+                            onToggleProposalEdit(
+                              edit.blockId,
+                              event.target.checked,
+                            )
+                          }
+                          aria-label={`Apply the proposed change on page ${edit.pageIndex + 1}`}
+                          className="mt-0.5 h-4 w-4 flex-none accent-butter"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block whitespace-pre-wrap break-words text-[11.5px] leading-4 text-paper/45 line-through decoration-flame/60">
+                            {snippet(edit.beforeText) || "(empty)"}
+                          </span>
+                          <span className="mt-1 block whitespace-pre-wrap break-words text-[12px] leading-4 text-paper">
+                            {edit.text.trim()
+                              ? snippet(edit.text)
+                              : "(cleared)"}
+                          </span>
+                        </span>
+                      </label>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ol>
+            <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              <button
+                type="button"
+                onClick={onAcceptProposal}
+                disabled={aiBusy || changedBlocks === 0}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-butter px-4 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {aiBusy ? (
+                  <>
+                    <span className="spinner" aria-hidden="true" />
+                    Applying…
+                  </>
+                ) : (
+                  <>
+                    <Icon name="check.webp" size={16} />
+                    Apply {changedBlocks}{" "}
+                    {changedBlocks === 1 ? "change" : "changes"}
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onRejectProposal}
+                disabled={aiBusy}
+                className="inline-flex h-10 cursor-pointer items-center rounded-full border border-white/20 px-4 text-sm font-medium text-paper/85 transition-colors hover:border-white/50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Discard
+              </button>
+            </div>
+            <p className="mt-2 text-[11px] leading-5 text-paper/45">
+              Nothing has changed yet. Untick any piece you don’t want —
+              changes apply piece by piece. Applying saves a version
+              snapshot, and Undo (Ctrl/⌘ Z) still works afterwards.
+            </p>
+          </div>
+        ) : null}
 
         <div aria-live="polite" data-ai-message="true">
           {aiMessage ? (

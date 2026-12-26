@@ -1,9 +1,11 @@
+import type { Viewport } from "next";
 import Link from "next/link";
+import { CommandBar } from "@/components/home/CommandBar";
 import { CompareSlider } from "@/components/home/CompareSlider";
 import { Icon } from "@/components/Icon";
 import { displayFont, monoFont, uiFont } from "@/components/home/fonts";
 import { LiveDemo } from "@/components/home/LiveDemo";
-import { ChoosePdfButton, OpenPdfProvider } from "@/components/home/OpenPdf";
+import { OpenPdfProvider } from "@/components/home/OpenPdf";
 import { Faq, FinalCta, HowItWorks, SectionHeading, SiteFooter } from "@/components/home/sections";
 import { SiteHeader } from "@/components/home/SiteHeader";
 import { Spotlight } from "@/components/home/Spotlight";
@@ -12,6 +14,9 @@ import { Toolkit } from "@/components/home/Toolkit";
 import { cn } from "@/lib/format";
 import { TOOLS } from "@/lib/tools/catalog";
 import "@/components/home/home.css";
+
+// Colours the browser bar to match the dark page.
+export const viewport: Viewport = { themeColor: "#0c1310" };
 
 const STATS = [
   [String(TOOLS.length), "browser tools"],
@@ -28,10 +33,10 @@ const DIFFERENCES = [
 ];
 
 /** Wraps one headline word so it rises into place on load. */
-function Rise({ delay, className, children }: { delay: number; className?: string; children: string }) {
+function Rise({ delay, children }: { delay: number; children: string }) {
   return (
     <span
-      className={cn("hp-rise inline-block", className)}
+      className="hp-rise inline-block"
       style={{ "--delay": `${delay}s` } as React.CSSProperties}
     >
       {children}
@@ -43,7 +48,7 @@ export default function HomePage() {
   return (
     <div
       className={cn(
-        "hp overflow-x-clip",
+        "hp overflow-x-clip bg-night text-paper",
         displayFont.variable,
         uiFont.variable,
         monoFont.variable,
@@ -56,75 +61,46 @@ export default function HomePage() {
           {/* Hero */}
           <section className="relative -mt-[68px] pt-[68px]">
             <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+              <div className="absolute left-1/2 top-[-22rem] h-[46rem] w-[80rem] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(200,71,31,0.34),transparent)]" />
+              <div className="absolute right-[-14rem] top-[18rem] h-[40rem] w-[40rem] rounded-full bg-[radial-gradient(closest-side,rgba(241,216,121,0.15),transparent)]" />
+              <div className="absolute left-[-16rem] top-[22rem] h-[42rem] w-[42rem] rounded-full bg-[radial-gradient(closest-side,rgba(58,128,98,0.3),transparent)]" />
               <div className="hp-grid absolute inset-0" />
-              <div className="absolute left-1/2 top-24 h-[34rem] w-[56rem] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(241,216,121,0.55),transparent)]" />
-              <div className="absolute -right-40 top-[28rem] h-[30rem] w-[30rem] rounded-full bg-[radial-gradient(closest-side,rgba(200,71,31,0.18),transparent)]" />
-              <div className="absolute -left-40 top-[40rem] h-[30rem] w-[30rem] rounded-full bg-[radial-gradient(closest-side,rgba(37,64,47,0.14),transparent)]" />
             </div>
 
-            <div className="relative mx-auto max-w-6xl px-5 pt-14 text-center sm:px-8 sm:pt-20">
-              <p className="inline-flex items-center gap-2 rounded-full border border-ink/12 bg-paper-3/80 py-1.5 pl-1.5 pr-4 text-[12.5px] text-soft">
-                <span className="rounded-full bg-ink px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.16em] text-butter">
-                  PDF editor
+            <div className="relative mx-auto max-w-6xl px-5 pt-12 text-center sm:px-8 sm:pt-16">
+              <p className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.05] py-1.5 pl-2 pr-4 text-[12.5px] text-paper/75">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-0.5 font-medium text-paper">
+                  <Icon name="sparkles.webp" size={14} />
+                  AI document editor
                 </span>
-                Editing built in. No account, no API key.
+                No account needed
               </p>
 
-              <h1 className="hp-display mt-8 text-[clamp(4rem,12.5vw,10rem)] leading-[0.86] tracking-[-0.03em] text-ink">
-                <Rise delay={0.05}>Don’t</Rise> <Rise delay={0.12}>just</Rise>{" "}
-                <br className="sm:hidden" />
-                <Rise delay={0.19}>convert</Rise> <Rise delay={0.26}>it.</Rise>
+              <h1 className="mx-auto mt-6 max-w-4xl text-[clamp(2.7rem,6.6vw,5.6rem)] font-semibold leading-[1.02] tracking-[-0.045em]">
+                <Rise delay={0.05}>Edit</Rise> <Rise delay={0.11}>any</Rise>{" "}
+                <Rise delay={0.17}>document</Rise>
                 <br />
-                <span className="relative inline-block italic text-flame">
-                  <Rise delay={0.4} className="pr-[0.06em]">Edit it.</Rise>
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 300 24"
-                    preserveAspectRatio="none"
-                    className="absolute -bottom-[0.06em] left-0 h-[0.17em] w-full overflow-visible text-ink"
-                  >
-                    <path
-                      className="hp-stroke"
-                      pathLength={1}
-                      d="M4 17C62 8 150 4 230 8c26 1.4 46 3 66 6"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="3.5"
-                      strokeLinecap="round"
-                    />
-                  </svg>
+                <span
+                  className="hp-rise hp-display hp-gradient inline-block text-[1.14em] italic tracking-[-0.02em]"
+                  style={{ "--delay": "0.3s" } as React.CSSProperties}
+                >
+                  just by asking.
                 </span>
               </h1>
 
-              <p className="text-balance mx-auto mt-9 max-w-2xl text-[17px] leading-[1.7] text-soft sm:text-[19px]">
-                Unfold turns PDFs and pictures into living pages. Click a
-                paragraph, say what should change, and it’s set again in the
-                matching font.
+              <p className="text-balance mx-auto mt-5 max-w-xl text-[16.5px] leading-[1.65] text-paper/65">
+                Drop in a PDF or a photo and say what should change. Unfold
+                rewrites it right on the page, in matching fonts.
               </p>
 
-              <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
-                <ChoosePdfButton className="group inline-flex h-14 w-full items-center justify-center gap-2.5 rounded-full bg-ink px-8 text-[15.5px] font-medium text-paper shadow-[0_18px_34px_-18px_rgba(22,33,28,0.8)] transition-[background-color,transform] hover:-translate-y-0.5 hover:bg-flame sm:w-auto">
-                  <Icon name="folder.webp" size={24} />
-                  Open your file
-                </ChoosePdfButton>
-                <Link
-                  href="/workspace?sample=1"
-                  className="group inline-flex h-14 w-full items-center justify-center gap-2.5 rounded-full border border-ink/20 bg-paper-3/70 px-8 text-[15.5px] font-medium text-ink transition-colors hover:border-ink/60 hover:bg-paper-3 sm:w-auto"
-                >
-                  Try the sample brief
-                  <Icon name="arrow-right.webp" size={20} className="transition-transform group-hover:translate-x-1" />
-                </Link>
+              <div className="mt-8">
+                <CommandBar />
               </div>
-
-              <p className="mt-5 text-[12.5px] text-soft">
-                <span className="hidden sm:inline">Or drop it anywhere on this page. </span>
-                PDF, JPEG, or PNG, up to 12 MB.
-              </p>
             </div>
 
-            <div id="demo" className="relative mx-auto mt-16 max-w-6xl scroll-mt-24 px-3 pb-20 sm:px-6 sm:pb-28">
-              <p className="mb-4 flex items-center justify-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.2em] text-soft">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-flame" aria-hidden="true" />
+            <div id="demo" className="relative mx-auto mt-14 max-w-6xl scroll-mt-24 px-3 pb-20 sm:px-6 sm:pb-28">
+              <p className="mb-4 flex items-center justify-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.2em] text-paper/60">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-flame-2" aria-hidden="true" />
                 Live demo. Go on, edit this page.
               </p>
               <LiveDemo />
@@ -132,14 +108,14 @@ export default function HomePage() {
           </section>
 
           {/* Numbers */}
-          <section aria-label="Unfold in numbers" className="border-y border-ink/10 bg-paper-3/70">
+          <section aria-label="Unfold in numbers" className="border-y border-white/10 bg-white/[0.025]">
             <dl className="mx-auto grid max-w-6xl grid-cols-2 px-5 sm:px-8 md:grid-cols-4">
               {STATS.map(([value, label]) => (
                 <div key={label} className="flex flex-col-reverse items-center py-8 text-center">
-                  <dt className="mt-1 font-mono text-[10.5px] uppercase tracking-[0.18em] text-soft">
+                  <dt className="mt-1 font-mono text-[10.5px] uppercase tracking-[0.18em] text-paper/55">
                     {label}
                   </dt>
-                  <dd className="hp-display text-[3.6rem] leading-none text-ink sm:text-[4.4rem]">
+                  <dd className="hp-display text-[3.6rem] leading-none text-paper sm:text-[4.4rem]">
                     {value}
                   </dd>
                 </div>
@@ -152,7 +128,7 @@ export default function HomePage() {
             <div className="mx-auto max-w-7xl px-5 py-24 sm:px-8 sm:py-32">
               <SectionHeading
                 eyebrow="Why another converter?"
-                title={<>Most converters end where the work <em>starts.</em></>}
+                title={<>Most converters end where the work <em className="hp-gradient">starts.</em></>}
               >
                 Getting a PDF into another format is table stakes. The hard part
                 is changing what it says without breaking how it looks. Unfold
@@ -168,8 +144,8 @@ export default function HomePage() {
                     <li key={name} className="hp-reveal flex gap-4">
                       <Icon name="check.webp" size={28} className="mt-0.5" />
                       <div>
-                        <h3 className="text-[16px] font-semibold tracking-tight text-ink">{name}</h3>
-                        <p className="mt-1.5 text-[14.5px] leading-[1.7] text-soft">{text}</p>
+                        <h3 className="text-[16px] font-semibold tracking-tight text-paper">{name}</h3>
+                        <p className="mt-1.5 text-[14.5px] leading-[1.7] text-paper/60">{text}</p>
                       </div>
                     </li>
                   ))}
@@ -179,11 +155,11 @@ export default function HomePage() {
           </section>
 
           {/* Editor features */}
-          <section id="toolkit" className="scroll-mt-20 border-y border-ink/10 bg-paper-2/60">
+          <section id="toolkit" className="scroll-mt-20 border-y border-white/10 bg-white/[0.02]">
             <div className="mx-auto max-w-7xl px-5 py-24 sm:px-8 sm:py-32">
               <SectionHeading
                 eyebrow="The editor"
-                title={<>One quiet workspace for the whole <em>messy</em> job.</>}
+                title={<>One quiet workspace for the whole <em className="hp-gradient">messy</em> job.</>}
               >
                 Upload, edit, direct, export. No conversion conveyor belt and no
                 reformatting in Word before the real work begins.
@@ -199,7 +175,7 @@ export default function HomePage() {
             <div className="mx-auto max-w-7xl px-5 py-24 sm:px-8 sm:py-32">
               <SectionHeading
                 eyebrow="PDF tools"
-                title={<>{TOOLS.length} tools for everything <em>around</em> the edit.</>}
+                title={<>{TOOLS.length} tools for everything <em className="hp-gradient">around</em> the edit.</>}
               >
                 Merge, split, sign, compress and convert. They run in your
                 browser, and every result has a Share button.
@@ -209,7 +185,7 @@ export default function HomePage() {
               </Spotlight>
               <Link
                 href="/tools"
-                className="group mt-8 inline-flex items-center gap-2 text-sm font-medium text-ink underline decoration-flame decoration-2 underline-offset-4 hover:text-flame"
+                className="group mt-8 inline-flex items-center gap-2 text-sm font-medium text-paper underline decoration-flame-2 decoration-2 underline-offset-4 hover:text-butter"
               >
                 Open the tools page
                 <Icon name="arrow-out.webp" size={18} className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
@@ -218,32 +194,32 @@ export default function HomePage() {
           </section>
 
           {/* How it works */}
-          <section id="how" className="scroll-mt-20 border-t border-ink/10">
+          <section id="how" className="scroll-mt-20 border-t border-white/10">
             <div className="mx-auto max-w-7xl px-5 py-24 sm:px-8 sm:py-32">
               <SectionHeading
                 eyebrow="How it works"
-                title={<>From flat file to finished thought in <em>three</em> moves.</>}
+                title={<>From flat file to finished thought in <em className="hp-gradient">three</em> moves.</>}
               />
               <HowItWorks />
             </div>
           </section>
 
           {/* FAQ */}
-          <section id="faq" className="scroll-mt-20 border-t border-ink/10 bg-paper-3/70">
+          <section id="faq" className="scroll-mt-20 border-t border-white/10 bg-white/[0.02]">
             <div className="mx-auto grid max-w-7xl gap-12 px-5 py-24 sm:px-8 sm:py-32 lg:grid-cols-[0.75fr_1.25fr] lg:gap-20">
               <div>
-                <p className="font-mono text-[11px] font-medium uppercase tracking-[0.22em] text-flame">
+                <p className="font-mono text-[11px] font-medium uppercase tracking-[0.22em] text-flame-2">
                   Straight answers
                 </p>
-                <h2 className="hp-display text-balance mt-5 text-[clamp(2.6rem,5vw,4.2rem)] leading-[0.98] text-ink">
-                  The bits people ask before they <em>upload.</em>
+                <h2 className="hp-display text-balance mt-5 text-[clamp(2.6rem,5vw,4.2rem)] leading-[0.98] text-paper">
+                  The bits people ask before they <em className="hp-gradient">upload.</em>
                 </h2>
               </div>
               <Faq />
             </div>
           </section>
 
-          <section className="bg-paper-3/70 px-3 pb-20 sm:px-6">
+          <section className="px-3 py-20 sm:px-6">
             <FinalCta />
           </section>
         </main>

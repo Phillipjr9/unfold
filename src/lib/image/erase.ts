@@ -19,6 +19,11 @@ export type EraseRegion = {
    * blend from above and below only.
    */
   dotted?: boolean;
+  /**
+   * Only the letters in these parts of the box are to go: printed text stands
+   * in the same style beside them and stays. Boxes are in the canvas's pixels.
+   */
+  inkOnly?: Array<{ x: number; y: number; width: number; height: number }>;
 };
 
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -53,13 +58,33 @@ function toGap(context: CanvasRenderingContext2D, x: number, y: number, height: 
   return x;
 }
 
+/** How far compression can leave a faint halo outside lettering, in pixels. */
+const HALO = 3;
+
+/** Whether a strip holds only a few faint marks on the background: a halo, not something of its own. */
+function hasHalo(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, paper: Rgb): boolean {
+  const data = context.getImageData(x, y, width, height).data;
+  let most = 0;
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const off = distance([data[i], data[i + 1], data[i + 2]], paper);
+    most = Math.max(most, off);
+    sum += off;
+  }
+  return most > 24 && most <= 96 && sum / (width * height) < 14;
+}
+
 export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRegion[]): void {
   const canvas = context.canvas;
   for (const region of regions) {
     let x0 = Math.max(0, Math.floor(region.x));
-    const y0 = Math.max(0, Math.floor(region.y));
+    let y0 = Math.max(0, Math.floor(region.y));
     let x1 = Math.min(canvas.width, Math.ceil(region.x + region.width));
-    const y1 = Math.min(canvas.height, Math.ceil(region.y + region.height));
+    let y1 = Math.min(canvas.height, Math.ceil(region.y + region.height));
+    if (x1 > x0 && y1 > y0) {
+      for (let step = 0; step < HALO && y0 > 0 && hasHalo(context, x0, y0 - 1, x1 - x0, 1, region.paper); step += 1) y0 -= 1;
+      for (let step = 0; step < HALO && y1 < canvas.height && hasHalo(context, x0, y1, x1 - x0, 1, region.paper); step += 1) y1 += 1;
+    }
     if (region.dotted && x1 > x0 && y1 > y0) {
       x0 = toGap(context, x0, y0, y1 - y0, -1, region.paper);
       x1 = toGap(context, x1 - 1, y0, y1 - y0, 1, region.paper) + 1;
@@ -68,9 +93,18 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
     const height = y1 - y0;
     if (width < 1 || height < 1) continue;
 
-    const left = Math.max(0, x0 - 3);
-    const top = Math.max(0, y0 - 3);
-    const image = context.getImageData(left, top, Math.min(canvas.width, x1 + 3) - left, Math.min(canvas.height, y1 + 3) - top);
+    // Fetch well beyond the box: the fill mirrors the grain of the clean
+    // paper just outside each edge (below), and a pixel deep inside the box
+    // mirrors farthest. Three pixels would only reach the halo.
+    const margin = Math.min(72, Math.ceil(Math.min(width, height) / 2) + 4);
+    const left = Math.max(0, x0 - margin);
+    const top = Math.max(0, y0 - margin);
+    const image = context.getImageData(
+      left,
+      top,
+      Math.min(canvas.width, x1 + margin) - left,
+      Math.min(canvas.height, y1 + margin) - top,
+    );
     const pixel = (x: number, y: number): Rgb => {
       const i = ((y - top) * image.width + (x - left)) * 4;
       return [image.data[i], image.data[i + 1], image.data[i + 2]];
@@ -120,6 +154,30 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       return (seed >>> 0) / 0xffffffff - 0.5;
     };
 
+    // The fetched picture softened: a donor pixel minus this is its grain —
+    // fibre, tooth and print texture, correlated over a few pixels, which is
+    // what a flat fill lacks beside rough paper. Skipped for huge fetches.
+    let blurred: Float32Array | null = null;
+    if (image.width * image.height <= 6_000_000) {
+      blurred = new Float32Array(image.width * image.height * 3);
+      const radius = 2;
+      for (let y = 0; y < image.height; y += 1) {
+        for (let x = 0; x < image.width; x += 1) {
+          const out = (y * image.width + x) * 3;
+          for (let dj = -radius; dj <= radius; dj += 1) {
+            const yy = Math.min(image.height - 1, Math.max(0, y + dj));
+            for (let di = -radius; di <= radius; di += 1) {
+              const xx = Math.min(image.width - 1, Math.max(0, x + di));
+              const at = (yy * image.width + xx) * 4;
+              for (let c = 0; c < 3; c += 1) blurred[out + c] += image.data[at + c];
+            }
+          }
+          for (let c = 0; c < 3; c += 1) blurred[out + c] /= (radius * 2 + 1) ** 2;
+        }
+      }
+    }
+
+    const drawn = region.inkOnly ? context.getImageData(left, top, image.width, image.height) : null;
     for (let j = 0; j < height; j += 1) {
       for (let i = 0; i < width; i += 1) {
         const wt = 1 / (j + 1) ** 2;
@@ -128,13 +186,150 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
         const wr = region.dotted ? 0 : 1 / (width - i) ** 2;
         const total = wt + wb + wl + wr;
         const jitter = (random() + random()) * grain * 2.5;
+        // The grain of the paper mirrored across the nearest edge: the pixel
+        // as far outside the box as this one is inside, minus its own local
+        // average. At the edge it is the neighbouring pixel's tooth, so the
+        // fill meets the paper seamlessly; deeper in it fades, since far
+        // mirrors repeat structure rather than texture. A donor that is
+        // itself ink, or strongly coloured, contributes little: it would
+        // ghost a neighbouring letter or stamp stroke into the box.
+        let residual: Rgb = [0, 0, 0];
+        let strength = 0;
+        if (blurred) {
+          const dt = j;
+          const db = height - 1 - j;
+          const dl = i;
+          const dr = width - 1 - i;
+          let donorX = x0 + i;
+          let donorY = y0 + j;
+          let deep = 0;
+          if (dt <= db && dt <= dl && dt <= dr) {
+            donorY = y0 - 1 - j;
+            deep = dt;
+          } else if (db <= dl && db <= dr) {
+            donorY = y1 + db;
+            deep = db;
+          } else if (dl <= dr) {
+            donorX = x0 - 1 - i;
+            deep = dl;
+          } else {
+            donorX = x1 + dr;
+            deep = dr;
+          }
+          const fi = donorX - left;
+          const fj = donorY - top;
+          if (fi >= 0 && fj >= 0 && fi < image.width && fj < image.height) {
+            const atDonor = (fj * image.width + fi) * 4;
+            const donor: Rgb = [image.data[atDonor], image.data[atDonor + 1], image.data[atDonor + 2]];
+            const atBlur = (fj * image.width + fi) * 3;
+            residual = [donor[0] - blurred[atBlur], donor[1] - blurred[atBlur + 1], donor[2] - blurred[atBlur + 2]];
+            // A donor contributes only from clean paper: itself ink, or in a
+            // neighbourhood the softened copy shows is not paper (a letter
+            // stands within a couple of pixels), mirroring it would ghost
+            // that letter — reversed — into the box. Dead donor, flat fill.
+            const donorInk = distance(donor, region.ink);
+            const donorPaper = distance(donor, region.paper);
+            const blurredPaper = distance(
+              [blurred[atBlur], blurred[atBlur + 1], blurred[atBlur + 2]],
+              region.paper,
+            );
+            strength =
+              donorInk < donorPaper ? (donorInk < 90 ? 0 : 0.15) : blurredPaper < 90 ? 1 : 0;
+            if (strength === 0) {
+              // Slide along the edge for a clean donor instead of giving up
+              // the grain: the nearest paper pixels sideways keep the tooth
+              // without mirroring the letter that made this spot unclean.
+              const horizontal = donorY !== y0 + j;
+              for (let step = 1; step <= 10 && strength === 0; step += 1) {
+                for (const sign of [-1, 1] as const) {
+                  const ci = horizontal ? fi + sign * step : fi;
+                  const cj = horizontal ? fj : fj + sign * step;
+                  if (ci < 0 || cj < 0 || ci >= image.width || cj >= image.height) continue;
+                  const atClean = (cj * image.width + ci) * 4;
+                  const clean: Rgb = [image.data[atClean], image.data[atClean + 1], image.data[atClean + 2]];
+                  const cleanBlur = (cj * image.width + ci) * 3;
+                  if (
+                    distance(clean, region.paper) < distance(clean, region.ink) &&
+                    distance([blurred[cleanBlur], blurred[cleanBlur + 1], blurred[cleanBlur + 2]], region.paper) < 90
+                  ) {
+                    residual = [
+                      clean[0] - blurred[cleanBlur],
+                      clean[1] - blurred[cleanBlur + 1],
+                      clean[2] - blurred[cleanBlur + 2],
+                    ];
+                    strength = 1;
+                    break;
+                  }
+                }
+              }
+            }
+            // Damp a donor far more coloured than the paper itself — a stamp
+            // or seal stroke — but not one merely as coloured as a patterned
+            // paper already is: there the colour is the pattern, and muting
+            // it is what left patches looking washed and blurry.
+            if (Math.max(...donor) - Math.min(...donor) > Math.max(...region.paper) - Math.min(...region.paper) + 55) strength *= 0.4;
+            strength /= 1 + deep * 0.02;
+          }
+        }
         const at = ((y0 + j - top) * image.width + (x0 + i - left)) * 4;
         for (let c = 0; c < 3; c += 1) {
-          image.data[at + c] = (above[i][c] * wt + below[i][c] * wb + before[j][c] * wl + after[j][c] * wr) / total + jitter;
+          const base = (above[i][c] * wt + below[i][c] * wb + before[j][c] * wl + after[j][c] * wr) / total;
+          // The mirrored grain is amplified a little: the interpolated base
+          // is smooth by construction, and at full strength the patch beside
+          // rough paper measured visibly softer than its surroundings.
+          image.data[at + c] = base + residual[c] * strength * 1.5 + jitter * (strength > 0 ? 0.35 : 1);
         }
         image.data[at + 3] = 255;
       }
     }
+    if (drawn && region.inkOnly) keepInk(image, drawn, x0, y0, width, height, region);
     context.putImageData(image, left, top);
+  }
+}
+
+/**
+ * Take out only the letters in a region, word by word, and leave the paper
+ * printed in the same style alone. How much ink each pixel had tells the two
+ * apart; it is cleared as far as the letters stand in the parts given.
+ */
+function keepInk(image: ImageData, drawn: ImageData, x0: number, y0: number, width: number, height: number, region: EraseRegion): void {
+  const { paper, ink, inkOnly } = region;
+  const all = Math.max(1, distance(paper, ink));
+  const near = Math.max(24, all * 0.22);
+  const full = Math.max(near + 24, all * 0.62);
+  const had = new Float32Array(width * height);
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      const at = ((y0 + j) * image.width + x0 + i) * 4;
+      const level = distance([drawn.data[at], drawn.data[at + 1], drawn.data[at + 2]], paper);
+      had[j * width + i] = Math.min(1, Math.max(0, (level - near) / (full - near)));
+    }
+  }
+  // Every pixel within two of a letter is cleared as much as it was ink: the letter's own edge goes too.
+  const reach = new Float32Array(width * height);
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      let best = 0;
+      for (let dj = -2; dj <= 2 && best < 1; dj += 1) {
+        for (let di = -2; di <= 2; di += 1) {
+          const y = j + dj;
+          const x = i + di;
+          if (Math.abs(di) + Math.abs(dj) > 2 || x < 0 || y < 0 || x >= width || y >= height) continue;
+          const inside = (inkOnly ?? []).some((box) => x0 + x >= box.x && x0 + x < box.x + box.width && y0 + y >= box.y && y0 + y < box.y + box.height);
+          if (inside) best = Math.max(best, had[y * width + x]);
+        }
+      }
+      reach[j * width + i] = best;
+    }
+  }
+  for (let j = 0; j < height; j += 1) {
+    for (let i = 0; i < width; i += 1) {
+      const centre = reach[j * width + i];
+      const was = (centre * 2 + (reach[j * width + i - 1] ?? centre) + (reach[j * width + i + 1] ?? centre) + (reach[(j - 1) * width + i] ?? centre) + (reach[(j + 1) * width + i] ?? centre)) / 6;
+      if (was <= 0) continue;
+      const at = ((y0 + j) * image.width + x0 + i) * 4;
+      const rest = 1 - was;
+      for (let c = 0; c < 3; c += 1) image.data[at + c] = drawn.data[at + c] * rest + image.data[at + c] * was;
+    }
   }
 }

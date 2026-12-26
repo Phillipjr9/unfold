@@ -3,7 +3,7 @@
 import { Brand } from "@/components/Brand";
 import { Icon } from "@/components/Icon";
 import { fileIcon } from "@/lib/files";
-import { LIBRARY } from "@/lib/fonts/library";
+import { LIBRARY, libraryCssName } from "@/lib/fonts/library";
 import { cn, formatBytes, timeAgo } from "@/lib/format";
 import type { PageState, ProjectSummary } from "@/lib/types";
 
@@ -241,7 +241,12 @@ export function ProjectSidebar({
                   className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 hover:bg-paper-2/80"
                 >
                   <span className="min-w-0">
-                    <span className="block truncate text-xs text-ink">{family.name}</span>
+                    <span
+                      className="block truncate text-[13px] leading-5 text-ink"
+                      style={{ fontFamily: `"${libraryCssName(family)}"` }}
+                    >
+                      {family.name}
+                    </span>
                     <span className="block text-[10.5px] text-soft">
                       {family.styles
                         .map((style) => `${style.startsWith("7") ? "Bold" : "Regular"}${style.endsWith("i") ? " italic" : ""}`)

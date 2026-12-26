@@ -19,9 +19,10 @@ const TILE = 48;
 /** Differences smaller than this share of full contrast stay faint. */
 const FAINTEST = 70;
 
-export function inkMap({ data, width, height }: Pixels): InkMap {
-  const columns = Math.max(1, Math.round(width / TILE));
-  const rows = Math.max(1, Math.round(height / TILE));
+/** `tile` is the patch each background colour is judged from; it must be well wider than a stroke. */
+export function inkMap({ data, width, height }: Pixels, tile = TILE): InkMap {
+  const columns = Math.max(1, Math.round(width / tile));
+  const rows = Math.max(1, Math.round(height / tile));
   const background = new Float32Array(columns * rows * 3);
   const strength = new Float32Array(columns * rows);
   const histogram = new Uint32Array(256 * 3);
@@ -33,7 +34,7 @@ export function inkMap({ data, width, height }: Pixels): InkMap {
       const x1 = Math.floor(((column + 1) * width) / columns);
       const y0 = Math.floor((row * height) / rows);
       const y1 = Math.floor(((row + 1) * height) / rows);
-      const tile = row * columns + column;
+      const at = row * columns + column;
 
       // The background is the middle colour: text rarely covers half a tile.
       histogram.fill(0);
@@ -49,7 +50,7 @@ export function inkMap({ data, width, height }: Pixels): InkMap {
         let seen = 0;
         let value = 0;
         while (value < 255 && (seen += histogram[c * 256 + value]) * 2 < count) value += 1;
-        background[tile * 3 + c] = value;
+        background[at * 3 + c] = value;
       }
 
       spread.fill(0);
@@ -58,9 +59,9 @@ export function inkMap({ data, width, height }: Pixels): InkMap {
           const i = (y * width + x) * 4;
           spread[
             Math.max(
-              Math.abs(data[i] - background[tile * 3]),
-              Math.abs(data[i + 1] - background[tile * 3 + 1]),
-              Math.abs(data[i + 2] - background[tile * 3 + 2]),
+              Math.abs(data[i] - background[at * 3]),
+              Math.abs(data[i + 1] - background[at * 3 + 1]),
+              Math.abs(data[i + 2] - background[at * 3 + 2]),
             ) | 0
           ] += 1;
         }
@@ -68,7 +69,7 @@ export function inkMap({ data, width, height }: Pixels): InkMap {
       let seen = 0;
       let value = 255;
       while (value > 0 && (seen += spread[value]) <= count * 0.01) value -= 1;
-      strength[tile] = Math.max(FAINTEST, value);
+      strength[at] = Math.max(FAINTEST, value);
     }
   }
 
@@ -236,9 +237,9 @@ export function findLeaders(map: InkMap): { marks: Box[]; runs: Box[] } {
   return { marks, runs };
 }
 
-/** The height most letters stand at, in pixels; 0 when there is hardly any lettering. */
-export function letterHeight(map: InkMap): number {
-  const heights = blobs(map, 96)
+/** Heights of letter-sized marks, shortest first. */
+function letterHeights(map: InkMap): number[] {
+  return blobs(map, 96)
     .flatMap((box) => {
       const w = box.x1 - box.x0;
       const h = box.y1 - box.y0;
@@ -246,13 +247,37 @@ export function letterHeight(map: InkMap): number {
       return h >= 5 && h <= 120 && w >= 2 && w <= h * 2.5 ? [h] : [];
     })
     .sort((a, b) => a - b);
+}
+
+/** The height most letters stand at, in pixels; 0 when there is hardly any lettering. */
+export function letterHeight(map: InkMap): number {
+  const heights = letterHeights(map);
   return heights.length < 40 ? 0 : heights[heights.length >> 1];
 }
 
-/** Clumps of ink that could be words, for a second look at what was skipped. */
-export function findClusters(map: InkMap): Box[] {
-  const tallest = Math.max(map.width, map.height) * 0.12;
-  const found = blobs(map, 96);
+/**
+ * The height of the smaller lettering: the fifteenth percentile, so a page
+ * whose body text is large but whose fine print is tiny still reports the
+ * tiny size. 0 when there is hardly any lettering.
+ */
+export function smallLetterHeight(map: InkMap): number {
+  const heights = letterHeights(map);
+  return heights.length < 40 ? 0 : heights[Math.floor(heights.length * 0.15)];
+}
+
+/**
+ * Clumps of ink that could be words, for a second look at what was skipped.
+ * None is taller than `share` of the picture's longer side.
+ */
+export function findClusters(
+  map: InkMap,
+  share = 0.12,
+  threshold = 96,
+  minHeight = 10,
+  limit = 80,
+): Box[] {
+  const tallest = Math.max(map.width, map.height) * share;
+  const found = blobs(map, threshold);
   const usual = found.map((box) => box.y1 - box.y0).filter((h) => h >= 8).sort((a, b) => a - b);
   const typical = usual[usual.length >> 1] ?? 0;
   const parts = found
@@ -293,9 +318,9 @@ export function findClusters(map: InkMap): Box[] {
     home.y1 = Math.max(home.y1, part.y1);
   }
   return clusters
-    .filter((box) => box.y1 - box.y0 >= 10 && box.y1 - box.y0 <= tallest && box.x1 - box.x0 >= 4)
+    .filter((box) => box.y1 - box.y0 >= minHeight && box.y1 - box.y0 <= tallest && box.x1 - box.x0 >= 4)
     .sort((a, b) => (b.x1 - b.x0) * (b.y1 - b.y0) - (a.x1 - a.x0) * (a.y1 - a.y0))
-    .slice(0, 80)
+    .slice(0, limit)
     .sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
 }
 
