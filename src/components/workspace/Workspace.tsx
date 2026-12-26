@@ -1077,6 +1077,22 @@ export function Workspace() {
     updateSelectedBlock((block) => ({ ...block, text }));
   };
 
+  // Text typed in place on the page, for the block double-clicked there.
+  const updateBlockText = (blockId: string, text: string) => {
+    if (!activePage) return;
+    const pageId = activePage.id;
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id === pageId
+          ? {
+              ...page,
+              blocks: page.blocks.map((block) => (block.id === blockId ? syncBlock({ ...block, text }) : block)),
+            }
+          : page,
+      ),
+    );
+  };
+
   // Move a block where its words should stand, keeping it on the page. What was printed there stays where it was
   // printed (`printed`), so the old words are still taken out there when the page is drawn.
   const moveBlock = (blockId: string, dx: number, dy: number) => {
@@ -2367,14 +2383,18 @@ export function Workspace() {
                     }}
                     onPlaceText={addTextAt}
                     onMoveBlock={moveBlock}
+                    onUpdateText={updateBlockText}
+                    onBeginTextEdit={beginTransaction}
+                    onEndTextEdit={endTransaction}
                     onComposed={setComposed}
                     onFitted={reportFitted}
                     onDisplayed={reportDisplayed}
                   />
                 </div>
                 <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
-                  Click text on the page to edit it. Only changed blocks are
-                  repainted; everything else stays as it was.
+                  Double-click text on the page to edit it right there;
+                  click once to select and drag to move. Only changed blocks
+                  are repainted; everything else stays as it was.
                 </p>
               </div>
             </div>

@@ -59,6 +59,11 @@ export type PageCanvasProps = {
   onDisplayed?: (page: PageState) => void;
   /** Move a changed block by `dx`/`dy` page points: drag it, or nudge it with the arrow keys. */
   onMoveBlock?: (blockId: string, dx: number, dy: number) => void;
+  /** Set a block's text from the on-page editor: double-click a block to type in place. */
+  onUpdateText?: (blockId: string, text: string) => void;
+  /** Group one on-page editing session into a single history entry. */
+  onBeginTextEdit?: () => void;
+  onEndTextEdit?: () => void;
 };
 
 const NO_SHIFTS: Shift[] = [];
@@ -74,8 +79,8 @@ const coverKey = (blockId: string, cover: Rect) =>
  * replaced must not show beside or behind it, above all where the new words
  * are shorter than the old ones they stand in for.
  */
-const liveCovers = (block: TextBlock, laid: Rect[] | undefined): Rect[] =>
-  laid ?? (block.edited && !block.isNew ? (block.lines ?? []).map(printedLineCover(block)) : []);
+const liveCovers = (block: TextBlock, laid: Rect[] | undefined, editing = false): Rect[] =>
+  laid ?? ((block.edited || editing) && !block.isNew ? (block.lines ?? []).map(printedLineCover(block)) : []);
 
 type Source = { sourceType?: SourceType; source?: ArrayBuffer | null; bitmap?: Picture };
 
@@ -358,6 +363,9 @@ export function PageCanvas({
   onFitted,
   onDisplayed,
   onMoveBlock,
+  onUpdateText,
+  onBeginTextEdit,
+  onEndTextEdit,
   pdfSource,
   bitmap,
   sourceType,
@@ -390,6 +398,24 @@ export function PageCanvas({
   }, [shown, onDisplayed]);
 
   const [drag, setDrag] = useState<{ id: string; startX: number; startY: number; dx: number; dy: number; moved: boolean } | null>(null);
+
+  // Editing in place on the page: double-click a block and type where it
+  // stands, its printed lines covered, until click-away commits or Escape
+  // puts its text back as it was when editing began.
+  const [editing, setEditing] = useState<{ pageId: string; id: string } | null>(null);
+  const editingId = editing && editing.pageId === page.id ? editing.id : null;
+  const editOrigin = useRef("");
+  const beginEdit = (block: TextBlock) => {
+    if (addTextMode || !onUpdateText) return;
+    editOrigin.current = block.text;
+    setEditing({ pageId: page.id, id: block.id });
+    onSelectBlock(block.id);
+    onBeginTextEdit?.();
+  };
+  const endEdit = () => {
+    setEditing(null);
+    onEndTextEdit?.();
+  };
 
   const handleSurfaceClick = (event: MouseEvent<HTMLDivElement>) => {
     if (!addTextMode) {
@@ -431,12 +457,13 @@ export function PageCanvas({
 
   const coverPatches = useMemo(() => {
     const patches = new Map<string, string>();
-    if (!picture || !covering) return patches;
+    if (!picture) return patches;
     const px = picture.width / page.width;
     const py = picture.height / page.height;
     const margin = 30;
     for (const block of page.blocks) {
-      for (const raw of liveCovers(block, retyped.get(block.id)?.layout.covers)) {
+      if (!covering && editingId !== block.id) continue;
+      for (const raw of liveCovers(block, retyped.get(block.id)?.layout.covers, editingId === block.id)) {
         const cover = clampCover(raw, page.blocks);
         if (!cover) continue;
         try {
@@ -468,9 +495,42 @@ export function PageCanvas({
       }
     }
     return patches;
-  }, [picture, covering, page, retyped]);
+  }, [picture, covering, page, retyped, editingId]);
   // Words of a PDF's own text moved down by lines set past a column.
   const at = own ? wideAt(layouts) : NO_SHIFTS;
+
+  // Where the on-page editor stands: over the block's lines as they now are
+  // (laid out, shifted with the page, or as printed), in its face and size,
+  // its first baseline on the printed line's baseline.
+  const editStored = editingId ? page.blocks.find((each) => each.id === editingId) : undefined;
+  const editBlock = editStored ? (own ? (at.length ? shiftedBlock(at, editStored) : editStored) : editStored) : undefined;
+  const editLaid = editingId ? retyped.get(editingId) : undefined;
+  const editLines: Array<{ x: number; width: number; baseline: number; size?: number }> = editLaid
+    ? setLinesOf(editLaid.layout)
+    : (editBlock?.lines ?? []).map((line) => ({ x: line.x, width: line.width, baseline: line.baseline }));
+  const editFont = editLaid?.font ?? (editBlock ? resolveFont(editBlock, editBlock.text, fonts) : null);
+  const editSize = editBlock
+    ? editLaid
+      ? (editLines[0]?.size ?? editLaid.layout.size ?? fitted.get(editBlock.id) ?? displaySizeOf(editBlock))
+      : editBlock.fontSize
+    : 0;
+  const editMetrics = editFont
+    ? fontMetrics(`${editFont.italic ? "italic " : ""}${editFont.weight} 100px ${editFont.css}`, fontLoads)
+    : { ascent: 0.9, descent: 0.23 };
+  const editFirst = editLines[0]?.baseline ?? (editBlock ? editBlock.y + editSize : 0);
+  const editLeft = editLines.length ? Math.min(...editLines.map((line) => line.x)) : (editBlock?.x ?? 0);
+  const editSpan = editLines.length
+    ? Math.max(...editLines.map((line) => line.x + line.width)) - editLeft
+    : (editBlock?.width ?? 0);
+  const editWidth =
+    editBlock && editLines.length === 1 && editBlock.align !== "left"
+      ? editLines[0].width
+      : Math.max(editSpan, editBlock ? textBox(editBlock, page).width : 0);
+  const editHeight = editLines.length
+    ? Math.max(...editLines.map((line) => line.baseline)) + editMetrics.descent * editSize - (editFirst - editMetrics.ascent * editSize) + editSize * 0.3
+    : editBlock
+      ? editSize * editBlock.lineHeight
+      : 0;
 
   return (
     <div
@@ -510,8 +570,9 @@ export function PageCanvas({
           where descenders and glyph edges fall. It sits under all the text,
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
-        {(covering ? page.blocks : []).flatMap((block) =>
-          liveCovers(block, retyped.get(block.id)?.layout.covers).flatMap((raw) => {
+        {page.blocks.flatMap((block) => {
+          if (!covering && editingId !== block.id) return [];
+          return liveCovers(block, retyped.get(block.id)?.layout.covers, editingId === block.id).flatMap((raw) => {
             const cover = clampCover(raw, page.blocks);
             if (!cover) return [];
             const patch = coverPatches.get(coverKey(block.id, cover));
@@ -531,8 +592,8 @@ export function PageCanvas({
                 }}
               />,
             ];
-          }),
-        )}
+          });
+        })}
       </div>
 
       <div
@@ -549,7 +610,9 @@ export function PageCanvas({
           const selected = block.id === selectedBlockId;
           const visible = stored.isNew || stored.edited;
           // Set on the page here as it is typed, rather than already drawn on it.
-          const typed = visible && (!imageUrl || (live && !settled));
+          // While this block is being edited in place, its own editor (below)
+          // shows the text instead, so the hotspot stays empty under it.
+          const typed = visible && (!imageUrl || (live && !settled)) && editingId !== stored.id;
           const here = typed && laid && {
             ...laid,
             layout: laid.layout.moved ? { ...laid.layout, lines: laid.layout.lines, kept: [] } : shiftedLayout(at, stored, laid.layout),
@@ -629,7 +692,7 @@ export function PageCanvas({
               key={block.id}
               type="button"
               aria-label={label}
-              title={label}
+              title={`${label} — double-click to edit in place`}
               className={cn("pdf-block", movable && "cursor-grab touch-none", dragging && "cursor-grabbing")}
               data-block-id={block.id}
               data-selected={selected}
@@ -660,6 +723,10 @@ export function PageCanvas({
                 if (addTextMode) return;
                 event.stopPropagation();
                 onSelectBlock(block.id);
+              }}
+              onDoubleClick={(event) => {
+                event.stopPropagation();
+                beginEdit(stored);
               }}
             >
               {here ? (
@@ -726,6 +793,46 @@ export function PageCanvas({
             </button>
           );
         })}
+        {editBlock && editFont ? (
+          <textarea
+            // A fresh editor per block, so its text and caret start clean.
+            key={editBlock.id}
+            aria-label="Edit text on the page. Escape puts the original words back."
+            title="Editing in place on the page. Click away to keep, Escape to put the original words back."
+            value={editBlock.text}
+            autoFocus
+            spellCheck
+            className="thin-scrollbar absolute z-10 cursor-text resize-none overflow-y-auto bg-transparent p-0 outline-none"
+            style={{
+              left: editLeft * scale,
+              top: (editFirst - (editSize * (editBlock.lineHeight + editMetrics.ascent - editMetrics.descent)) / 2) * scale,
+              width: Math.max(24, editWidth * scale),
+              height: Math.max(18, editHeight * scale),
+              fontSize: Math.max(3, editSize * scale),
+              lineHeight: editBlock.lineHeight,
+              letterSpacing: editBlock.letterSpacing ? `${editBlock.letterSpacing}em` : undefined,
+              fontFamily: editFont.css,
+              fontWeight: editFont.weight,
+              fontStyle: editFont.italic ? "italic" : "normal",
+              textAlign: editBlock.align,
+              color: editBlock.color,
+            }}
+            onChange={(event) => onUpdateText?.(editBlock.id, event.target.value)}
+            onFocus={(event) => event.currentTarget.select()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                onUpdateText?.(editBlock.id, editOrigin.current);
+                event.currentTarget.blur();
+              }
+              event.stopPropagation();
+            }}
+            onClick={(event) => event.stopPropagation()}
+            onPointerDown={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onBlur={endEdit}
+          />
+        ) : null}
       </div>
     </div>
   );
