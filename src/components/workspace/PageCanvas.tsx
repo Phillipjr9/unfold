@@ -504,7 +504,18 @@ export function PageCanvas({
   // its first baseline on the printed line's baseline.
   const editStored = editingId ? page.blocks.find((each) => each.id === editingId) : undefined;
   const editBlock = editStored ? (own ? (at.length ? shiftedBlock(at, editStored) : editStored) : editStored) : undefined;
-  const editLaid = editingId ? retyped.get(editingId) : undefined;
+  // The layout as the block's words are shown with it (shifted with the
+  // page, as they are in its hotspot), so the editor stands where they stand.
+  const editLaidRaw = editingId && editStored ? retyped.get(editingId) : undefined;
+  const editLaid =
+    editLaidRaw && editStored
+      ? {
+          ...editLaidRaw,
+          layout: editLaidRaw.layout.moved
+            ? { ...editLaidRaw.layout, lines: editLaidRaw.layout.lines, kept: [] }
+            : shiftedLayout(at, editStored, editLaidRaw.layout),
+        }
+      : undefined;
   const editLines: Array<{ x: number; width: number; baseline: number; size?: number }> = editLaid
     ? setLinesOf(editLaid.layout)
     : (editBlock?.lines ?? []).map((line) => ({ x: line.x, width: line.width, baseline: line.baseline }));
@@ -608,17 +619,23 @@ export function PageCanvas({
           const printed = own ? (at.length ? shiftedBlock(at, stored) : stored) : stored;
           const block = (drawnPage && !live ? drawnPage.blocks[index] : undefined) ?? printed;
           const selected = block.id === selectedBlockId;
-          const visible = stored.isNew || stored.edited;
+          const editingThis = editingId === stored.id;
+          const visible = stored.isNew || stored.edited || editingThis;
           // Set on the page here as it is typed, rather than already drawn on it.
-          // While this block is being edited in place, its own editor (below)
-          // shows the text instead, so the hotspot stays empty under it.
-          const typed = visible && (!imageUrl || (live && !settled)) && editingId !== stored.id;
+          // While this block is being edited in place, these very spans show
+          // its words — placed by their baselines, as the settled drawing
+          // places them — and the editor over them only takes the typing
+          // and shows the caret, so the letters stand on the words being
+          // edited instead of wherever a text box's line layout puts them.
+          const typed = visible && (!imageUrl || (live && !settled) || editingThis);
           const here = typed && laid && {
             ...laid,
             layout: laid.layout.moved ? { ...laid.layout, lines: laid.layout.lines, kept: [] } : shiftedLayout(at, stored, laid.layout),
           };
           const label = labelFor(block, index);
           let style: CSSProperties;
+          // Height of the strut the not-yet-laid-out words are set by (below).
+          let strutPx = 0;
 
           if (here) {
             const area = reachOf(block, here);
@@ -661,10 +678,22 @@ export function PageCanvas({
             const printedLine = block.lines?.length === 1 && !block.isNew ? block.lines[0] : undefined;
             const box =
               printedLine && block.align !== "left" ? { x: printedLine.x, width: printedLine.width } : textBox(block, page);
-            // Put the CSS baseline where the printed one is.
-            const top =
-              firstBaseline(block, metrics.ascent, metrics.descent) -
-              (block.fontSize * (block.lineHeight + metrics.ascent - metrics.descent)) / 2;
+            // Put the words' baseline where the printed one is, by a strut
+            // ending on it (in the text span below) rather than by where a
+            // line box happens to put a baseline: the strut's height is
+            // known, so the baseline lands on the printed one whatever the
+            // font's metrics say. It is at least the size, and at least as
+            // tall as the line box would reach above the baseline, so the
+            // words themselves never push the line lower than the strut.
+            const renderedSize =
+              block.displaySize === undefined && block.fittedSize === undefined
+                ? block.fontSize
+                : Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
+            strutPx = Math.max(
+              3,
+              Math.max(renderedSize, (renderedSize * (block.lineHeight + metrics.ascent - metrics.descent)) / 2) * scale,
+            );
+            const top = firstBaseline(block, metrics.ascent, metrics.descent) - strutPx / scale;
             const bottom = block.y + block.height;
             style = {
               left: box.x * scale,
@@ -782,6 +811,10 @@ export function PageCanvas({
                         : { fontSize: Math.max(3, Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity) * scale) }
                     }
                   >
+                    {/* A strut ending on the baseline, as the laid-out lines
+                        below are set: the first line's baseline is the
+                        strut's foot, wherever the line box would put it. */}
+                    <i aria-hidden="true" className="inline-block align-baseline" style={{ height: strutPx }} />
                     {block.text}
                   </span>
                 ) : (
@@ -801,8 +834,12 @@ export function PageCanvas({
             title="Editing in place on the page. Click away to keep, Escape to put the original words back."
             value={editBlock.text}
             autoFocus
-            spellCheck
-            className="thin-scrollbar absolute z-10 cursor-text resize-none overflow-y-auto bg-transparent p-0 outline-none"
+            spellCheck={false}
+            // The words on the page are the hotspot's, set by their
+            // baselines; this box only takes the typing and shows the
+            // caret, its own letters transparent so nothing is drawn twice
+            // in two different places.
+            className="page-editor thin-scrollbar absolute z-10 cursor-text resize-none overflow-y-auto bg-transparent p-0 outline-none"
             style={{
               left: editLeft * scale,
               top: (editFirst - (editSize * (editBlock.lineHeight + editMetrics.ascent - editMetrics.descent)) / 2) * scale,
@@ -815,7 +852,8 @@ export function PageCanvas({
               fontWeight: editFont.weight,
               fontStyle: editFont.italic ? "italic" : "normal",
               textAlign: editBlock.align,
-              color: editBlock.color,
+              color: "transparent",
+              caretColor: editBlock.color,
             }}
             onChange={(event) => onUpdateText?.(editBlock.id, event.target.value)}
             onFocus={(event) => event.currentTarget.select()}

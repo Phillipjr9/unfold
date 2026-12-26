@@ -221,6 +221,18 @@ body::after {
   outline-offset: 2px;
 }
 
+/* The on-page editor over a block being edited in place: it takes the
+   typing, but the words themselves are drawn by the block's hotspot under
+   it, set by their baselines — so its own letters are not drawn at all,
+   only its caret (in the block's colour, set inline). */
+.page-editor {
+  -webkit-text-fill-color: transparent;
+}
+
+.page-editor::selection {
+  background: transparent;
+}
+
 .document-shadow {
   box-shadow:
     0 1px 0 rgba(22, 33, 28, 0.08),
