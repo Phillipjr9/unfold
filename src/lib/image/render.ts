@@ -314,6 +314,24 @@ export async function drawPicture(
         // A PDF's own page with nothing moved for room: `composePicture` is
         // given no covers below in this mode, so paint the changed lines here.
         paintCovers(printedOn, source(page), coversOf());
+        // Every printed line of a changed block that is not kept is painted
+        // out whole as well, whatever path laid the block out: a deleted
+        // address line must not survive as halos around its old glyphs.
+        const keptOf = (block: TextBlock) => typed.get(block.id)?.layout.kept ?? [];
+        const gone = page.blocks.flatMap((block) => {
+          if (block.isNew || !typed.has(block.id) || !block.lines?.length) return [];
+          const kept = keptOf(block);
+          return block.lines
+            .filter(
+              (line) =>
+                !kept.some(
+                  (each) =>
+                    each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+                ),
+            )
+            .flatMap((line) => coverLinesOf(block, [line], []));
+        });
+        if (gone.length) paintCovers(printedOn, source(page), gone);
       }
     };
     if (only) {
@@ -323,7 +341,18 @@ export async function drawPicture(
       for (const block of retypedBlocks(page)) {
         if (block.isNew || !block.lines?.length) continue;
         const set = typed.get(block.id);
-        if (set) await eraseFromBare(context, page, block, block.lines, input, set);
+        if (!set) continue;
+        // Lines whose words never changed keep their printed pixels: painting
+        // them out here in another face's glyphs, and never setting them
+        // again, is what left their halos standing around the new words.
+        const kept = set.layout.kept;
+        const lines = block.lines.filter(
+          (line) =>
+            !kept.some(
+              (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+            ),
+        );
+        if (lines.length) await eraseFromBare(context, page, block, lines, input, set);
       }
       for (const block of page.blocks) if (block.isNew && block.background !== page.background) {
         context.fillStyle = block.background;

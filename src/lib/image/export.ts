@@ -82,7 +82,12 @@ export function metricsOf(context: CanvasRenderingContext2D, font: string) {
   };
 }
 
-export function drawText(context: CanvasRenderingContext2D, block: TextBlock, set: Awaited<ReturnType<typeof setText>>): void {
+export function drawText(
+  context: CanvasRenderingContext2D,
+  block: TextBlock,
+  set: Awaited<ReturnType<typeof setText>>,
+  fonts: DocumentFont[] = [],
+): void {
   context.textBaseline = "alphabetic";
   context.fontKerning = "normal";
   const fill = (bar: ReturnType<typeof barsOf>[number]) => {
@@ -98,7 +103,14 @@ export function drawText(context: CanvasRenderingContext2D, block: TextBlock, se
       context.save();
       context.font =
         line.mark && (line.mark.bold !== undefined || line.mark.italic !== undefined)
-          ? canvasFont(resolveFont({ ...block, bold: line.mark.bold ?? block.bold, italic: line.mark.italic ?? block.italic }, piece.text, []), 100)
+          ? canvasFont(
+              resolveFont(
+                { ...block, bold: line.mark.bold ?? block.bold, italic: line.mark.italic ?? block.italic },
+                piece.text,
+                fonts,
+              ),
+              100,
+            )
           : set.font;
       context.translate(piece.x, line.baseline);
       context.scale(size / 100, size / 100);
@@ -320,7 +332,7 @@ export async function renderPicture(
     const size = Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
     // A line that was painted out in the page's own words stays as it was printed.
     if (block.ocr && !block.edited && !block.isNew && set?.layout.took?.length && block.lines?.length && set.layout.lines.length === 0) continue;
-    drawText(context, block, set ?? (await setText(context, size === block.fontSize ? block : { ...block, fontSize: size }, printed, input)));
+    drawText(context, block, set ?? (await setText(context, size === block.fontSize ? block : { ...block, fontSize: size }, printed, input)), input.fonts ?? []);
   }
 
   const blob = await new Promise<Blob | null>((resolve) =>
