@@ -4,6 +4,7 @@ import {
   jsonError,
   readJson,
 } from "@/lib/server/http";
+import { allowModelCalls } from "@/lib/server/rate-limit";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -12,6 +13,15 @@ export const maxDuration = 60;
 const MAX_BLOCKS = 650;
 
 export async function POST(request: Request) {
+  // Another site's page shouldn't be able to spend this site's model credit.
+  // Asking for JSON stops it in any browser, as that needs a CORS permission
+  // this route never gives; newer browsers also say where a request comes from.
+  const from = request.headers.get("sec-fetch-site");
+  const json = request.headers.get("content-type")?.startsWith("application/json");
+  if (!json || (from && from !== "same-origin" && from !== "none")) {
+    return jsonError("Unfold only takes AI requests from its own pages.", 403);
+  }
+
   const parsed = askRequestSchema.safeParse(await readJson(request));
   if (!parsed.success) {
     return jsonError("That request was missing instructions or editable text.", 400);
@@ -40,7 +50,12 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await askUnfold({ instruction, scope, blocks });
+    const result = await askUnfold({
+      instruction,
+      scope,
+      blocks,
+      mayCallModel: (calls) => allowModelCalls(request, calls),
+    });
     return Response.json(result);
   } catch (error) {
     console.error("[unfold] AI edit failed", error);

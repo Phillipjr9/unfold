@@ -5,7 +5,7 @@
 export type ToolId =
   | "editimage" | "merge" | "split" | "extract" | "remove" | "rearrange" | "rotate"
   | "resize" | "compress" | "pagenumbers" | "watermark" | "removewatermark"
-  | "protect" | "annotate" | "addimage" | "table" | "esign" | "fillform"
+  | "flatten" | "annotate" | "addimage" | "table" | "esign" | "fillform"
   | "ocr" | "pdf2word" | "pdf2txt" | "pdf2md" | "pdf2csv" | "pdf2ppt"
   | "pdf2jpg" | "pdf2png" | "word2pdf" | "ppt2pdf" | "excel2pdf"
   | "jpg2pdf" | "png2pdf" | "share";
@@ -38,7 +38,7 @@ export const TOOLS: ToolDef[] = [
   { id: "rotate", title: "Rotate PDF", blurb: "Turn a PDF, JPG, or PNG.", category: "Organize", icon: "rotate.webp" },
   { id: "resize", title: "Resize Pages", blurb: "Change page size to A4 or Letter.", category: "Organize", icon: "ruler.webp" },
   { id: "compress", title: "Compress PDF", blurb: "Re-render pages at a smaller size.", category: "Optimize", icon: "clamp.webp" },
-  { id: "protect", title: "Protect PDF", blurb: "Flatten pages so text can’t be selected.", category: "Optimize", icon: "lock.webp" },
+  { id: "flatten", title: "Flatten PDF", blurb: "Turn pages into pictures so text can’t be selected.", category: "Optimize", icon: "picture.webp" },
   { id: "pagenumbers", title: "Add Page Numbers", blurb: "Stamp numbers on every page.", category: "Annotate", icon: "numbers.webp" },
   { id: "watermark", title: "Add Watermark", blurb: "Stamp text across a PDF, JPG, or PNG.", category: "Annotate", icon: "droplet.webp" },
   { id: "removewatermark", title: "Remove Watermark", blurb: "Cover common watermark areas.", category: "Annotate", icon: "sponge.webp" },

@@ -5,8 +5,9 @@
  */
 import { unicodeOfGlyphName } from "./encoding";
 import { familyNameOf, styleOfName } from "./library";
+import { LIGATURES, ligatureOf } from "./ligatures";
 import { remapFont, unicodeGlyphs } from "./sfnt";
-import { standInScale } from "./standin";
+import { lookalikeFor, standInScales, twinOf } from "./standin";
 
 export type StandardFontName = "Helvetica" | "Times" | "Courier";
 
@@ -24,9 +25,17 @@ export type DocumentFont = {
   bytes: Uint8Array | null;
   /** Code points the copy can draw. */
   chars: Set<number>;
+  /** Letters the PDF showed joined, as "fi" often is. */
+  ligatures?: string[];
   cssName: string;
   /** Scales letters borrowed from another font to the height of this one's. */
   standScale?: number;
+  /** The same for capitals and figures, where they need another. */
+  capScale?: number;
+  /** The library family shaped most like this one, for a font not known by name. */
+  lookalike?: string;
+  /** The library family that is this very font, with every letter the same width. */
+  twin?: string;
 };
 
 type PdfFontObject = {
@@ -61,6 +70,8 @@ type Draft = {
   glyphs: Map<number, number>;
   /** Character codes pages showed, and the letters they stood for. */
   codes: Map<number, number>;
+  /** Letters shown joined, and the private code point of that glyph. */
+  ligatures: Map<string, number>;
   spaceWidth?: number;
 };
 
@@ -116,9 +127,13 @@ export class FontCollector {
   constructor(private carried: Set<string> | null = null) {}
 
   /** Read the fonts a page uses. Call once per page, before `keyFor`. */
-  async addPage(pdfPage: unknown, ops: { setFont: number; showText: number }): Promise<void> {
+  async addPage(
+    pdfPage: unknown,
+    ops: { setFont: number; showText: number },
+    operators?: { fnArray: number[]; argsArray: unknown[][] },
+  ): Promise<void> {
     const page = pdfPage as PdfPageWithFonts;
-    const list = await page.getOperatorList();
+    const list = operators ?? (await page.getOperatorList());
     const used = new Map<string, Glyph[]>();
     let current = "";
     for (let i = 0; i < list.fnArray.length; i += 1) {
@@ -140,6 +155,8 @@ export class FontCollector {
       }
       for (const glyph of glyphs) {
         if (!glyph || typeof glyph !== "object" || !glyph.unicode || !glyph.fontChar) continue;
+        const joined = ligatureOf(glyph.unicode);
+        if (joined) draft.ligatures.set(joined, glyph.fontChar.codePointAt(0)!);
         const [unicode, extra] = [...glyph.unicode];
         if (unicode === undefined || extra !== undefined) continue; // ligatures have no single letter
         const code = unicode.codePointAt(0)!;
@@ -157,7 +174,7 @@ export class FontCollector {
       const key = n === 1 ? name : `${name}#${n}`;
       const existing = this.drafts.get(key);
       if (!existing) {
-        const draft: Draft = { key, object, glyphs: new Map(), codes: new Map() };
+        const draft: Draft = { key, object, glyphs: new Map(), codes: new Map(), ligatures: new Map() };
         this.drafts.set(key, draft);
         return draft;
       }
@@ -219,7 +236,13 @@ export class FontCollector {
           } catch {
             // A font file we can't read; the letters pages showed still work.
           }
-          copy = remapFont(object.data, new Map([...namedLetters(draft), ...draft.glyphs]), draft.spaceWidth, named);
+          // A ligature is reached by the code point Unicode gives it as one character.
+          const joined = LIGATURES.flatMap(([letters, form]): Array<[number, number]> => {
+            const glyph = draft.ligatures.get(letters);
+            return glyph === undefined ? [] : [[form, glyph]];
+          });
+          const letters = new Map([...namedLetters(draft), ...draft.glyphs, ...joined]);
+          copy = remapFont(object.data, letters, draft.spaceWidth, named);
         } catch {
           copy = null; // an unusual font; the library stands in for it
         }
@@ -236,6 +259,7 @@ export class FontCollector {
         standard: copy === null && missing ? (standard ?? null) : null,
         bytes: copy?.bytes ?? null,
         chars: new Set(copy?.chars),
+        ligatures: draft.ligatures.size ? [...draft.ligatures.keys()] : undefined,
         cssName: `UFD ${cssCounter}`,
       };
     });
@@ -246,7 +270,7 @@ const registered = new Map<string, FontFace>();
 
 /** Make a document's fonts available to the page. */
 export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<DocumentFont[]> {
-  return Promise.all(
+  const ready = await Promise.all(
     fonts.map(async (font) => {
       if (!font.bytes) return font;
       try {
@@ -257,13 +281,25 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
         await face.load();
         document.fonts.add(face);
         registered.set(font.cssName, face);
-        return { ...font, standScale: await standInScale(font) };
+        return font;
       } catch {
         // The browser refused the file.
         return { ...font, embedded: false, bytes: null, chars: new Set<number>() };
       }
     }),
   );
+  // One at a time: each comparison draws many letters.
+  const matched: DocumentFont[] = [];
+  for (const font of ready) {
+    if (!font.bytes) {
+      matched.push(font);
+      continue;
+    }
+    const lookalike = await lookalikeFor(font).catch(() => undefined);
+    const twin = await twinOf(font).catch(() => undefined);
+    matched.push({ ...font, lookalike, twin, ...(await standInScales({ ...font, lookalike })) });
+  }
+  return matched;
 }
 
 /**
@@ -273,8 +309,9 @@ export async function registerDocumentFonts(fonts: DocumentFont[]): Promise<Docu
 export async function restandFonts(fonts: DocumentFont[]): Promise<DocumentFont[] | null> {
   const next = await Promise.all(
     fonts.map(async (font) => {
-      const standScale = font.bytes ? await standInScale(font) : font.standScale;
-      return standScale === font.standScale ? font : { ...font, standScale };
+      if (!font.bytes) return font;
+      const { standScale, capScale } = await standInScales(font);
+      return standScale === font.standScale && capScale === font.capScale ? font : { ...font, standScale, capScale };
     }),
   );
   return next.some((font, index) => font !== fonts[index]) ? next : null;

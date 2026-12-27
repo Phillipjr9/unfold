@@ -30,11 +30,19 @@ export type BlockStyle = {
   docFont?: string;
   /** Extra space between letters, in em, when the original was tracked. */
   letterSpacing?: number;
+  /**
+   * Library families found plausible for this picture text when it was read,
+   * best first, the block's own face included. At paint time each is laid over
+   * the printed words again, and the one that fits is the one new words use.
+   */
+  candidates?: string[];
   bold: boolean;
   italic: boolean;
   color: string;
   align: BlockAlign;
   lineHeight: number;
+  /** The width of the printed words, for a block read from a picture. */
+  width?: number;
 };
 
 export type TextBlock = BlockStyle & {
@@ -53,12 +61,32 @@ export type TextBlock = BlockStyle & {
   original: BlockStyle | null;
   /** The text was read from a picture, so changing it repaints the picture. */
   ocr?: boolean;
+  /** A block read from a picture: where its printed words were, line by line, whenever the block's own box has moved from there. */
+  printed?: TextLine[];
+  /** The size chosen when a picture's words were given another font. */
+  autoSize?: number;
   /** How far a line read from a picture is tilted, in degrees clockwise. */
   angle?: number;
+  /** A paragraph printed flush on both sides, so changed lines are set that way. */
+  justified?: boolean;
+  /** Where the column the text wraps in ends, when it is wider than what was printed. */
+  column?: number;
+  /** A PDF's text set with kerning, which the PDF's own copy of the font has lost. */
+  kerned?: boolean;
+  /** The size the text is set at where it was shrunk to stay in its place, when that is smaller than `fontSize`. */
+  fittedSize?: number;
+  /** How large the letters are drawn, where that is not `fontSize`; only set while a page is laid out. */
+  displaySize?: number;
+  /** Where a frame or a panel's edge stops longer words; only set while a picture is laid out. */
+  limit?: { left: number; right: number };
+  /** A block read from a picture whose new words are set afresh in their place, over all of what was printed there. */
+  reset?: boolean;
   /**
    * The text as printed, line by line, for placing selectable text on export.
    */
   lines?: TextLine[];
+  /** Words of a picture's own text set as they were printed, where the page has moved since: where the block was printed. */
+  asPrinted?: { x: number; y: number; width: number; height: number };
 };
 
 export type TextLine = {
@@ -70,16 +98,38 @@ export type TextLine = {
   /** For a line read from a picture: the bounds of its ink, */
   top?: number;
   height?: number;
-  /** where each word's ink is, so unchanged words can keep their own pixels, */
-  words?: Array<{ text: string; x: number; width: number }>;
+  /** where each word's ink is, so unchanged words can keep their own pixels, and a word set apart is known, */
+  words?: Array<{ text: string; x: number; width: number; style?: { bold?: boolean; italic?: boolean } }>;
   /** and where a row of dot leaders beside it starts and ends. */
   leader?: [number, number];
+  /** For a PDF line that starts with a bullet set apart: where its words start. */
+  lead?: number;
+  /** For a PDF line: its underlines and highlights, */
+  rules?: TextRule[];
+  /** and its words that are a colour of their own, by position in the line. */
+  tints?: Array<{ word: number; color: string }>;
+};
+
+/**
+ * A bar or a fill along a printed line, from one x to another. `top` and
+ * `bottom` are measured down from the baseline, in ems.
+ */
+export type TextRule = {
+  from: number;
+  to: number;
+  top: number;
+  bottom: number;
+  color: string;
+  /** An underline that was broken where descenders cross it. */
+  skips?: boolean;
 };
 
 export type PageState = {
   id: string;
   /** Zero-based page index in the original PDF. `null` means a blank page created in Unfold. */
   sourcePageIndex: number | null;
+  /** A page of a PDF that is a picture of its words: drawn again where anything on it changes, as a picture is. */
+  pictured?: boolean;
   width: number;
   height: number;
   background: string;

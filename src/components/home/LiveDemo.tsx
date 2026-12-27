@@ -3,6 +3,7 @@
 import {
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
@@ -11,7 +12,7 @@ import { AiAvatar } from "@/components/AiAvatar";
 import { Icon } from "@/components/Icon";
 import { localAsk } from "@/lib/ai/local";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
-import { cn, getFontStack } from "@/lib/format";
+import { cn, getFontLabel, getFontStack } from "@/lib/format";
 import type { BlockStyle } from "@/lib/types";
 import { diffWords } from "./wordDiff";
 
@@ -24,7 +25,7 @@ type Version = { id: number; label: string; text: string; style: DemoStyle };
 const ORIGINAL: Version = {
   id: 0,
   label: "Original",
-  text: "We think the new onboarding is able to ship on Friday. It is important to note that there are a few pretty small rough edges, but they don't block the launch. Due to the fact that real feedback beats private polish, we would like to release it to approximately 240 teams so they recieve it prior to October.",
+  text: "We think the new onboarding is able to ship on Friday. It's important to note that we've all been really looking forward to this one for quite a while now. Due to the fact that real feedback beats private polish, we would like to release it to approximately 240 teams so they recieve it prior to October.",
   style: {},
 };
 
@@ -34,10 +35,57 @@ const ACTIONS = [
   { label: "Set in Georgia", instruction: "Use Georgia font" },
 ];
 
-const GREETING =
-  "Pick an edit, or type your own. I only change the selected paragraph.";
+function ask(instruction: string, version: Version) {
+  return localAsk(
+    instruction,
+    [{ id: "demo", text: version.text, fontSize: version.style.fontSize ?? 11 }],
+    "selection",
+  );
+}
+
+// The demo opens mid-edit, showing what "Shorten" does to the paragraph.
+const FIRST_EDIT: Version = {
+  id: 1,
+  label: "Shorten",
+  text:
+    ask(ACTIONS.find((action) => action.label === "Shorten")!.instruction, ORIGINAL).edits[0]
+      ?.text ?? ORIGINAL.text,
+  style: {},
+};
 
 const MAX_VERSIONS = 12;
+
+const countWords = (value: string) => value.match(/[^\s•]+/g)?.length ?? 0;
+
+/** What the last edit did, in the order it happened. */
+function stepsFor(before: Version, after: Version): Array<[string, string]> {
+  const { fontName, fontFamily, fontSize = 11 } = after.style;
+  const face = [
+    fontName || (fontFamily ? getFontLabel(fontFamily) : "Times New Roman"),
+    `${fontSize} pt`,
+    after.style.bold ? "bold" : "",
+    after.style.italic ? "italic" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const restyled = JSON.stringify(before.style) !== JSON.stringify(after.style);
+  const from = countWords(before.text);
+  const to = countWords(after.text);
+  const length =
+    from === to
+      ? "Same length"
+      : `${from} words, ${to < from ? "down" : "up"} to ${to}`;
+
+  return [
+    after.label === "Typed edit"
+      ? ["You typed it", "No AI involved"]
+      : ["Read the paragraph", `${from} words`],
+    [restyled ? "Changed the type" : "Kept the font", face],
+    after.text === before.text
+      ? ["Left the words alone", "Only the style changed"]
+      : [after.text.startsWith("•") ? "Made a bullet list" : "Rewrote it in place", length],
+  ];
+}
 
 /** Underline the planted typo so it reads as part of the demo. */
 function withSpellcheck(value: string): ReactNode {
@@ -56,13 +104,15 @@ function withSpellcheck(value: string): ReactNode {
 }
 
 export function LiveDemo() {
-  const [versions, setVersions] = useState<Version[]>([ORIGINAL]);
-  const [index, setIndex] = useState(0);
-  const [reply, setReply] = useState(GREETING);
+  const [versions, setVersions] = useState<Version[]>([ORIGINAL, FIRST_EDIT]);
+  const [index, setIndex] = useState(1);
+  const [kept, setKept] = useState<ReadonlySet<number>>(new Set());
+  // Quiet notes are for screen readers; the steps already show what happened.
+  const [note, setNote] = useState({ text: "", quiet: true });
   const [prompt, setPrompt] = useState("");
   const [showChanges, setShowChanges] = useState(true);
   const [draft, setDraft] = useState<string | null>(null);
-  const nextId = useRef(1);
+  const nextId = useRef(2);
   const discardDraft = useRef(false);
   const selectionRef = useRef<HTMLDivElement>(null);
 
@@ -73,9 +123,10 @@ export function LiveDemo() {
     );
   };
 
+  const untouched = versions.length === 1;
   const current = versions[index];
   const previous = index > 0 ? versions[index - 1] : null;
-  const untouched = versions.length === 1;
+  const pending = previous !== null && !kept.has(current.id);
 
   const commit = (version: Omit<Version, "id">) => {
     const id = nextId.current;
@@ -90,11 +141,7 @@ export function LiveDemo() {
   };
 
   const run = (instruction: string, label: string) => {
-    const result = localAsk(
-      instruction,
-      [{ id: "demo", text: current.text, fontSize: current.style.fontSize ?? 11 }],
-      "selection",
-    );
+    const result = ask(instruction, current);
     const edit = result.edits[0];
     const text = edit?.text ?? current.text;
     const style: DemoStyle = { ...current.style, ...(edit?.style as DemoStyle) };
@@ -104,12 +151,16 @@ export function LiveDemo() {
 
     if (changed) {
       commit({ label, text, style });
-      setReply(result.message);
+      setNote({ text: result.message, quiet: true });
       revealParagraph();
     } else {
-      setReply(
-        edit ? "The paragraph already looks like that." : result.message,
-      );
+      setNote({
+        text:
+          edit || result.message.startsWith("No changes")
+            ? "The paragraph already looks like that."
+            : "This demo runs a small built-in engine that can’t do that one. Try a button below, or open your own file.",
+        quiet: false,
+      });
     }
   };
 
@@ -134,7 +185,7 @@ export function LiveDemo() {
     setDraft(null);
     if (discardDraft.current || draft === current.text) return;
     commit({ label: "Typed edit", text: draft, style: current.style });
-    setReply("Typed straight onto the page, just like in the editor.");
+    setNote({ text: "Typed straight onto the page.", quiet: true });
   };
 
   const onDraftKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -149,7 +200,7 @@ export function LiveDemo() {
   const reset = () => {
     setVersions([ORIGINAL]);
     setIndex(0);
-    setReply(GREETING);
+    setNote({ text: "", quiet: true });
     setDraft(null);
   };
 
@@ -168,7 +219,7 @@ export function LiveDemo() {
     "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs text-paper/75 transition-colors hover:bg-white/10 hover:text-paper disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent";
 
   return (
-    <div className="rounded-[26px] border border-ink/20 bg-ink p-2 text-left text-paper shadow-[0_50px_90px_-40px_rgba(22,33,28,0.75)] sm:p-2.5">
+    <div className="rounded-[26px] border border-white/12 bg-white/[0.04] p-2 text-left text-paper shadow-[0_60px_120px_-50px_rgba(0,0,0,0.9)] sm:p-2.5">
       {/* Window bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-2 pb-2 pt-0.5 sm:px-3">
         <div className="flex min-w-0 items-center gap-3">
@@ -235,9 +286,9 @@ export function LiveDemo() {
         </div>
       </div>
 
-      <div className="grid gap-2 lg:grid-cols-[272px_minmax(0,1fr)_168px]">
+      <div className="grid gap-2 lg:grid-cols-[minmax(0,1fr)_320px]">
         {/* Page */}
-        <div className="dot-grid flex items-start justify-center rounded-[18px] bg-paper-2 px-3 py-5 text-ink sm:px-8 sm:py-8 lg:order-2">
+        <div className="flex min-w-0 items-start justify-center rounded-[18px] bg-night-3 px-3 py-5 text-ink sm:px-8 sm:py-8">
           <div
             className="document-shadow w-full max-w-[520px] rounded-[3px] bg-[#fffdf8] px-5 py-6 sm:px-10 sm:py-9"
             style={{ fontFamily: '"Times New Roman", Times, serif' }}
@@ -292,7 +343,7 @@ export function LiveDemo() {
                 >
                   {!current.text.trim() ? (
                     <span className="italic text-soft">(paragraph cleared)</span>
-                  ) : showChanges && previous ? (
+                  ) : showChanges && pending ? (
                     diffWords(previous.text, current.text).map((part, i) => {
                       if (part.type === "same") {
                         return <span key={i}>{withSpellcheck(part.value)}</span>;
@@ -356,52 +407,110 @@ export function LiveDemo() {
           </div>
         </div>
 
-        {/* Ask panel */}
-        <div className="flex flex-col rounded-[18px] bg-white/[0.05] p-4 lg:order-1">
+        {/* Unfold AI */}
+        <div className="flex min-w-0 flex-col gap-3 rounded-[18px] bg-white/[0.05] p-4">
           <div className="flex items-center gap-2.5">
-            <AiAvatar size={34} />
+            <AiAvatar size={36} />
             <div>
-              <p className="text-sm font-semibold">Ask Unfold</p>
-              <p className="flex items-center gap-1.5 text-[11px] text-paper/55">
+              <p className="text-sm font-semibold">Unfold AI</p>
+              <p className="flex items-center gap-1.5 text-[11.5px] text-paper/55">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#7fd99a]" aria-hidden="true" />
-                Built-in engine · paragraph selected
+                Working on the selected paragraph
               </p>
             </div>
           </div>
 
+          {previous ? (
+            <>
+              <ol className="space-y-1.5">
+                {stepsFor(previous, current).map(([title, detail], step) => (
+                  <li
+                    key={`${current.id}-${step}`}
+                    style={{ "--delay": `${0.1 + step * 0.22}s` } as CSSProperties}
+                    className="hp-step flex items-start gap-2.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2"
+                  >
+                    <Icon name="check.webp" size={17} className="mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="block text-[13px] font-medium">{title}</span>
+                      <span className="block truncate text-[11.5px] text-paper/55">{detail}</span>
+                    </span>
+                  </li>
+                ))}
+              </ol>
+              {pending ? (
+                <div className="grid grid-cols-2 gap-2 text-[12.5px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKept(new Set(kept).add(current.id));
+                      setNote({ text: "Change kept.", quiet: true });
+                    }}
+                    className="cursor-pointer rounded-xl bg-butter py-2 text-ink transition-[filter] hover:brightness-110"
+                  >
+                    Keep
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      // Rejecting drops the proposal from the history
+                      // altogether — the paragraph goes back to how it was.
+                      setVersions(versions.slice(0, index));
+                      setIndex(index - 1);
+                      setNote({
+                        text: "Proposal rejected — nothing changed.",
+                        quiet: true,
+                      });
+                    }}
+                    className="cursor-pointer rounded-xl border border-white/15 py-2 text-paper/85 transition-colors hover:border-white/40"
+                  >
+                    Reject
+                  </button>
+                </div>
+              ) : (
+                <p className="rounded-xl bg-white/[0.05] py-2 text-center text-[12.5px] text-paper/65">
+                  Kept. Ask for something else.
+                </p>
+              )}
+            </>
+          ) : (
+            <p className="rounded-xl border border-dashed border-white/15 px-3 py-3 text-[12.5px] leading-[1.6] text-paper/70">
+              Pick an edit or type your own. I only change the selected paragraph.
+            </p>
+          )}
+
           <p
             aria-live="polite"
-            className="mt-4 min-h-[68px] rounded-2xl rounded-tl-md bg-white/[0.08] px-3.5 py-3 text-[12.5px] leading-[1.6] text-paper/85"
             data-testid="demo-reply"
+            className={cn(
+              "rounded-xl bg-white/[0.08] px-3 py-2.5 text-[12.5px] leading-[1.6] text-paper/85",
+              (note.quiet || !note.text) && "sr-only",
+            )}
           >
-            {reply}
+            {note.text}
           </p>
 
-          <div className="mt-3 grid grid-cols-2 gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             {ACTIONS.map((action) => (
               <button
                 key={action.label}
                 type="button"
                 title={action.instruction}
                 onClick={() => run(action.instruction, action.label)}
-                className={cn(
-                  "cursor-pointer rounded-xl border border-white/12 px-2.5 py-2 text-left text-xs font-medium text-paper/85 transition-colors hover:border-butter hover:bg-butter hover:text-ink",
-                  untouched && action.label === "Shorten" && "hp-pulse border-butter/70",
-                )}
+                className="cursor-pointer rounded-full border border-white/12 px-3 py-1.5 text-xs font-medium text-paper/80 transition-colors hover:border-butter hover:bg-butter hover:text-ink"
               >
                 {action.label}
               </button>
             ))}
           </div>
 
-          <form onSubmit={submit} className="mt-3 flex items-center gap-2 rounded-2xl border border-white/15 bg-black/20 py-1.5 pl-3.5 pr-1.5 focus-within:border-butter/70">
+          <form onSubmit={submit} className="flex items-center gap-2 rounded-2xl border border-white/15 bg-black/20 py-1.5 pl-3.5 pr-1.5 focus-within:border-butter/70">
             <input
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               placeholder="Or type: make it bold"
               aria-label="Tell Unfold how to change the paragraph"
               maxLength={200}
-              className="min-w-0 flex-1 bg-transparent text-[13px] text-paper outline-none placeholder:text-paper/40"
+              className="min-w-0 flex-1 bg-transparent text-[13px] text-paper outline-none placeholder:text-paper/45"
             />
             <button
               type="submit"
@@ -413,53 +522,46 @@ export function LiveDemo() {
             </button>
           </form>
 
-          <p className="mt-auto pt-3 text-[11px] leading-[1.6] text-paper/45">
-            This runs in your browser. Nothing you type here is sent anywhere.
+          <p className="mt-auto text-[11px] leading-[1.6] text-paper/45">
+            This demo runs in your browser. Nothing you type here is sent anywhere.
           </p>
         </div>
+      </div>
 
-        {/* History */}
-        <div className="min-w-0 rounded-[18px] bg-white/[0.05] p-3 lg:order-3">
-          <p className="px-1 font-mono text-[9.5px] uppercase tracking-[0.2em] text-paper/45">
-            History
-          </p>
-          <ol className="no-scrollbar mt-2 flex gap-1.5 overflow-x-auto lg:max-h-[440px] lg:flex-col lg:overflow-y-auto">
-            {versions.map((version, i) => (
-              <li key={version.id} className="flex-none">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIndex(i);
-                    setReply(`Showing “${version.label}”.`);
-                    revealParagraph();
-                  }}
-                  aria-current={i === index ? "step" : undefined}
+      {/* History */}
+      <div className="mt-2 flex items-center gap-2 rounded-[14px] bg-white/[0.05] px-3 py-1.5">
+        <p className="flex-none font-mono text-[9.5px] uppercase tracking-[0.2em] text-paper/45">
+          History
+        </p>
+        <ol className="no-scrollbar flex min-w-0 gap-1.5 overflow-x-auto p-0.5">
+          {versions.map((version, i) => (
+            <li key={version.id} className="flex-none">
+              <button
+                type="button"
+                onClick={() => {
+                  setIndex(i);
+                  setNote({ text: `Showing “${version.label}”.`, quiet: true });
+                  revealParagraph();
+                }}
+                aria-current={i === index ? "step" : undefined}
+                className={cn(
+                  "flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors",
+                  i === index ? "bg-paper text-ink" : "text-paper/65 hover:bg-white/10",
+                  i > index && "opacity-50",
+                )}
+              >
+                <span
+                  aria-hidden="true"
                   className={cn(
-                    "flex w-full cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left text-[11.5px] transition-colors lg:whitespace-normal",
-                    i === index
-                      ? "bg-paper text-ink"
-                      : "text-paper/65 hover:bg-white/10",
-                    i > index && "opacity-50",
+                    "h-1.5 w-1.5 flex-none rounded-full",
+                    i === index ? "bg-flame" : "bg-paper/30",
                   )}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "h-1.5 w-1.5 flex-none rounded-full",
-                      i === index ? "bg-flame" : "bg-paper/30",
-                    )}
-                  />
-                  {version.label}
-                </button>
-              </li>
-            ))}
-          </ol>
-          {untouched ? (
-            <p className="mt-2 hidden px-1 text-[11px] leading-[1.6] text-paper/40 lg:block">
-              Every edit lands here. Click any step to go back.
-            </p>
-          ) : null}
-        </div>
+                />
+                {version.label}
+              </button>
+            </li>
+          ))}
+        </ol>
       </div>
     </div>
   );

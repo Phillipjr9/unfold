@@ -5,6 +5,20 @@ import type {
   AiScope,
   BlockStyle,
 } from "@/lib/types";
+import {
+  limitToSentences,
+  limitToWords,
+  missingNumbers,
+  parseAiConstraints,
+} from "./constraints";
+import {
+  applyDateActionToText,
+  findDateTokens,
+  formatDateLong,
+  inferNumericOrder,
+  latestFullDate,
+  parseDateInstruction,
+} from "./dates";
 
 type LocalResult = { edits: AiEdit[]; message: string };
 type TextMap = [RegExp, string];
@@ -267,6 +281,10 @@ function polishSegment(segment: string): string {
   if (!text) return "";
   text = text.replace(/\s+([,.;:!?])/g, "$1");
   text = text.replace(/([,;])(?=[A-Za-zÀ-ÿ])/g, "$1 ");
+  // A missing space after a full stop, before the next sentence's capital.
+  text = text.replace(/([.!?])([A-ZÀ-Þ])/g, "$1 $2");
+  // The same word typed twice in a row is almost always a slip of the fingers.
+  text = text.replace(/\b([A-Za-zÀ-ÿ']+)([ \t]+)\1\b/gi, "$1");
   text = text.replace(/\bi\b/g, "I");
   text = text.replace(
     /\b(it|that|he|she|this)\s+dont\b/gi,
@@ -288,10 +306,13 @@ function polishSegment(segment: string): string {
 function mapLines(text: string, transform: (content: string, line: string) => string): string {
   return text
     .split("\n")
-    .map((line) => {
+    .map((line, index, lines) => {
       const prefix = BULLET_PREFIX.exec(line)?.[1] ?? "";
       const content = prefix ? line.slice(prefix.length) : line;
-      return prefix + transform(content, line);
+      const result = transform(content, line);
+      // A line that carries on from the one before keeps its small letter.
+      const carriesOn = index > 0 && !prefix && /^\p{Ll}/u.test(content) && !/[.!?]["')\]]*\s*$/.test(lines[index - 1]);
+      return prefix + (carriesOn ? result.charAt(0).toLowerCase() + result.slice(1) : result);
     })
     .join("\n");
 }
@@ -325,7 +346,11 @@ function wordsIn(text: string): string[] {
   );
 }
 
-function summarizeSegment(segment: string, ratio: number): string | null {
+function summarizeSegment(
+  segment: string,
+  ratio: number,
+  preserve: { numbers: boolean; names: boolean } = { numbers: false, names: false },
+): string | null {
   if (BULLET_PREFIX.test(segment.trim())) return null;
   const sentences = splitSentences(segment);
   if (sentences.length < 2) return null;
@@ -345,12 +370,20 @@ function summarizeSegment(segment: string, ratio: number): string | null {
     score = words.length ? score / Math.sqrt(words.length) : 0;
     if (index === 0) score += 3;
     if (index === sentences.length - 1) score += 1.2;
-    if (/\d/.test(sentence)) score += 1;
+    if (/\d/.test(sentence)) score += preserve.numbers ? 4 : 1;
+    if (preserve.names && properNamesIn(sentence).length > 0) score += 2;
     if (words.length < 4) score -= 2;
     return { sentence, score, index };
   });
 
   const chosen = new Set<number>([0]);
+  // Sentences carrying numbers the person asked to keep go in first, even if
+  // that takes the summary a little past its target length.
+  if (preserve.numbers) {
+    sentences.forEach((sentence, index) => {
+      if (/\d/.test(sentence)) chosen.add(index);
+    });
+  }
   const rest = scored
     .slice(1)
     .sort((a, b) => b.score - a.score || a.index - b.index);
@@ -384,7 +417,11 @@ function confidentText(text: string): string {
   return polishText(value);
 }
 
-function tightenText(text: string, ratio: number): string {
+function tightenText(
+  text: string,
+  ratio: number,
+  preserve: { numbers: boolean; names: boolean } = { numbers: false, names: false },
+): string {
   return mapLines(text, (content) => {
     let value = polishSegment(content);
     value = applyMaps(value, CONCISE_MAPS);
@@ -393,7 +430,7 @@ function tightenText(text: string, ratio: number): string {
       "",
     );
     value = polishSegment(value);
-    const summary = summarizeSegment(value, ratio);
+    const summary = summarizeSegment(value, ratio, preserve);
     if (summary) value = polishSegment(summary);
     value = value.replace(/\s{2,}/g, " ").trim();
     return value;
@@ -427,14 +464,101 @@ function simplifyText(text: string): string {
   });
 }
 
-function bulletize(text: string, minimumSentences: number): string | null {
+function bulletize(
+  text: string,
+  minimumSentences: number,
+  numbered = false,
+): string | null {
   const sentences = splitSentences(text);
   if (sentences.length < minimumSentences) return null;
   const items = sentences
     .map((sentence) => sentence.replace(/^[•▪◦‣·●○]\s*/, "").trim())
     .filter(Boolean);
   if (items.length < minimumSentences) return null;
-  return items.map((item) => `• ${item}`).join("\n");
+  return items
+    .map((item, index) => (numbered ? `${index + 1}. ${item}` : `• ${item}`))
+    .join("\n");
+}
+
+const SMALL_WORDS = new Set(
+  "a an and as at but by for from in into nor of on or so the to up via with yet".split(" "),
+);
+
+function titleCaseWord(word: string): string {
+  // Every word capitalised — the behaviour people mean by “title case” —
+  // while all-caps acronyms keep their caps.
+  if (/^[A-Z][A-Z0-9&]*$/.test(word) && word.length > 1) return word;
+  return word
+    .split("-")
+    .map((part) => {
+      if (!part || !/[A-Za-zÀ-ÿ]/.test(part)) return part;
+      const lower = part.toLowerCase();
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join("-");
+}
+
+function titleCaseText(text: string): string {
+  return text
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => titleCaseWord(word))
+    .join(" ");
+}
+
+/** Join list lines back into running prose. */
+function paragraphize(text: string): string {
+  const joined = text
+    .split("\n")
+    .map((line) => {
+      const prefix = BULLET_PREFIX.exec(line)?.[1] ?? "";
+      return (prefix ? line.slice(prefix.length) : line).trim();
+    })
+    .filter(Boolean)
+    .join(" ");
+  return polishSegment(joined);
+}
+
+/**
+ * Capitalised names sitting mid-sentence — the words a faithful rewrite must
+ * not lose. Sentence-opening words are left out wherever they appear.
+ */
+function properNamesIn(text: string): string[] {
+  const names: string[] = [];
+  const pattern = /[A-Z][a-zÀ-ÿ]+(?:\s+[A-Z][a-zÀ-ÿ]+)*/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const before = text.slice(0, match.index).trimEnd();
+    if (before === "" || /[.!?]$/.test(before)) continue;
+    names.push(match[0].toLowerCase());
+  }
+  return names;
+}
+
+/**
+ * A headline drawn from the text itself: the opening clause of the first
+ * substantial sentence, in title case, trimmed to headline length.
+ */
+function makeHeadline(text: string): string | null {
+  const sentences = splitSentences(text).map((sentence) =>
+    sentence.replace(BULLET_PREFIX, "").trim(),
+  );
+  const source =
+    sentences.find((sentence) => (sentence.match(/\S+/g) ?? []).length >= 4) ??
+    sentences[0];
+  if (!source) return null;
+  let clause = source.split(/[:;]/)[0].replace(/[.!?]+$/, "").trim();
+  const comma = clause.indexOf(",");
+  if (comma > 12) clause = clause.slice(0, comma).trim();
+  const words = clause.split(/\s+/).filter(Boolean);
+  while (
+    words.length > 3 &&
+    SMALL_WORDS.has(words[words.length - 1].toLowerCase().replace(/[^a-z]/gi, ""))
+  ) {
+    words.pop();
+  }
+  const headline = titleCaseText(words.slice(0, 10).join(" ")).replace(/[.!?,;:]+$/, "");
+  return headline.length >= 3 ? headline : null;
 }
 
 function pickTitleBlock(blocks: AiBlockInput[]): AiBlockInput | null {
@@ -553,11 +677,78 @@ function parseStyleInstruction(
     if (Number.isFinite(size)) style.fontSize = Math.min(200, Math.max(4, size));
   }
 
-  if (/\bmake\s+(?:it\s+)?bold\b|\bset\s+bold\b|\bbold\b/i.test(normalized)) {
+  const unbold =
+    /\b(?:remove|drop|undo|without)\b[^.]{0,20}\bbold\b|\bunbold\b|\bnot\s+bold\b/i.test(
+      normalized,
+    );
+  if (
+    !unbold &&
+    (/(?:make|set|turn|render)\s+(?:it\s+|this\s+|the\s+text\s+)?bold\b/i.test(
+      normalized,
+    ) ||
+      /\bbold\s+(?:it|this|the\s+text)\b/i.test(normalized))
+  ) {
     style.bold = true;
+  } else if (unbold) {
+    style.bold = false;
   }
-  if (/\bmake\s+(?:it\s+)?italic\b|\bset\s+italic\b|\bitalic\b/i.test(normalized)) {
+
+  const unitalic =
+    /\b(?:remove|drop|undo|without)\b[^.]{0,20}\bitalic\b|\bnon[- ]italic\b/i.test(
+      normalized,
+    );
+  if (
+    !unitalic &&
+    (/(?:make|set|turn|render)\s+(?:it\s+|this\s+|the\s+text\s+)?italic\b/i.test(
+      normalized,
+    ) ||
+      /\bitalic\s+(?:it|this|the\s+text)\b/i.test(normalized))
+  ) {
     style.italic = true;
+  } else if (unitalic) {
+    style.italic = false;
+  }
+
+  const alignMatch =
+    /\b(?:align|alignment)\s+(?:it\s+|this\s+|the\s+text\s+)?(left|center|centre|right)\b/i.exec(
+      normalized,
+    ) ??
+    /\b(left|right|center|centre)[-\s]align(?:ed|ment|s)?\b/i.exec(normalized) ??
+    /\b(cent(?:er|re)d)\b/i.exec(normalized) ??
+    /\b(cent(?:er|re))\s+(?:it|this|the\s+(?:text|title|heading))\b/i.exec(normalized);
+  if (alignMatch) {
+    const word = alignMatch[1].toLowerCase();
+    style.align =
+      word === "left" ? "left" : word === "right" ? "right" : "center";
+  }
+
+  const COLOR_WORDS: Record<string, string> = {
+    red: "#c62828",
+    blue: "#1565c0",
+    green: "#2e7d32",
+    orange: "#e65100",
+    purple: "#6a1b9a",
+    pink: "#ad1457",
+    brown: "#5d4037",
+    black: "#111111",
+    white: "#ffffff",
+    gray: "#616161",
+    grey: "#616161",
+    navy: "#1a237e",
+    teal: "#00796b",
+    gold: "#b8860b",
+  };
+  const colorNames = Object.keys(COLOR_WORDS).join("|");
+  const colorMatch =
+    new RegExp(
+      `\\b(?:make|set|change|turn|colour|color|recolour|recolor)\\b[^.]{0,40}?\\b(${colorNames})\\b`,
+      "i",
+    ).exec(normalized) ??
+    new RegExp(`\\b(${colorNames})\\s+(?:text|font|colour|color|type)\\b`, "i").exec(
+      normalized,
+    );
+  if (colorMatch) {
+    style.color = COLOR_WORDS[colorMatch[1].toLowerCase()];
   }
 
   return Object.keys(style).length > 0 ? style : null;
@@ -574,27 +765,161 @@ export function localAsk(
   }
 
   const trimmedInstruction = instruction.trim();
+  const constraints = parseAiConstraints(trimmedInstruction);
+  const preserve = {
+    numbers: constraints.preserveNumbers,
+    names: constraints.preserveNames,
+  };
+  // A styling ask (“make it bold”) and a writing ask (“fix the grammar”) may
+  // arrive in one breath, so styling is held here and merged into whichever
+  // text edits the same instruction produces, instead of replacing them.
   const styleInstruction = parseStyleInstruction(trimmedInstruction);
-  if (styleInstruction) {
-    const edits: AiEdit[] = usable.map((block) => ({
-      blockId: block.id,
-      style: { ...styleInstruction },
-    }));
-    const fontLabel = styleInstruction.fontFamily
-      ? getFontLabel(styleInstruction.fontFamily, styleInstruction.fontName)
-      : null;
+  const perBlockStyle = new Map<string, Partial<BlockStyle>>();
+  const styleNouns: string[] = [];
+
+  const describeStyle = (style: Partial<BlockStyle>): string[] => {
     const parts: string[] = [];
-    if (fontLabel) parts.push(`the ${fontLabel} font`);
-    if (typeof styleInstruction.fontSize === "number") {
-      parts.push(`${styleInstruction.fontSize}pt type`);
+    if (style.fontFamily) {
+      parts.push(
+        `the ${getFontLabel(style.fontFamily, style.fontName)} font`,
+      );
     }
-    if (styleInstruction.bold) parts.push("bold");
-    if (styleInstruction.italic) parts.push("italic");
+    if (typeof style.fontSize === "number") {
+      parts.push(`${style.fontSize}pt type`);
+    }
+    if (style.bold === true) parts.push("bold");
+    else if (style.bold === false) parts.push("unbolded");
+    if (style.italic === true) parts.push("italic");
+    else if (style.italic === false) parts.push("upright");
+    if (style.align) {
+      parts.push(
+        style.align === "left"
+          ? "left alignment"
+          : style.align === "right"
+            ? "right alignment"
+            : "centred alignment",
+      );
+    }
+    if (style.color) parts.push("a new text colour");
+    return parts;
+  };
+
+  // “Bold the headings” styles only the heading-looking blocks.
+  const headingBoldNegated =
+    /\b(?:remove|drop|undo|without)\b[^.]{0,24}\bbold\b|\bunbold\b/i.test(
+      trimmedInstruction,
+    );
+  const headingTarget =
+    /\b(?:make|set)\s+(?:the\s+)?(headings?|headlines?|titles?)\s+bold\b/i.exec(
+      trimmedInstruction,
+    ) ??
+    /\bbold\s+(?:the\s+)?(headings?|headlines?|titles?)\b/i.exec(
+      trimmedInstruction,
+    ) ??
+    (headingBoldNegated
+      ? /\b(?:headings?|headlines?|titles?)\b/i.exec(trimmedInstruction)
+      : null);
+  if (headingTarget) {
+    const word = headingTarget[1].toLowerCase();
+    let targets: AiBlockInput[] = [];
+    if (word === "title") {
+      const title = pickTitleBlock(usable);
+      if (title) targets = [title];
+    } else {
+      const sized = usable.filter(
+        (block) => typeof block.fontSize === "number" && (block.fontSize ?? 0) > 0,
+      );
+      const sizes = new Set(sized.map((block) => block.fontSize));
+      if (sized.length > 0 && sizes.size > 1) {
+        const largest = Math.max(...sized.map((block) => block.fontSize ?? 0));
+        targets = sized.filter(
+          (block) => (block.fontSize ?? 0) >= largest * 0.85,
+        );
+      } else if (usable.length > 0) {
+        targets = [usable[0]];
+      }
+    }
+    for (const block of targets) {
+      perBlockStyle.set(block.id, { bold: !headingBoldNegated });
+    }
+    if (targets.length > 0) {
+      styleNouns.push(headingBoldNegated ? "unbolded headings" : "bold headings");
+    }
+  }
+
+  // Relative sizes: “make the font bigger”, “at least 14pt”.
+  const atLeastMatch =
+    /at least\s+(\d+(?:\.\d+)?)\s*(?:pt|points?)\b/i.exec(trimmedInstruction);
+  const bigger =
+    /\b(bigger|larger|increase|enlarge|grow)\b[^.]{0,24}\b(font|text|type|size|letters?)\b/i.test(
+      trimmedInstruction,
+    ) ||
+    /\b(font|text|type|size)\b[^.]{0,16}\b(bigger|larger)\b/i.test(
+      trimmedInstruction,
+    );
+  const smaller =
+    /\b(smaller|decrease|reduce|shrink)\b[^.]{0,24}\b(font|text|type|size|letters?)\b/i.test(
+      trimmedInstruction,
+    ) ||
+    /\b(font|text|type|size)\b[^.]{0,16}\b(smaller|lower)\b/i.test(
+      trimmedInstruction,
+    );
+  if (atLeastMatch && !bigger && !smaller) {
+    const minimum = Number(atLeastMatch[1]);
+    if (Number.isFinite(minimum)) {
+      for (const block of usable) {
+        const current =
+          typeof block.fontSize === "number" ? block.fontSize : minimum;
+        perBlockStyle.set(block.id, {
+          ...(perBlockStyle.get(block.id) ?? {}),
+          fontSize: Math.max(current, minimum),
+        });
+      }
+      styleNouns.push(`at least ${minimum}pt type`);
+    }
+  } else if (bigger || smaller) {
+    const factor = bigger ? 1.2 : 0.85;
+    for (const block of usable) {
+      if (typeof block.fontSize !== "number" || block.fontSize <= 0) continue;
+      perBlockStyle.set(block.id, {
+        ...(perBlockStyle.get(block.id) ?? {}),
+        fontSize: Math.round(block.fontSize * factor * 2) / 2,
+      });
+    }
+    if ([...perBlockStyle.values()].some((style) => style.fontSize !== undefined)) {
+      styleNouns.push(bigger ? "larger type" : "smaller type");
+    }
+  }
+
+  const hasAnyStyle =
+    styleInstruction !== null ||
+    perBlockStyle.size > 0 ||
+    styleNouns.length > 0;
+
+  const styleOnlyResult = (note?: string): LocalResult => {
+    const edits: AiEdit[] = [];
+    for (const block of usable) {
+      const style: Partial<BlockStyle> = {
+        ...(styleInstruction ?? {}),
+        ...(perBlockStyle.get(block.id) ?? {}),
+      };
+      if (Object.keys(style).length > 0) {
+        edits.push({ blockId: block.id, style });
+      }
+    }
+    const parts = [
+      ...describeStyle(styleInstruction ?? {}),
+      ...styleNouns.filter(
+        (noun) => !describeStyle(styleInstruction ?? {}).includes(noun),
+      ),
+    ];
     return {
       edits,
-      message: `Applied ${listPhrase(parts)} to ${countLabel(edits.length)}.`,
+      message: `Applied ${listPhrase(
+        parts.length > 0 ? parts : ["the requested styling"],
+      )} to ${countLabel(edits.length)}.${note ? ` ${note}` : ""}`,
     };
-  }
+  };
 
   const quoted = parseQuoted(trimmedInstruction);
 
@@ -661,7 +986,171 @@ export function localAsk(
     };
   }
 
+  // Date surgery comes before find-and-replace so that “change all dates
+  // from 2025 to 2026” is read as re-yearing the dates, not as replacing a
+  // phrase. Every date in scope is shifted/set/reformatted in its own
+  // format; amounts and other numbers are untouched.
+  const dateAction = parseDateInstruction(trimmedInstruction);
+  if (dateAction) {
+    const allTokens = usable.flatMap((block) => findDateTokens(block.text));
+    if (allTokens.length === 0) {
+      return {
+        edits: [],
+        message:
+          "I couldn’t find any dates in that scope, so nothing changed. Select the statement or page with the dates, or switch to the whole document.",
+      };
+    }
+    const order = inferNumericOrder(allTokens);
+    const contextDate = latestFullDate(
+      usable.map((block) => block.text),
+      order,
+    );
+    const edits = collectEdits(usable, (block) => {
+      const next = applyDateActionToText(
+        block.text,
+        dateAction,
+        order,
+        contextDate,
+      );
+      return next !== block.text ? next : null;
+    });
+    if (edits.length === 0) {
+      return {
+        edits: [],
+        message:
+          dateAction.kind === "setYear" && dateAction.fromYear !== undefined
+            ? `None of the dates in scope were in ${dateAction.fromYear}, so I left them as they were.`
+            : "Those dates already match that request, so nothing changed.",
+      };
+    }
+    let phrase: string;
+    if (dateAction.kind === "shift") {
+      const amount = Math.abs(dateAction.amount);
+      const unit = `${dateAction.unit}${amount === 1 ? "" : "s"}`;
+      phrase = `Moved every date ${amount} ${unit} ${dateAction.amount < 0 ? "earlier" : "later"}`;
+    } else if (dateAction.kind === "setYear") {
+      phrase =
+        dateAction.fromYear !== undefined
+          ? `Updated dates from ${dateAction.fromYear} to ${dateAction.year}`
+          : `Set every date’s year to ${dateAction.year}`;
+    } else if (dateAction.kind === "setDate") {
+      phrase = `Set every date to ${formatDateLong(dateAction.date)}`;
+    } else {
+      const label =
+        dateAction.target === "iso"
+          ? "ISO format (YYYY-MM-DD)"
+          : dateAction.target === "us"
+            ? "US format (MM/DD/YYYY)"
+            : dateAction.target === "uk"
+              ? "UK format (DD/MM/YYYY)"
+              : "written-out dates (January 31, 2026)";
+      phrase = `Converted every date to ${label}`;
+    }
+    return {
+      edits,
+      message: `${phrase} in ${countLabel(edits.length)}.`,
+    };
+  }
+
+  // The same find-and-replace without the quotation marks: “replace Friday
+  // with Monday”. Title and font asks are claimed by their own branches, and
+  // vague targets (“replace this with formal”) are left to the tone asks.
+  const plainReplace =
+    /\b(?:replace|swap|change|turn)\s+(?:every\s+|all\s+)?(?:the\s+)?(?:word\s+|phrase\s+|text\s+)?(.+?)\s+(?:with|to|into|for)\s+(.+)$/i.exec(
+      trimmedInstruction,
+    );
+  if (plainReplace) {
+    const from = plainReplace[1]
+      .trim()
+      .replace(/^["']|["']$/g, "")
+      .trim();
+    const to = plainReplace[2]
+      .trim()
+      .replace(/^["']|["']$/g, "")
+      .replace(/\s*\.$/, "")
+      .trim();
+    const vague = /^(this|that|it|all|everything|the text|text)$/i.test(from);
+    const guarded =
+      !from ||
+      !to ||
+      from.length > 80 ||
+      to.length > 120 ||
+      vague ||
+      /\b(title|headline|heading|font|typeface|size)\b/i.test(from) ||
+      /^(formal|friendlier|friend?|shorter|bold|italic|bullet points?|a paragraph|numbered list)$/i.test(
+        to,
+      );
+    if (!guarded) {
+      const edits = applyReplacement(usable, { kind: "replace", from, to });
+      return {
+        edits,
+        message:
+          edits.length > 0
+            ? `Replaced “${from}” with “${to}” in ${countLabel(edits.length)}.`
+            : `I couldn’t find “${from}” in the text you gave me.`,
+      };
+    }
+  }
+
+  const plainRemove =
+    /\b(?:remove|delete|drop|erase)\s+(?:all\s+)?(?:the\s+)?(?:word|phrase)\s+(.+)$/i.exec(
+      trimmedInstruction,
+    );
+  if (plainRemove) {
+    const phrase = plainRemove[1]
+      .trim()
+      .replace(/^["']|["'.]+$/g, "")
+      .trim();
+    if (phrase && phrase.length <= 120) {
+      const edits = applyReplacement(usable, { kind: "remove", phrase });
+      return {
+        edits,
+        message:
+          edits.length > 0
+            ? `Removed “${phrase}” from ${countLabel(edits.length)}.`
+            : `I couldn’t find “${phrase}” in the text you gave me.`,
+      };
+    }
+  }
+
+  // “Write a headline for this”: the headline is drawn from the longest
+  // paragraph and set in the title block (or the selected block itself).
+  if (
+    /\b(?:write|create|generate|come\s+up\s+with)\s+(?:a\s+)?(?:headline|title)\s+(?:for|about)\b/i.test(
+      trimmedInstruction,
+    ) ||
+    /\bheadline\s+for\s+(?:this|it)\b/i.test(trimmedInstruction)
+  ) {
+    const source =
+      [...usable].sort((a, b) => b.text.length - a.text.length)[0] ?? null;
+    const target =
+      scope === "selection" ? (usable[0] ?? null) : pickTitleBlock(usable);
+    const headline = source ? makeHeadline(source.text) : null;
+    if (!source || !target || !headline) {
+      return {
+        edits: [],
+        message:
+          "I couldn’t find enough text here to draw a headline from. Select a paragraph first.",
+      };
+    }
+    if (headline === target.text) {
+      return {
+        edits: [],
+        message: "That block already reads as the headline.",
+      };
+    }
+    return {
+      edits: [{ blockId: target.id, text: headline }],
+      message: `Wrote the headline “${headline}”.`,
+    };
+  }
+
   if (/\btranslate\b|\btranslation\b/i.test(trimmedInstruction)) {
+    if (hasAnyStyle) {
+      return styleOnlyResult(
+        "Translation itself needs a language model; connect one on the server and ask again.",
+      );
+    }
     return {
       edits: [],
       message:
@@ -678,9 +1167,10 @@ export function localAsk(
     friendly: /\b(friendly|friendlier|warm|warmer|casual|conversational|approachable|less formal)\b/i.test(
       trimmedInstruction,
     ),
-    confident: /\b(confident|assertive|decisive|direct|bold|punchy|stronger)\b/i.test(
-      trimmedInstruction,
-    ),
+    confident:
+      /\b(confident|assertive|decisive|direct|punchy|stronger|bolder)\b/i.test(
+        trimmedInstruction,
+      ) || /\bbold\s+(tone|voice|style)\b/i.test(trimmedInstruction),
     concise:
       /\b(concise|shorten|shorter|brief|tighten|tighter|trim|less wordy|condense|summari[sz]e|summary|too long|cut)\b/i.test(
         trimmedInstruction,
@@ -693,6 +1183,26 @@ export function localAsk(
       /\b(bullets?|bullet(?:ed)?\s+points?|turn\s+(?:this|it|these)\s+into\s+(?:a\s+)?list|make\s+(?:a|it)\s+list)\b/i.test(
         trimmedInstruction,
       ),
+    numbered:
+      /\bnumbered\s+list\b|\bmake\s+(?:it|this|these)\s+(?:a\s+)?numbered\b|\bnumber\s+(?:every|each|the)\b/i.test(
+        trimmedInstruction,
+      ),
+    paragraph:
+      /\binto\s+(?:a\s+)?paragraph\b|\bas\s+(?:a\s+)?paragraph\b|\bremove\s+(?:the\s+)?bullets?\b|\bno\s+bullets?\b|\bde-?bullet\w*\b|\bjoin\s+(?:the\s+)?(?:bullets?|lines?)\b/i.test(
+        trimmedInstruction,
+      ),
+    summarize:
+      /\b(summar(?:y|ize|ise|ized|ised|izing|ising)|in a nutshell|tldr)\b/i.test(
+        trimmedInstruction,
+      ),
+    titlecase:
+      /\btitle\s*case\b|\bcapitali[sz]e\s+(?:every|each)\s+word\b/i.test(
+        trimmedInstruction,
+      ),
+    sentencecase: /\bsentence\s*case\b/i.test(trimmedInstruction),
+    limit:
+      constraints.wordLimit !== undefined ||
+      constraints.maxSentences !== undefined,
     uppercase: /\b(all\s+caps|uppercase|upper\s+case|capital\s+letters)\b/i.test(
       trimmedInstruction,
     ),
@@ -703,6 +1213,11 @@ export function localAsk(
   };
 
   if (wants.expand && !wants.concise && !wants.formal && !wants.friendly) {
+    if (hasAnyStyle) {
+      return styleOnlyResult(
+        "Adding new detail needs a language model; connect one on the server and ask again.",
+      );
+    }
     return {
       edits: [],
       message:
@@ -718,29 +1233,37 @@ export function localAsk(
     wants.concise ||
     wants.simplify ||
     wants.bullets ||
+    wants.numbered ||
+    wants.paragraph ||
+    wants.summarize ||
+    wants.titlecase ||
+    wants.sentencecase ||
+    wants.limit ||
     wants.uppercase ||
     wants.lowercase;
 
   if (!hasTransform) {
+    if (hasAnyStyle) return styleOnlyResult();
     return {
       edits: [],
       message:
-        "I can handle that in local mode when it maps to a clear edit. Try: “make it more concise”, “use a professional tone”, “fix grammar”, “turn this into bullets”, “change the font to Georgia”, “change the title to …”, or “replace ‘old’ with ‘new’”. For freeform rewrites and translation, connect an AI provider key on the server.",
+        "I can handle that in local mode when it maps to a clear edit. Try: “make it concise and formal”, “keep every number, just fix grammar”, “turn this into a numbered list”, “join the bullets into a paragraph”, “change the font to Georgia”, “make the font bigger”, “centre it”, “replace Friday with Monday”, or “change the title to …”. For freeform rewrites and translation, connect an AI provider key on the server.",
     };
   }
 
   let working = usable.map((block) => ({ ...block }));
 
-  if (wants.uppercase && !wants.lowercase) {
-    working = working.map((block) => ({ ...block, text: block.text.toUpperCase() }));
-  } else if (wants.lowercase && !wants.uppercase) {
-    working = working.map((block) => ({ ...block, text: block.text.toLowerCase() }));
-  }
-
-  if (wants.concise) {
+  if (wants.concise || wants.summarize) {
+    const ratio =
+      constraints.ratio ??
+      (wants.summarize
+        ? 0.45
+        : scope === "selection"
+          ? 0.6
+          : 0.68);
     working = working.map((block) => ({
       ...block,
-      text: tightenText(block.text, scope === "selection" ? 0.6 : 0.68),
+      text: tightenText(block.text, ratio, preserve),
     }));
   }
 
@@ -758,15 +1281,20 @@ export function localAsk(
     working = working.map((block) => ({ ...block, text: simplifyText(block.text) }));
   }
 
-  if (wants.bullets) {
+  if (wants.paragraph) {
+    working = working.map((block) =>
+      block.text.includes("\n")
+        ? { ...block, text: paragraphize(block.text) }
+        : block,
+    );
+  } else if (wants.numbered || wants.bullets) {
     working = working.map((block) => {
-      const minimum = scope === "selection" ? 2 : 2;
       const requiresBody =
         scope === "document" &&
         ((block.text.match(/\S+/g) ?? []).length < 20 ||
           (typeof block.fontSize === "number" && block.fontSize > 15));
       if (requiresBody) return block;
-      const next = bulletize(block.text, minimum);
+      const next = bulletize(block.text, 2, wants.numbered);
       return next ? { ...block, text: next } : block;
     });
   }
@@ -775,32 +1303,102 @@ export function localAsk(
   // and spacing stay consistent after words are removed or replaced.
   working = working.map((block) => ({ ...block, text: polishText(block.text) }));
 
+  // Explicit limits are hard ceilings, however the text got here.
+  if (constraints.wordLimit !== undefined) {
+    const limit = constraints.wordLimit;
+    working = working.map((block) => ({
+      ...block,
+      text: limitToWords(block.text, limit),
+    }));
+  }
+  if (constraints.maxSentences !== undefined) {
+    const max = constraints.maxSentences;
+    working = working.map((block) => ({
+      ...block,
+      text: limitToSentences(block.text, max),
+    }));
+  }
+
+  // “Keep every number” is a promise: a rewrite that dropped one falls back
+  // to a light copy edit of the original, which cannot lose anything.
+  if (preserve.numbers || preserve.names) {
+    working = working.map((block, index) => {
+      const original = usable[index].text;
+      const lostNumbers =
+        preserve.numbers && missingNumbers(original, block.text).length > 0;
+      const lowered = block.text.toLowerCase();
+      const lostNames =
+        preserve.names &&
+        properNamesIn(original).some((name) => !lowered.includes(name));
+      return lostNumbers || lostNames
+        ? { ...block, text: polishText(original) }
+        : block;
+    });
+  }
+
+  // Casing goes last, so the copy edit above cannot undo it.
+  if (wants.titlecase) {
+    working = working.map((block) => ({
+      ...block,
+      text: mapLines(block.text, (content) => titleCaseText(content)),
+    }));
+  } else if (wants.sentencecase) {
+    working = working.map((block) => ({
+      ...block,
+      text: polishText(block.text.toLowerCase()),
+    }));
+  } else if (wants.uppercase && !wants.lowercase) {
+    working = working.map((block) => ({ ...block, text: block.text.toUpperCase() }));
+  } else if (wants.lowercase && !wants.uppercase) {
+    working = working.map((block) => ({ ...block, text: block.text.toLowerCase() }));
+  }
+
   const edits: AiEdit[] = [];
   for (let index = 0; index < usable.length; index += 1) {
     const before = usable[index];
     const after = working[index];
-    if (after.text !== before.text && after.text.trim().length > 0) {
-      edits.push({ blockId: before.id, text: after.text });
+    const style: Partial<BlockStyle> = {
+      ...(styleInstruction ?? {}),
+      ...(perBlockStyle.get(before.id) ?? {}),
+    };
+    const hasStyle = Object.keys(style).length > 0;
+    const textChanged =
+      after.text !== before.text && after.text.trim().length > 0;
+    if (textChanged || (hasStyle && after.text.trim().length > 0)) {
+      const edit: AiEdit = { blockId: before.id };
+      if (textChanged) edit.text = after.text;
+      if (hasStyle) edit.style = style;
+      edits.push(edit);
     }
   }
 
   const nouns: string[] = [];
-  if (wants.concise) nouns.push("tighter wording");
+  if (wants.summarize) nouns.push("a summary");
+  else if (wants.concise) nouns.push("tighter wording");
   if (wants.formal) nouns.push("a more formal tone");
   else if (wants.friendly) nouns.push("a friendlier tone");
   if (wants.confident) nouns.push("more direct phrasing");
   if (wants.simplify) nouns.push("plainer language");
-  if (wants.bullets) nouns.push("bullet formatting");
-  if (wants.uppercase) nouns.push("uppercase text");
-  if (wants.lowercase) nouns.push("lowercase text");
+  if (wants.paragraph) nouns.push("paragraph formatting");
+  else if (wants.numbered) nouns.push("numbered formatting");
+  else if (wants.bullets) nouns.push("bullet formatting");
+  if (wants.limit) nouns.push("the requested length");
+  if (wants.titlecase) nouns.push("title case");
+  if (wants.sentencecase) nouns.push("sentence case");
+  if (wants.uppercase && !wants.titlecase && !wants.sentencecase) {
+    nouns.push("uppercase text");
+  }
+  if (wants.lowercase && !wants.titlecase && !wants.sentencecase) {
+    nouns.push("lowercase text");
+  }
   if (wants.polish && nouns.length === 0) nouns.push("a light copy edit");
 
   if (edits.length === 0) {
-    if (wants.bullets) {
+    if (wants.bullets || wants.numbered) {
       return {
         edits: [],
         message:
-          "A bullet list needs at least two points. Select a longer paragraph or add another sentence first.",
+          "A list needs at least two points. Select a longer paragraph or add another sentence first.",
       };
     }
     return {
@@ -809,8 +1407,20 @@ export function localAsk(
     };
   }
 
+  const appliedNouns = [...nouns];
+  if (edits.some((edit) => edit.style !== undefined)) {
+    for (const noun of [
+      ...describeStyle(styleInstruction ?? {}),
+      ...styleNouns,
+    ]) {
+      if (!appliedNouns.includes(noun)) appliedNouns.push(noun);
+    }
+  }
+
   return {
     edits,
-    message: `Applied ${listPhrase(nouns)} to ${countLabel(edits.length)}.`,
+    message: `Applied ${listPhrase(
+      appliedNouns.length > 0 ? appliedNouns : ["the requested edits"],
+    )} to ${countLabel(edits.length)}.`,
   };
 }

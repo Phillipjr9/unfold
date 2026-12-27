@@ -51,7 +51,7 @@ paragraphs that sit exactly where they were:
   print, for instance), new words are set in the library family.
 
 The panel on the right says which of these applies to the selected block. The
-library is 39 open-licence families in Latin scripts, served by the app itself.
+library is 62 open-licence families in Latin scripts, served by the app itself.
 
 ### Your own fonts
 
@@ -74,13 +74,19 @@ tightening, summarising, plain language, bullets, title changes, and
 find-and-replace. To enable a model, set **one** of these on the server
 (`.env`); the first one found is used. Nothing is ever exposed to the browser.
 
-| Provider       | Required variable      | Optional overrides                                              |
-| -------------- | ---------------------- | --------------------------------------------------------------- |
-| OpenAI         | `OPENAI_API_KEY`       | `OPENAI_MODEL`, `OPENAI_BASE_URL`                               |
-| OpenRouter     | `OPENROUTER_API_KEY`   | `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`, `OPENROUTER_SITE_URL` |
-| Groq           | `GROQ_API_KEY`         | `GROQ_MODEL`, `GROQ_BASE_URL`                                   |
-| Google Gemini  | `GEMINI_API_KEY`       | `GEMINI_MODEL`, `GEMINI_BASE_URL`                               |
-| Anthropic      | `ANTHROPIC_API_KEY`    | `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`                         |
+| Provider       | Required variable      | Default model           | Optional overrides                                               |
+| -------------- | ---------------------- | ----------------------- | ---------------------------------------------------------------- |
+| OpenAI         | `OPENAI_API_KEY`       | `gpt-6-luna`            | `OPENAI_MODEL`, `OPENAI_BASE_URL`                                |
+| OpenRouter     | `OPENROUTER_API_KEY`   | `openai/gpt-6-luna`     | `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`, `OPENROUTER_SITE_URL` |
+| Groq           | `GROQ_API_KEY`         | `openai/gpt-oss-120b`   | `GROQ_MODEL`, `GROQ_BASE_URL`                                    |
+| Google Gemini  | `GEMINI_API_KEY`       | `gemini-3.5-flash-lite` | `GEMINI_MODEL`, `GEMINI_BASE_URL`                                |
+| Anthropic      | `ANTHROPIC_API_KEY`    | `claude-haiku-5-5`      | `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`                          |
+
+There are no accounts, so anyone who can open the site can use the key. Unfold
+refuses requests from other websites' pages and allows each visitor 40 model
+calls per 10-minute window (300 per server instance); past that, the built-in
+engine answers. These counts are held in memory, so **set a spending limit with your
+provider** as the real protection.
 
 Model output is parsed as strict JSON and every block id is validated against
 the blocks in scope before anything is applied. If a provider fails, the local

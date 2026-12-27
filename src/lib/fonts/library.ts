@@ -34,6 +34,12 @@ export const LATIN_RANGE =
 export const LATIN_EXT_RANGE =
   "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF";
 
+/** Capitals and figures, which stand taller than the small letters. */
+const CAPITAL_RANGE = "U+0030-0039,U+0041-005A,U+00C0-00D6,U+00D8-00DE";
+
+export const isCapital = (code: number) =>
+  (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0xc0 && code <= 0xde && code !== 0xd7);
+
 const SPANS = `${LATIN_RANGE},${LATIN_EXT_RANGE}`.split(",").map((span) => span.slice(2).split("-").map((end) => parseInt(end, 16)));
 
 /** Whether the shipped files reach this far: they hold Latin letters only. */
@@ -122,9 +128,10 @@ export function libraryFiles(family: LibraryFamily, weight: FontWeight, italic: 
   }));
 }
 
-export function libraryCssName(family: LibraryFamily, scale = 1): string {
+export function libraryCssName(family: LibraryFamily, scale = 1, capitals = false): string {
   // The user's own font may share a name with a shipped one.
   const name = `${family.files ? "UFU" : "UF"} ${family.name}`;
+  if (capitals) return `${name} capitals ${Math.round(scale * 100)}`;
   return scale === 1 ? name : `${name} ${Math.round(scale * 100)}`;
 }
 
@@ -132,17 +139,19 @@ const faces = new Map<string, FontFace[]>();
 let registered = false;
 
 /** The browser's faces for one style, `scale` times their normal size. */
-function facesFor(family: LibraryFamily, weight: FontWeight, italic: boolean, scale = 1): FontFace[] {
+function facesFor(family: LibraryFamily, weight: FontWeight, italic: boolean, scale = 1, capitals = false): FontFace[] {
   const style = availableStyle(family, weight, italic);
-  const key = `${family.id}:${style.weight}${style.italic ? "i" : ""}:${scale}`;
+  const key = `${family.id}:${style.weight}${style.italic ? "i" : ""}:${scale}${capitals ? ":capitals" : ""}`;
   let list = faces.get(key);
   if (!list) {
-    list = libraryFiles(family, style.weight, style.italic).map(({ subset, url }) => {
+    const files = libraryFiles(family, style.weight, style.italic).filter(({ subset }) => !capitals || subset !== "latin-ext");
+    list = files.map(({ subset, url }) => {
       const source = family.files ? `url(${url})` : `url(${url}) format("woff")`;
-      const face = new FontFace(libraryCssName(family, scale), source, {
+      const range = capitals ? CAPITAL_RANGE : subset === "all" ? null : subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE;
+      const face = new FontFace(libraryCssName(family, scale, capitals), source, {
         weight: String(style.weight),
         style: style.italic ? "italic" : "normal",
-        ...(subset === "all" ? {} : { unicodeRange: subset === "latin" ? LATIN_RANGE : LATIN_EXT_RANGE }),
+        ...(range ? { unicodeRange: range } : {}),
         ...(scale === 1 ? {} : { sizeAdjust: `${Math.round(scale * 100)}%` }),
       });
       document.fonts.add(face);
@@ -168,8 +177,14 @@ export function registerLibraryFaces(): void {
 }
 
 /** A face at another size, for filling in another font's missing letters. */
-export function registerScaledFace(family: LibraryFamily, weight: FontWeight, italic: boolean, scale: number): void {
-  if (typeof document !== "undefined" && typeof FontFace !== "undefined") facesFor(family, weight, italic, scale);
+export function registerScaledFace(
+  family: LibraryFamily,
+  weight: FontWeight,
+  italic: boolean,
+  scale: number,
+  capitals = false,
+): void {
+  if (typeof document !== "undefined" && typeof FontFace !== "undefined") facesFor(family, weight, italic, scale, capitals);
 }
 
 /** Canvas text doesn't trigger downloads, so load a face before drawing with it. */

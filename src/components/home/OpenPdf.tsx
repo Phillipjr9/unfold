@@ -13,13 +13,48 @@ import {
 import { Icon } from "@/components/Icon";
 import { ACCEPTED_FILES, sourceTypeOf } from "@/lib/files";
 import { cn, formatBytes } from "@/lib/format";
-import { setPendingPdf } from "@/lib/pending-file";
+import { setHandoff, type Handoff } from "@/lib/pending-file";
 import { MAX_FILE_BYTES } from "@/lib/types";
 
-const OpenPdfContext = createContext<{ browse: () => void } | null>(null);
+/** What to do with the next file the picker returns. */
+type PickIntent = "open" | "attach" | "send";
+
+type OpenFile = {
+  /** The edit typed into the command bar. It travels to the editor with a file. */
+  instruction: string;
+  setInstruction: (value: string) => void;
+  /** A file added in the command bar, waiting to be sent. */
+  attached: File | null;
+  detach: () => void;
+  browse: (intent?: PickIntent) => void;
+  /** Sends the command bar: the added file if there is one, or asks for one. */
+  send: () => void;
+  /** Opens the sample brief and runs the typed edit on it. */
+  openSample: () => void;
+};
+
+const OpenFileContext = createContext<OpenFile | null>(null);
+
+export function useOpenFile(): OpenFile {
+  const context = useContext(OpenFileContext);
+  if (!context) throw new Error("useOpenFile needs an OpenPdfProvider above it.");
+  return context;
+}
 
 function carriesFiles(event: DragEvent): boolean {
   return Boolean(event.dataTransfer?.types.includes("Files"));
+}
+
+/** Why the editor can't open this file, or null if it can. */
+function problemWith(file: File): string | null {
+  if (!sourceTypeOf(file)) {
+    return "The editor opens PDF, JPEG, and PNG files. For other types, use the tools page.";
+  }
+  if (file.size === 0) return "That file is empty.";
+  if (file.size > MAX_FILE_BYTES) {
+    return `That file is ${formatBytes(file.size)}. The editor handles files up to 12 MB.`;
+  }
+  return null;
 }
 
 /**
@@ -29,38 +64,72 @@ function carriesFiles(event: DragEvent): boolean {
 export function OpenPdfProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
+  const intentRef = useRef<PickIntent>("open");
+  // The window's drop handler reads this, so it needn't resubscribe per keystroke.
+  const instructionRef = useRef("");
+  const [instruction, setInstructionState] = useState("");
+  const [attached, setAttached] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [opening, setOpening] = useState<string | null>(null);
+  const [opening, setOpening] = useState<{ name: string; then?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const openFile = useCallback(
-    (file: File) => {
-      if (!sourceTypeOf(file)) {
-        setError("The editor opens PDF, JPEG, and PNG files. For other types, use the tools page.");
-        return;
-      }
-      if (file.size === 0) {
-        setError("That file is empty.");
-        return;
-      }
-      if (file.size > MAX_FILE_BYTES) {
-        setError(
-          `That file is ${formatBytes(file.size)}. The editor handles files up to 12 MB.`,
-        );
-        return;
-      }
+  const setInstruction = useCallback((value: string) => {
+    instructionRef.current = value;
+    setInstructionState(value);
+  }, []);
+
+  const go = useCallback(
+    (handoff: Handoff, name: string) => {
+      setHandoff(handoff);
       setError(null);
-      setPendingPdf(file);
-      setOpening(file.name);
+      setOpening({ name, then: handoff.instruction });
       router.push("/workspace");
     },
     [router],
   );
 
-  const browse = useCallback(() => {
-    router.prefetch("/workspace");
-    inputRef.current?.click();
-  }, [router]);
+  const openFile = useCallback(
+    (file: File, edit = "") => {
+      const problem = problemWith(file);
+      if (problem) setError(problem);
+      else go({ file, instruction: edit.trim() || undefined }, file.name);
+    },
+    [go],
+  );
+
+  const browse = useCallback(
+    (intent: PickIntent = "open") => {
+      intentRef.current = intent;
+      router.prefetch("/workspace");
+      inputRef.current?.click();
+    },
+    [router],
+  );
+
+  const pick = (file: File) => {
+    const intent = intentRef.current;
+    if (intent !== "attach") {
+      openFile(file, intent === "send" ? instructionRef.current : "");
+      return;
+    }
+    const problem = problemWith(file);
+    setError(problem);
+    if (!problem) setAttached(file);
+  };
+
+  const context: OpenFile = {
+    instruction,
+    setInstruction,
+    attached,
+    detach: () => setAttached(null),
+    browse,
+    send: () => {
+      if (attached) openFile(attached, instruction);
+      else browse("send");
+    },
+    openSample: () =>
+      go({ sample: true, instruction: instruction.trim() || undefined }, "The sample brief"),
+  };
 
   useEffect(() => {
     // dragenter/dragleave fire for every child element, so count the depth.
@@ -88,7 +157,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
       depth = 0;
       setDragging(false);
       const file = event.dataTransfer?.files?.[0];
-      if (file) openFile(file);
+      if (file) openFile(file, instructionRef.current);
     };
 
     window.addEventListener("dragenter", onEnter);
@@ -109,8 +178,10 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [error]);
 
+  const edit = opening ? opening.then : instruction.trim();
+
   return (
-    <OpenPdfContext.Provider value={{ browse }}>
+    <OpenFileContext.Provider value={context}>
       {children}
 
       <input
@@ -124,14 +195,14 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
-          if (file) openFile(file);
+          if (file) pick(file);
         }}
       />
 
       {dragging || opening ? (
         <div
           className={cn(
-            "fixed inset-0 z-[95] flex items-center justify-center bg-ink/85 p-5 backdrop-blur-sm",
+            "fixed inset-0 z-[95] flex items-center justify-center bg-night/85 p-5 backdrop-blur-sm",
             dragging && "pointer-events-none",
           )}
         >
@@ -145,9 +216,14 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
               {opening ? "Opening your file…" : "Drop it here."}
             </p>
             <p className="mt-3 max-w-md text-sm leading-6 text-paper/70">
-              {opening ??
-                "PDFs, JPEGs, and PNGs up to 12 MB open straight in the editor."}
+              {opening?.name ?? "PDFs, JPEGs, and PNGs up to 12 MB open straight in the editor."}
             </p>
+            {edit ? (
+              <p className="mt-4 flex max-w-md items-center gap-2 rounded-2xl bg-white/10 px-4 py-2.5 text-sm">
+                <Icon name="sparkles.webp" size={18} />
+                <span className="line-clamp-2 text-left">Then: {edit}</span>
+              </p>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -155,7 +231,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
       {error ? (
         <div
           role="alert"
-          className="fixed bottom-5 left-1/2 z-[96] flex w-[min(92vw,440px)] -translate-x-1/2 items-start gap-3 rounded-2xl bg-ink px-4 py-3 text-sm leading-6 text-paper shadow-2xl"
+          className="fixed bottom-5 left-1/2 z-[96] flex w-[min(92vw,440px)] -translate-x-1/2 items-start gap-3 rounded-2xl border border-white/12 bg-night-3 px-4 py-3 text-sm leading-6 text-paper shadow-2xl"
         >
           <Icon name="warning.webp" size={20} className="mt-0.5" />
           <span className="flex-1">{error}</span>
@@ -169,7 +245,7 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
           </button>
         </div>
       ) : null}
-    </OpenPdfContext.Provider>
+    </OpenFileContext.Provider>
   );
 }
 
@@ -180,9 +256,9 @@ export function ChoosePdfButton({
   className?: string;
   children: ReactNode;
 }) {
-  const context = useContext(OpenPdfContext);
+  const { browse } = useOpenFile();
   return (
-    <button type="button" onClick={context?.browse} className={cn("cursor-pointer", className)}>
+    <button type="button" onClick={() => browse()} className={cn("cursor-pointer", className)}>
       {children}
     </button>
   );

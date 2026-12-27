@@ -5,20 +5,26 @@
  * blocks: recognise the words, sample their colours, and match their font.
  */
 import type { Worker } from "tesseract.js";
+import { settleColumns } from "@/lib/fonts/layout";
 import { clamp, newId } from "@/lib/format";
 import {
   canJoinParagraph,
+  isFigure,
   joinParagraphLines,
+  runningSpace,
   weightedMedianSize,
   type ParagraphDraft,
   type RawLine,
 } from "@/lib/pdf/paragraphs";
 import type { BlockAlign, BlockStyle, PageState, SourceType, TextBlock } from "@/lib/types";
+import { printedOn, unprint, type Printed } from "./bars";
 import type { Rgb } from "./erase";
-import { inkMap, letterHeight, skewOf, type Pixels } from "./inkmap";
+import { tiltOf, type Ink } from "./geometry";
+import { inkMap, letterHeight, smallLetterHeight, skewOf, type Pixels } from "./inkmap";
 import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } from "./match";
+import type { LibraryFamily } from "@/lib/fonts/library";
 import { createOcrWorker, recognizeLines, type OcrBox, type OcrLine } from "./ocr";
-import { wordBoxes } from "./words";
+import { footing, wordBoxes } from "./words";
 
 /** Font matching is the slow part; other lines copy their nearest neighbour. */
 const MAX_MATCHED_LINES = 48;
@@ -33,6 +39,8 @@ type ReadLine = {
   words: InkWord[];
   /** Ink bounds in pixels. */
   box: OcrBox;
+  /** Underlines, strikethroughs and highlights printed with it. */
+  printed: Printed[];
   ranked: FaceMatch[];
   match: FaceMatch | null;
 };
@@ -40,6 +48,9 @@ type ReadLine = {
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
 const toHex = (color: Rgb) => `#${color.map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, "0")).join("")}`;
 const round = (value: number, places = 2) => Math.round(value * 10 ** places) / 10 ** places;
+const chroma = (color: Rgb) => Math.max(...color) - Math.min(...color);
+/** Another colour altogether, not the same one read a shade lighter. */
+const dyed = (a: Rgb, b: Rgb) => distance(a, b) > 110 && Math.max(chroma(a), chroma(b)) > 60;
 
 function pixelAt(pixels: Pixels, x: number, y: number): Rgb {
   const i = (y * pixels.width + x) * 4;
@@ -49,17 +60,28 @@ function pixelAt(pixels: Pixels, x: number, y: number): Rgb {
 /** Background from a ring around the line, text from what differs most inside it. */
 function colorsOf(pixels: Pixels, box: OcrBox): { ink: Rgb; paper: Rgb } {
   const pad = Math.max(3, Math.round((box.y1 - box.y0) * 0.25));
-  const buckets = new Map<number, { sum: Rgb; count: number }>();
+  const around: Rgb[] = [];
   for (let y = Math.max(0, box.y0 - pad); y < Math.min(pixels.height, box.y1 + pad); y += 1) {
     for (let x = Math.max(0, box.x0 - pad); x < Math.min(pixels.width, box.x1 + pad); x += 1) {
       if (x >= box.x0 && x < box.x1 && y >= box.y0 && y < box.y1) continue;
-      const color = pixelAt(pixels, x, y);
-      const key = ((color[0] >> 4) << 8) | ((color[1] >> 4) << 4) | (color[2] >> 4);
-      const bucket = buckets.get(key) ?? { sum: [0, 0, 0] as Rgb, count: 0 };
-      bucket.sum = [bucket.sum[0] + color[0], bucket.sum[1] + color[1], bucket.sum[2] + color[2]];
-      bucket.count += 1;
-      buckets.set(key, bucket);
+      around.push(pixelAt(pixels, x, y));
     }
+  }
+  // Paper is the dominant coarse colour on the ring's majority-luminance
+  // side. Neighbouring lines sit a few pixels away, and their concentrated
+  // black can outvote a diffuse patterned paper under a plain mode — picking
+  // black as the paper makes the ink sampling return the card itself, so
+  // edited words come back white (or pale grey) on patterned pages.
+  const luminanceOf = (c: Rgb) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const split = [...around].map(luminanceOf).sort((a, b) => a - b)[around.length >> 1] ?? 128;
+  const side = around.filter((c) => (split >= 128 ? luminanceOf(c) >= split : luminanceOf(c) <= split));
+  const buckets = new Map<number, { sum: Rgb; count: number }>();
+  for (const color of side.length ? side : around) {
+    const key = ((color[0] >> 5) << 10) | ((color[1] >> 5) << 5) | (color[2] >> 5);
+    const bucket = buckets.get(key) ?? { sum: [0, 0, 0] as Rgb, count: 0 };
+    bucket.sum = [bucket.sum[0] + color[0], bucket.sum[1] + color[1], bucket.sum[2] + color[2]];
+    bucket.count += 1;
+    buckets.set(key, bucket);
   }
   const common = [...buckets.values()].sort((a, b) => b.count - a.count)[0];
   const paper: Rgb = common
@@ -135,8 +157,9 @@ function inkWord(pixels: Pixels, text: string, box: OcrBox, ink: Rgb, paper: Rgb
 }
 
 /**
- * Documents use few fonts. Lines of one size and colour share the face that
- * suits them best as a group, unless a line clearly prefers its own.
+ * Documents use few fonts. Lines of one size and colour share as few faces as
+ * will suit them all, so a paragraph isn't set in look-alikes that differ from
+ * one line to the next.
  */
 function settleFonts(lines: ReadLine[]): void {
   const size = (line: ReadLine) => line.ranked[0].fontSize;
@@ -144,38 +167,72 @@ function settleFonts(lines: ReadLine[]): void {
   const groups: ReadLine[][] = [];
   for (const line of [...ranked].sort((a, b) => b.ocr.text.length - a.ocr.text.length)) {
     const group = groups.find(
-      ([lead]) => Math.abs(size(line) / size(lead) - 1) < 0.12 && distance(line.ink, lead.ink) < 90,
+      // Each face makes its own estimate of the size, so allow for that.
+      ([lead]) => Math.abs(size(line) / size(lead) - 1) < 0.2 && distance(line.ink, lead.ink) < 90,
     );
     if (group) group.push(line);
     else groups.push([line]);
   }
 
+  // A face suits a line when it does nearly as well as the line's best. The
+  // shorter the line, the less its own shape says, but a change of weight or
+  // slant has to be all but a tie.
+  const suits = (line: ReadLine, match: FaceMatch) => {
+    const [best] = line.ranked;
+    const sameStyle = match.weight === best.weight && match.italic === best.italic;
+    return best.score - match.score < (sameStyle ? 0.03 + 0.3 / Math.max(4, line.ocr.text.length) : 0.015);
+  };
   for (const group of groups) {
-    const totals = new Map<string, number>();
-    for (const line of group) {
-      const best = line.ranked[0].score;
-      for (const match of line.ranked.slice(0, 16)) {
-        const weight = line.ocr.text.length * Math.max(0, 1 - (best - match.score) / 0.12);
-        totals.set(faceKey(match), (totals.get(faceKey(match)) ?? 0) + weight);
+    for (let left = group; left.length > 0; ) {
+      const totals = new Map<string, number>();
+      for (const line of left) {
+        for (const match of line.ranked.slice(0, 16).filter((each) => suits(line, each))) {
+          const weight = line.ocr.text.length * Math.max(0.1, 1 - (line.ranked[0].score - match.score) / 0.12);
+          totals.set(faceKey(match), (totals.get(faceKey(match)) ?? 0) + weight);
+        }
       }
-    }
-    const shared = [...totals].sort((a, b) => b[1] - a[1])[0]?.[0];
-    for (const line of group) {
-      const agreed = line.ranked.find((match) => faceKey(match) === shared);
-      // The shorter the line, the less its own shape says.
-      const margin = 0.04 + 0.4 / Math.max(4, line.ocr.text.length);
-      line.match = agreed && line.ranked[0].score - agreed.score < margin ? agreed : line.ranked[0];
+      const shared = [...totals].sort((a, b) => b[1] - a[1])[0][0];
+      left = left.filter((line) => {
+        const agreed = line.ranked.slice(0, 16).find((match) => faceKey(match) === shared);
+        if (!agreed || !suits(line, agreed)) return true;
+        line.match = agreed;
+        return false;
+      });
     }
   }
 
+  // Only lettering that read clearly says what families the page uses; a line
+  // read in a blur would outvote them all with a guess.
   const used = new Map<string, number>();
-  for (const line of ranked) used.set(line.match!.family.id, (used.get(line.match!.family.id) ?? 0) + line.ocr.text.length);
+  for (const line of ranked) {
+    if (line.ranked[0].score < 0.45) continue;
+    used.set(line.match!.family.id, (used.get(line.match!.family.id) ?? 0) + line.ocr.text.length);
+  }
   const main = new Set([...used].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([id]) => id));
   for (const line of ranked) {
     if (main.has(line.match!.family.id)) continue;
     // Small lettering is easy to mistake, so a near tie goes to a family the page already uses.
-    const near = line.ranked.find((match) => main.has(match.family.id) && line.ranked[0].score - match.score < 0.035);
-    if (near) line.match = near;
+    const clear = line.ranked[0].score >= 0.45;
+    const near = line.ranked.find(
+      (match) => main.has(match.family.id) && line.ranked[0].score - match.score < (clear ? 0.035 : 0.12),
+    );
+    // A line whose own best is clear keeps its kind: a near tie across kinds is no tie.
+    if (near && (!clear || near.family.category === line.ranked[0].family.category)) line.match = near;
+  }
+
+  // A short line that carries on a sentence is in that sentence's font, however
+  // little its few letters say about it.
+  for (const line of ranked) {
+    const height = line.box.y1 - line.box.y0;
+    const above = ranked.find(
+      (other) =>
+        other.ocr.text.length > line.ocr.text.length &&
+        /[\p{Ll}\p{N},]$/u.test(other.ocr.text.trim()) && /^\p{Ll}/u.test(line.ocr.text.trim()) &&
+        line.box.y0 > other.box.y0 && line.box.y0 - other.box.y0 < height * 3.5 &&
+        Math.abs(line.box.x0 - other.box.x0) < height && distance(line.ink, other.ink) < 90,
+    );
+    const same = above && line.ranked.find((match) => faceKey(match) === faceKey(above.match!));
+    if (same && line.ranked[0].score - same.score < 0.12) line.match = same;
   }
 
   for (const group of groups) {
@@ -233,13 +290,14 @@ function trueHue(pixels: Pixels, box: OcrBox, ink: Rgb, paper: Rgb, smear: numbe
 }
 
 /**
- * A picture turned to read level, and the way back: photos of paper are rarely
- * quite straight, which would spoil every measurement.
+ * A picture turned by `angle` degrees to read level, and the way back: photos of
+ * paper are rarely quite straight, which would spoil every measurement.
  */
-function levelled(canvas: HTMLCanvasElement) {
-  const pixels = canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
-  const angle = skewOf(inkMap(pixels));
-  if (angle === 0) return { image: canvas, angle, back: (x: number, y: number) => [x, y] as const };
+function levelled(canvas: HTMLCanvasElement, pixels: Pixels, angle: number) {
+  if (angle === 0) {
+    const same = (x: number, y: number) => [x, y] as const;
+    return { image: canvas, angle, back: same, onto: same };
+  }
 
   const turn = (angle * Math.PI) / 180;
   const cos = Math.cos(turn);
@@ -257,12 +315,91 @@ function levelled(canvas: HTMLCanvasElement) {
   return {
     image,
     angle,
+    onto: (x: number, y: number) =>
+      [
+        image.width / 2 + (x - canvas.width / 2) * cos + (y - canvas.height / 2) * sin,
+        image.height / 2 - (x - canvas.width / 2) * sin + (y - canvas.height / 2) * cos,
+      ] as const,
     back: (x: number, y: number) =>
       [
         canvas.width / 2 + (x - image.width / 2) * cos - (y - image.height / 2) * sin,
         canvas.height / 2 + (x - image.width / 2) * sin + (y - image.height / 2) * cos,
       ] as const,
   };
+}
+
+/** How inked each pixel of a line's box is. */
+function inkOfLine(pixels: Pixels, box: OcrBox): Ink {
+  const { ink, paper } = colorsOf(pixels, box);
+  const x0 = Math.max(0, Math.floor(box.x0));
+  const y0 = Math.max(0, Math.floor(box.y0));
+  const width = Math.max(0, Math.min(pixels.width, Math.ceil(box.x1)) - x0);
+  const height = Math.max(0, Math.min(pixels.height, Math.ceil(box.y1)) - y0);
+  const mask = new Float32Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) mask[y * width + x] = inkiness(pixelAt(pixels, x0 + x, y0 + y), ink, paper);
+  }
+  return { mask, width, height };
+}
+
+/** A reading that is only figures and their separators, such as an account line. */
+const cleanDigits = (text: string) => {
+  const bare = text.replace(/[-·.,/\s]/g, "");
+  return bare.length >= 4 && /^\d+$/.test(bare);
+};
+
+/**
+ * Turning softens letters a little, so a word read better before it keeps
+ * that reading. The same goes for figures read as one word before and split
+ * with a stray symbol after: the clean figure reading wins over word pieces.
+ */
+function surest(lines: OcrLine[], before: OcrLine[], onto: (x: number, y: number) => readonly [number, number]) {
+  const earlier = before.flatMap((line) => line.words);
+  for (const line of lines) {
+    let changed = false;
+    for (const word of line.words) {
+      const { x0, x1, y0, y1 } = word.box;
+      const was = earlier.find(({ box }) => {
+        const [x, y] = onto((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2);
+        return x >= x0 && x <= x1 && y >= y0 && y <= y1 && Math.abs((box.x1 - box.x0) / (x1 - x0) - 1) < 0.2;
+      });
+      if (!was || was.text === word.text || was.confidence <= word.confidence) continue;
+      [word.text, word.confidence, changed] = [was.text, was.confidence, true];
+    }
+    for (const was of earlier) {
+      if (!cleanDigits(was.text)) continue;
+      const corners = [
+        [was.box.x0, was.box.y0],
+        [was.box.x1, was.box.y0],
+        [was.box.x0, was.box.y1],
+        [was.box.x1, was.box.y1],
+      ].map(([x, y]) => onto(x, y));
+      const bx0 = Math.min(...corners.map(([x]) => x));
+      const bx1 = Math.max(...corners.map(([x]) => x));
+      const by0 = Math.min(...corners.map(([, y]) => y));
+      const by1 = Math.max(...corners.map(([, y]) => y));
+      const inside = line.words.filter((word) => {
+        const cx = (word.box.x0 + word.box.x1) / 2;
+        const cy = (word.box.y0 + word.box.y1) / 2;
+        return cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1;
+      });
+      if (inside.length < 2) continue;
+      if (cleanDigits(inside.map((word) => word.text).join(" "))) continue;
+      const box = {
+        x0: Math.min(...inside.map((word) => word.box.x0)),
+        y0: Math.min(...inside.map((word) => word.box.y0)),
+        x1: Math.max(...inside.map((word) => word.box.x1)),
+        y1: Math.max(...inside.map((word) => word.box.y1)),
+      };
+      line.words.splice(line.words.indexOf(inside[0]), inside.length, {
+        box,
+        text: was.text,
+        confidence: was.confidence,
+      });
+      changed = true;
+    }
+    if (changed) line.text = line.words.map((word) => word.text).join(" ");
+  }
 }
 
 /** How far the background runs from a line before something else starts. */
@@ -322,8 +459,14 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
   const balanced = Math.abs(before - after) <= height * 0.3 + (before + after) * 0.1;
   const votes = { left: 0, center: 0, right: 0 };
   let loose = 0;
+  // Figures of one width share both edges, and so does their heading.
+  let column = false;
   for (const other of others) {
     const theirs = edges(other.box);
+    const flush = (edge: "left" | "right") => Math.abs(theirs[edge] - mine[edge]) <= height * 0.2;
+    if (own.length === 1 && flush("right") && (isFigure(own[0].ocr.text) || (flush("left") && isFigure(other.ocr.text)))) {
+      column = true;
+    }
     const off = (["left", "center", "right"] as const)
       .map((edge) => [edge, Math.abs(theirs[edge] - mine[edge])] as const)
       .sort((a, b) => a[1] - b[1]);
@@ -335,10 +478,45 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
     else if (off[0][1] <= height * 0.15) loose += 1;
   }
   if (loose >= 2) votes.center += loose;
+  if (column && votes.left === 0 && box.x0 > pixels.width * 0.45) return "right";
   const most = Math.max(votes.left, votes.center, votes.right);
   if (most > 0) return votes.left === most ? "left" : votes.center === most ? "center" : "right";
   if (balanced) return "center";
   return after < before * 0.5 && after < height * 2 ? "right" : "left";
+}
+
+/**
+ * Whether a paragraph was justified: its full lines end at one edge, and the
+ * spaces between their words were widened to get there.
+ */
+function justifiedText(lines: ReadLine[]): boolean {
+  if (lines.length < 2) return false;
+  const size = lines[0].match!.fontSize;
+  const near = size * 0.2 + 1;
+  const inner = lines.slice(0, -1);
+  const right = Math.max(...inner.map((line) => line.box.x1));
+  const short = (line: ReadLine) => right - line.box.x1;
+  // A line that isn't full was ended on purpose, well short of the edge; none passes it.
+  if (inner.some((line) => short(line) > near && short(line) < size * 2) || short(lines[lines.length - 1]) < -near) return false;
+  // One left edge, but for an indented first line.
+  const lefts = lines.slice(1).map((line) => line.box.x0);
+  if (Math.max(...lefts) - Math.min(...lefts) > size * 0.6) return false;
+  /** The usual space between a line's words, where it has enough to judge by. */
+  const gapOf = ({ places }: ReadLine) => {
+    const gaps = places.slice(1).map((place, i) => place.box.x0 - places[i].box.x1).sort((a, b) => a - b);
+    return gaps.length >= 2 ? [gaps[gaps.length >> 1]] : [];
+  };
+  const full = inner.filter((line) => short(line) <= near);
+  // Lines ending on the very same pixel or two are hardly chance, above all three of them.
+  const flush = full.every((line) => short(line) <= Math.max(2, size * 0.1));
+  if (flush && full.length >= 3) return true;
+  const [natural = Math.min(...lines.flatMap(gapOf))] = gapOf(lines[lines.length - 1]);
+  const widest = Math.max(...full.flatMap(gapOf));
+  // Two such need only be stretched a little.
+  if (flush && full.length === 2 && full.every((line) => gapOf(line).some((gap) => gap >= natural + 0.5))) return true;
+  if (full.length >= 2) return widest > natural * 1.12 + 0.5;
+  // Two lines say less, so the stretching has to be plain to see.
+  return lines.length === 2 && full[0].places.length >= 5 && widest > natural * 1.3 + 0.5;
 }
 
 export type ReadProgress = (fraction: number, label: string) => void;
@@ -353,18 +531,37 @@ export async function readPicture(
   enlarged = 1,
 ): Promise<TextBlock[]> {
   onProgress?.(0, "Reading the words…");
-  const level = levelled(canvas);
-  const { lines: found, leaders } = await recognizeLines(worker, level.image);
+  const whole: Pixels = canvas.getContext("2d", { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
+  let level = levelled(canvas, whole, skewOf(inkMap(whole)));
+  let { lines: found, leaders } = await recognizeLines(worker, level.image);
   if (found.length === 0) return [];
+  // A picture with few words can't show its tilt until they have been found.
+  if (level.angle === 0) {
+    const tilt = tiltOf(found.map((line) => inkOfLine(whole, line.box)));
+    if (Math.abs(tilt.angle) >= 0.75 && tilt.gain >= 1.1) {
+      const before = found;
+      level = levelled(canvas, whole, tilt.angle);
+      ({ lines: found, leaders } = await recognizeLines(worker, level.image));
+      if (found.length === 0) return [];
+      surest(found, before, level.onto);
+    }
+  }
   const context = level.image.getContext("2d", { willReadFrequently: true })!;
   const pixels: Pixels = context.getImageData(0, 0, level.image.width, level.image.height);
 
+  // The picture with no underlines or highlights: they would join the letters up.
+  const bare: Pixels = { data: new Uint8ClampedArray(pixels.data), width: pixels.width, height: pixels.height };
   const lines: ReadLine[] = [];
   for (const line of found) {
-    const { ink, paper } = colorsOf(pixels, line.box);
-    const boxes = wordBoxes(pixels, line.words, line.box, ink, paper);
+    let { ink, paper } = colorsOf(pixels, line.box);
+    const printed = printedOn(pixels, line.box, ink, paper);
+    for (const { x0, x1, y0, y1, color, fill } of printed) {
+      unprint(bare, { x0, x1, top: () => y0, bottom: () => y1, fill: fill ? color : undefined }, ink, paper);
+    }
+    if (printed.length) ({ ink, paper } = colorsOf(bare, line.box));
+    const boxes = wordBoxes(bare, line.words, line.box, ink, paper);
     const places = line.words.map((word, index) => ({ text: word.text, box: boxes?.[index] ?? word.box }));
-    const words = places.flatMap((word) => inkWord(pixels, word.text, word.box, ink, paper, boxes ? 0 : 2) ?? []);
+    const words = places.flatMap((word) => inkWord(bare, word.text, word.box, ink, paper, boxes ? 0 : 2) ?? []);
     if (words.length === 0) continue;
     lines.push({
       ocr: line,
@@ -372,6 +569,7 @@ export async function readPicture(
       paper,
       places,
       words,
+      printed,
       box: {
         x0: Math.min(...words.map((word) => word.left)),
         y0: Math.min(...words.map((word) => word.top)),
@@ -385,9 +583,13 @@ export async function readPicture(
 
   const matcher = createMatcher(enlarged);
   const toMatch = [...lines].sort((a, b) => b.ocr.text.length - a.ocr.text.length).slice(0, MAX_MATCHED_LINES);
+  // A page reuses its fonts, and a short line says little about its own, so
+  // what longer lines matched is tried on the shorter ones too.
+  const seen = new Set<LibraryFamily>();
   for (const [index, line] of toMatch.entries()) {
     onProgress?.(0.4 + (index / toMatch.length) * 0.6, `Matching fonts, line ${index + 1} of ${toMatch.length}…`);
-    line.ranked = await matcher.rank(line.words);
+    line.ranked = await matcher.rank(line.words, [...seen]);
+    if (line.ranked[0] && seen.size < 6) seen.add(line.ranked[0].family);
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   settleFonts(lines);
@@ -406,9 +608,19 @@ export async function readPicture(
     line.match = match;
   }
 
+  const smear = Math.ceil(2 * enlarged);
   for (const line of lines) {
-    if (line.match) line.ink = trueInk(line, matcher.strength(line.match, line.words, enlarged));
-    line.ink = trueHue(pixels, line.box, line.ink, line.paper, Math.ceil(2 * enlarged));
+    if (line.match) {
+      // Where the print stands says better than the font does.
+      const { match } = line;
+      const reach = Math.max(2, match.fontSize * 0.1);
+      const under = line.printed.filter((each) => !each.fill && each.y0 > match.baseline - reach);
+      const rule = Math.min(Infinity, ...under.map((each) => each.y0));
+      const stands = footing(bare, line.box, match.baseline, reach, line.ink, line.paper, rule);
+      if (stands !== null) line.match = { ...match, baseline: stands };
+      line.ink = trueInk(line, matcher.strength(line.match!, line.words, enlarged));
+    }
+    line.ink = trueHue(bare, line.box, line.ink, line.paper, smear);
   }
 
   const byRaw = new Map<RawLine, ReadLine>();
@@ -441,11 +653,12 @@ export async function readPicture(
   });
 
   const bodySize = weightedMedianSize(raw);
+  const running = runningSpace(raw);
   const drafts: ParagraphDraft[] = [];
   for (const line of raw) {
     // Any paragraph so far may be the one this carries on: columns interleave.
     const fits = (draft: ParagraphDraft, align: BlockAlign) =>
-      canJoinParagraph({ align, lines: [{ ...draft.lines[draft.lines.length - 1], align }] }, { ...line, align }, bodySize);
+      canJoinParagraph({ align, lines: draft.lines.slice(-2).map((each) => ({ ...each, align })) }, { ...line, align }, bodySize, running);
     const home = drafts.findLast((draft) => fits(draft, "left") || fits(draft, "center"));
     if (home) home.lines.push(line);
     else drafts.push({ lines: [line], align: line.align });
@@ -457,6 +670,15 @@ export async function readPicture(
     return { x: px * pointsPerPixel, y: py * pointsPerPixel };
   };
 
+  /** The edge of the picture `size` clear of its sides, and the words' box kept inside it. */
+  const edged = (box: { x: number; right: number }, size: number) => {
+    const edge = size;
+    const width = box.right - box.x;
+    if (width <= 0 || width > pixels.width - edge * 2) return box;
+    const x = clamp(box.x, edge, pixels.width - edge - width);
+    return { x, right: x + width };
+  };
+
   return drafts.flatMap((draft): TextBlock[] => {
     const text = joinParagraphLines(draft.lines);
     if (!text) return [];
@@ -464,25 +686,52 @@ export async function readPicture(
     const [first] = draft.lines;
     const last = draft.lines[draft.lines.length - 1];
     const fontSize = first.fontSize;
-    const starts = draft.lines.map((line) => place(line.x, line.y + line.height));
+    // Words in a colour of their own, a link say.
+    const shades = read.map((line) =>
+      line.places.flatMap((place, word) => {
+        if (place.text.length < 2) return [];
+        const own = colorsOf(bare, place.box);
+        const shade = trueHue(bare, place.box, own.ink, own.paper, smear);
+        return dyed(shade, read[0].ink) ? [{ word, color: toHex(shade) }] : [];
+      }),
+    );
+    // A block whose box runs off the picture is held inside it, a word's width clear of its sides.
+    const held = draft.lines.map((each) => edged({ x: each.x, right: each.endX }, each.fontSize));
+    const starts = draft.lines.map((each, index) => place(held[index].x, each.y + each.height));
     const x = Math.min(...starts.map((start) => start.x));
-    const right = Math.max(...draft.lines.map((line, index) => starts[index].x + line.endX - line.x));
+    const right = Math.max(...held.map((box, index) => starts[index].x + box.right - box.x));
+    // A line the reader padded out with paper is no wider than its words.
+    const inked = draft.lines.map((each, index) => ({
+      x0: byRaw.get(each)!.box.x0 * pointsPerPixel + held[index].x - each.x,
+      x1: byRaw.get(each)!.box.x1 * pointsPerPixel + held[index].x - each.x,
+      level: each.y + each.height,
+    }));
+    const wordsLeft = Math.min(...inked.map((ink) => place(ink.x0, ink.level).x));
+    const wordsRight = Math.max(
+      ...inked.map((ink, index) => starts[index].x + ink.x1 - held[index].x),
+    );
     const y = starts[0].y - fontSize;
     const lineHeight =
       draft.lines.length > 1 ? clamp((last.y - first.y) / ((draft.lines.length - 1) * fontSize), 0.9, 2.25) : 1.2;
     const spacings = read.map((line) => line.match!.letterSpacing).sort((a, b) => a - b);
     const spacing = clamp(spacings[spacings.length >> 1], -0.05, 0.3);
+    const justified = justifiedText(read);
+    // The other faces the matcher found plausible for this text, kept so the
+    // print itself can be asked again when new words are set in it.
+    const candidates = [...new Set([first.fontFamily, ...read[0].ranked.map((each) => each.family.id)])].slice(0, 4);
     const style: BlockStyle = {
       fontSize: round(fontSize),
       // The matched library family, by its own id.
       fontFamily: first.fontFamily,
       fontName: first.fontName,
       letterSpacing: Math.abs(spacing) > 0.012 ? round(spacing, 3) : undefined,
+      candidates: candidates.length > 1 ? candidates : undefined,
       bold: first.bold,
       italic: first.italic,
       color: toHex(read[0].ink),
-      align: alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
+      align: justified ? "left" : alignmentOf(read, lines.filter((line) => !read.includes(line)), pixels),
       lineHeight: round(lineHeight),
+      width: round(Math.max(4, wordsRight - wordsLeft)),
     };
     return [
       {
@@ -500,8 +749,9 @@ export async function readPicture(
         ocr: true,
         original: { ...style },
         angle: level.angle || undefined,
+        justified: justified || undefined,
         lines: draft.lines.map((line, index) => {
-          const { box, places } = read[index];
+          const { box, places, printed, match } = read[index];
           const height = (box.y1 - box.y0) * pointsPerPixel;
           const baseline = line.y + line.height;
           const start = starts[index];
@@ -519,7 +769,7 @@ export async function readPicture(
             text: line.raw,
             x: round(start.x),
             baseline: round(start.y),
-            width: round(line.endX - line.x),
+            width: round(held[index].right - held[index].x),
             top: round(start.y - (baseline - box.y0 * pointsPerPixel)),
             height: round(height),
             words: places.map((word) => ({
@@ -528,6 +778,17 @@ export async function readPicture(
               width: round((word.box.x1 - word.box.x0) * pointsPerPixel),
             })),
             leader: leader ? ([round(along(leader.x0)), round(along(leader.x1))] as [number, number]) : undefined,
+            rules: printed.length
+              ? printed.map((each) => ({
+                  from: round(along(each.x0)),
+                  to: round(along(each.x1)),
+                  top: round((each.y0 - match!.baseline) / match!.fontSize, 3),
+                  bottom: round((each.y1 - match!.baseline) / match!.fontSize, 3),
+                  color: toHex(each.color),
+                  skips: each.skips,
+                }))
+              : undefined,
+            tints: shades[index].length ? shades[index] : undefined,
           };
         }),
       },
@@ -568,10 +829,18 @@ export function displayImage(bitmap: ImageBitmap): string {
   return drawBitmap(bitmap, Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height))).toDataURL("image/jpeg", 0.92);
 }
 
+/**
+ * Whether the picture holds small lettering the first reading would miss:
+ * either the usual lettering is small, or — a headline over fine print —
+ * the smaller lettering is, even when most letters are large.
+ */
 function smallPrint(canvas: HTMLCanvasElement) {
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  const height = letterHeight(inkMap(context.getImageData(0, 0, canvas.width, canvas.height)));
-  return height > 0 && height < 14;
+  const map = inkMap(context.getImageData(0, 0, canvas.width, canvas.height));
+  const usual = letterHeight(map);
+  if (usual > 0 && usual < 14) return true;
+  const small = smallLetterHeight(map);
+  return small > 0 && small < 10;
 }
 
 export async function analyzeImage(
@@ -593,7 +862,7 @@ export async function analyzeImage(
   let canvas = drawBitmap(bitmap, scale);
   // Small print in a large picture, as in a desktop screenshot, is read enlarged too.
   if (scale === 1 && smallPrint(canvas)) {
-    scale = Math.min(2, 3200 / longest);
+    scale = Math.min(3, 3600 / longest);
     canvas = drawBitmap(bitmap, scale);
   }
 
@@ -613,19 +882,16 @@ export async function analyzeImage(
       Math.max(1, scale),
     );
     const image = displayImage(bitmap);
-    return {
-      pages: [
-        {
-          id: newId("page"),
-          sourcePageIndex: 0,
-          width: round(width),
-          height: round(height),
-          background: "#ffffff",
-          blocks: blocks.slice(0, 400),
-        },
-      ],
-      images: { 0: image },
+    const page = {
+      id: newId("page"),
+      sourcePageIndex: 0,
+      width: round(width),
+      height: round(height),
+      background: "#ffffff",
+      blocks: blocks.slice(0, 400),
     };
+    settleColumns(page);
+    return { pages: [page], images: { 0: image } };
   } finally {
     bitmap.close();
     await worker.terminate();

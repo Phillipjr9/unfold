@@ -1,16 +1,24 @@
 /**
- * Hands a PDF from one page to the next: homepage to workspace, or workspace to
- * the OCR tool. It is held in memory only, so it survives the client-side
+ * Hands work from one page to the next: the home page or the tools page to the
+ * workspace. It is held in memory only, so it survives the client-side
  * navigation but never a reload.
  */
-let pending: File | null = null;
+export type Handoff = {
+  file?: File;
+  /** Open the sample brief instead of a file. */
+  sample?: boolean;
+  /** An edit to run once the document is open. */
+  instruction?: string;
+};
 
-export function setPendingPdf(file: File): void {
-  pending = file;
+let pending: Handoff | null = null;
+
+export function setHandoff(next: Handoff): void {
+  pending = next;
 }
 
-export function takePendingPdf(): File | null {
-  const file = pending;
+export function takeHandoff(): Handoff | null {
+  const handoff = pending;
   pending = null;
-  return file;
+  return handoff;
 }

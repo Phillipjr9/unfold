@@ -23,12 +23,15 @@ import { fontsVersion, matchLibraryFamily, registerLibraryFaces, subscribeFonts 
 import { resolveFont } from "@/lib/fonts/resolve";
 import { addFont, FONT_FILES, isFontFile, removeFont, restoreFonts } from "@/lib/fonts/user";
 import type { Composed } from "@/lib/image/compose";
+import { displaySizeOf } from "@/lib/fonts/layout";
 import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
+import { sizeInFont } from "@/lib/image/resize";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
-import { takePendingPdf } from "@/lib/pending-file";
+import { takeHandoff } from "@/lib/pending-file";
 import {
+  type AiEdit,
   type AiScope,
   type AiStatus,
   type AskResponse,
@@ -40,14 +43,20 @@ import {
   type RevisionSummary,
   type SourceType,
   type TextBlock,
+  type TextLine,
   MAX_FILE_BYTES,
   MAX_PAGES,
 } from "@/lib/types";
 import { apiFetch, apiJson, createProject, savesInBrowser } from "@/lib/workspace-client";
 import { Inspector } from "./Inspector";
+import {
+  buildSegments,
+  proposalEditText,
+  proposalEditWillChange,
+} from "./proposal";
 import { PageCanvas } from "./PageCanvas";
 import { ProjectSidebar } from "./ProjectSidebar";
-import type { AiMessage, BlockStylePatch } from "./types";
+import type { AiMessage, AiProposal, BlockStylePatch } from "./types";
 
 type BusyState = { label: string; percent?: number };
 type NoticeKind = "success" | "error" | "info";
@@ -59,7 +68,7 @@ const FALLBACK_AI_STATUS: AiStatus = {
   label: "Local engine",
   generative: false,
   model: null,
-  hint: "Built-in editing handles polish, tone, tightening, plain language, bullets, and find-and-replace. Connect a model key on the server for freeform rewrites and translation.",
+  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {
@@ -126,14 +135,15 @@ const sameFamily = (a: string, b: string | undefined) =>
 
 /**
  * Slight letter spacing only fits a block's printed font to its printed width,
- * so it is dropped with that font. Wide spacing is part of the design.
+ * so it is dropped with that font. Wide spacing is part of the design. A font
+ * matched to a picture can need more fitting than one the file names.
  */
 function spacingFor(block: TextBlock, next: Pick<TextBlock, "fontFamily" | "docFont">) {
   const same = (font: Pick<TextBlock, "fontFamily" | "docFont">) =>
     font.docFont || next.docFont ? font.docFont === next.docFont : font.fontFamily === next.fontFamily;
   if (block.original && same(block.original)) return block.original.letterSpacing;
   if (same(block)) return block.letterSpacing;
-  return Math.abs(block.letterSpacing ?? 0) < 0.05 ? undefined : block.letterSpacing;
+  return Math.abs(block.letterSpacing ?? 0) < (block.ocr ? 0.1 : 0.05) ? undefined : block.letterSpacing;
 }
 
 /**
@@ -247,27 +257,29 @@ function IconButton({
   );
 }
 
+/**
+ * A slim status pill, never a full-page modal: work going on must not cover
+ * the page being worked on. A picture being read is shown by ScanSurface.
+ */
 function BusyOverlay({ busy }: { busy: BusyState }) {
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-paper/70 px-4 backdrop-blur-sm"
+      className="pointer-events-none fixed left-1/2 top-4 z-[70] w-[min(92vw,340px)] -translate-x-1/2"
       role="status"
       aria-live="polite"
       aria-busy="true"
     >
-      <div className="w-full max-w-sm rounded-[26px] border border-ink/10 bg-paper-3 p-6 shadow-2xl">
-        <div className="flex items-center gap-3">
-          <span className="spinner spinner-lg flex-none text-flame" aria-hidden="true" />
-          <div>
-            <p className="font-serif text-xl leading-tight">
-              {busy.percent === undefined ? "Reopening your page…" : "Working on it."}
-            </p>
-            <p className="mt-0.5 text-xs text-soft">
-              Please keep this tab open.
-            </p>
-          </div>
+      <div className="rounded-2xl border border-ink/10 bg-paper-3/95 px-4 py-3 shadow-xl">
+        <div className="flex items-center gap-2.5">
+          <span className="spinner flex-none text-flame" aria-hidden="true" />
+          <p className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5">{busy.label}</p>
+          {typeof busy.percent === "number" ? (
+            <span className="flex-none text-[12px] tabular-nums text-soft">
+              {clamp(busy.percent, 0, 100)}%
+            </span>
+          ) : null}
         </div>
-        <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-ink/10">
+        <div className="mt-2 h-1 overflow-hidden rounded-full bg-ink/10">
           {typeof busy.percent === "number" ? (
             <div
               className="h-full rounded-full bg-flame transition-[width] duration-300"
@@ -277,7 +289,48 @@ function BusyOverlay({ busy }: { busy: BusyState }) {
             <div className="h-full w-1/3 animate-pulse rounded-full bg-flame" />
           )}
         </div>
-        <p className="mt-3 text-sm leading-6 text-soft">{busy.label}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The uploaded picture itself, being scanned: a beam travels down it as the
+ * reading advances (over a slow step it keeps sweeping), so opening a picture
+ * looks like the picture is being read — not like the page is loading.
+ */
+function ScanSurface({ scan }: { scan: { url: string; percent: number; label: string } }) {
+  const percent = clamp(scan.percent, 0, 100);
+  const corner = "absolute h-6 w-6 border-flame";
+  return (
+    <div
+      className="pointer-events-none fixed inset-0 z-[60] flex items-center justify-center bg-ink/[0.08] px-4"
+      role="status"
+      aria-live="polite"
+      aria-label={`Scanning the picture: ${scan.label}`}
+    >
+      <div>
+        <div className="relative inline-block shadow-2xl">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={scan.url} alt="" className="block max-h-[74vh] w-auto max-w-[92vw] bg-white" />
+          <div aria-hidden="true" className="absolute inset-0 overflow-hidden">
+            <div className="scan-ambient absolute inset-x-0 h-28 bg-gradient-to-b from-transparent via-flame/[0.09] to-transparent" />
+            <div
+              className="absolute inset-x-0 transition-[top] duration-300 ease-out"
+              style={{ top: `${percent}%` }}
+            >
+              <div className="h-[3px] w-full bg-flame shadow-[0_0_16px_3px_rgba(229,84,43,0.55)]" />
+              <div className="h-14 w-full bg-gradient-to-b from-flame/[0.16] to-transparent" />
+            </div>
+            <span className={`${corner} left-2 top-2 border-l-[3px] border-t-[3px]`} />
+            <span className={`${corner} right-2 top-2 border-r-[3px] border-t-[3px]`} />
+            <span className={`${corner} bottom-2 left-2 border-b-[3px] border-l-[3px]`} />
+            <span className={`${corner} bottom-2 right-2 border-b-[3px] border-r-[3px]`} />
+          </div>
+        </div>
+        <p className="mt-3 text-center text-[13px] font-medium text-ink">
+          {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+        </p>
       </div>
     </div>
   );
@@ -337,7 +390,12 @@ export function Workspace() {
   // The imported file: untouched PDF pages are copied from it, and pictures
   // are exported at its full size.
   const sourceRef = useRef<ArrayBuffer | null>(null);
+  // The same, for drawing a PDF's page again when its own words have moved.
+  const [pdfSource, setPdfSource] = useState<ArrayBuffer | null>(null);
+  // The imported picture, for drawing its page again at full size.
+  const [pictureFile, setPictureFile] = useState<ArrayBuffer | null>(null);
   const [sourceType, setSourceType] = useState<SourceType>("application/pdf");
+  const [pictureSource, setPictureSource] = useState<{ data: ArrayBuffer; type: string } | null>(null);
   const [fonts, setFonts] = useState<DocumentFont[]>([]);
   const [pageImages, setPageImages] = useState<Record<number, string>>({});
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -358,6 +416,8 @@ export function Workspace() {
   // Interface --------------------------------------------------------------
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
   const [busy, setBusy] = useState<BusyState | null>(null);
+  /** The picture currently being read, shown under the scanning beam. */
+  const [scanState, setScanState] = useState<{ url: string; percent: number; label: string } | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const noticeFileRef = useRef<string | null>(null);
@@ -371,18 +431,23 @@ export function Workspace() {
   const [addTextMode, setAddTextMode] = useState(false);
   // How the changed text of a picture was last drawn, for the font note.
   const [composed, setComposed] = useState<Map<string, Composed> | null>(null);
+  // The size changed text is set at on screen, where it was shrunk to stay in its place.
+  const [fitted, setFitted] = useState<{ of: unknown; sizes: Map<string, number> } | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [mobileFilesOpen, setMobileFilesOpen] = useState(false);
   // Something worth knowing about how the file on screen was read.
   const [docNotice, setDocNotice] = useState<string | null>(null);
-  const [overflowWarning, setOverflowWarning] = useState(false);
 
   // AI ---------------------------------------------------------------------
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState<AiMessage | null>(null);
+  /** Edits the AI proposed but the person has not applied yet. */
+  const [aiProposal, setAiProposal] = useState<AiProposal | null>(null);
   const [aiScope, setAiScope] = useState<AiScope>("document");
   const [aiInstruction, setAiInstruction] = useState("");
+  /** An edit typed on the home page, waiting for its document to open. */
+  const [queuedEdit, setQueuedEdit] = useState<{ projectId: string; instruction: string } | null>(null);
   const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
@@ -419,6 +484,56 @@ export function Workspace() {
   // refreshed from event handlers, never read from refs during render.
   const canUndo = historyState.canUndo;
   const canRedo = historyState.canRedo;
+
+  // The page as its editor last set it: blocks may stand elsewhere, or be drawn smaller, than they are stored.
+  const [displayed, setDisplayed] = useState<{ of: unknown; page: PageState } | null>(null);
+  const reportDisplayed = useCallback(
+    (set: PageState) => {
+      setDisplayed((was) => (was && was.of === activePage && was.page.blocks.length === set.blocks.length && set.blocks.every((block, index) => block === was.page.blocks[index]) ? was : { of: activePage, page: set }));
+    },
+    [activePage],
+  );
+  // The size a block's letters are drawn at: smaller than its size where its words were shrunk to stay in their place.
+  const shownAs = useCallback(
+    (block: TextBlock | null) => {
+      if (!block) return block;
+      const shown = displayed?.of === activePage ? (displayed.page.blocks.find((each) => each.id === block.id) ?? block) : block;
+      // What was typed is offered as typed, not with the size its words were set at to stay in their place.
+      return shown.fittedSize === undefined ? shown : { ...shown, fontSize: block.fontSize };
+    },
+    [displayed, activePage],
+  );
+  // A size the user types is used as it is, also where the words had been set smaller to stay in their place.
+  const chosenSizeOf = useCallback((block: TextBlock) => {
+    const { fittedSize, ...rest } = block;
+    if (block.fittedSize !== undefined) rest.fontSize = Math.min(block.fontSize, block.fittedSize);
+    return rest;
+  }, []);
+  // Words set smaller to stay in their place are said so: the size they were printed in, where they are.
+  const fittedFromOf = (block: TextBlock) => {
+    const set = chosenSizeOf(block);
+    const shown = shownAs(block);
+    // Words set afresh in their place say so too: smaller, or as large as they were printed.
+    const smaller = shown?.reset ? (shown.fittedSize ?? Infinity) : Math.min(shown?.fittedSize ?? Infinity, fitted?.of === activePage ? (fitted.sizes.get(block.id) ?? Infinity) : Infinity);
+    return smaller < set.fontSize - 0.05 ? set.fontSize : undefined;
+  };
+  const drawnSizeOf = (block: TextBlock, drawn?: number) => {
+    const shown = shownAs(block);
+    const chosen = chosenSizeOf(block).fontSize;
+    // Words set afresh where a picture's printed ones could not take them: the size they are set at.
+    const setAfresh = shown?.reset ? (shown.fittedSize ?? shown.displaySize ?? drawn) : undefined;
+    if (setAfresh !== undefined) return Math.min(chosen, setAfresh);
+    return Math.min(chosen, drawn ?? Infinity, shown?.fittedSize ?? Infinity, shown?.displaySize ?? displaySizeOf(block));
+  };
+  const reportFitted = useCallback(
+    (sizes: Map<string, number>) => {
+      setFitted((was) => {
+        if (was && was.sizes.size === sizes.size && [...sizes].every(([id, size]) => was.sizes.get(id) === size)) return was;
+        return { of: activePage, sizes };
+      });
+    },
+    [activePage],
+  );
 
   // Helpers ----------------------------------------------------------------
   const refreshHistoryFlags = () => {
@@ -531,6 +646,9 @@ export function Workspace() {
     documentFonts: DocumentFont[],
   ) => {
     sourceRef.current = source;
+    setPictureFile(type === "application/pdf" ? null : source);
+    setPdfSource(type === "application/pdf" ? source : null);
+    setPictureSource(type === "application/pdf" ? null : { data: source, type });
     setSourceType(type);
     setFonts(documentFonts);
     releaseDocumentFonts(documentFonts);
@@ -552,6 +670,7 @@ export function Workspace() {
     setAddTextMode(false);
     setZoom(1);
     setAiMessage(null);
+    setAiProposal(null);
     setAiInstruction("");
     setAiScope("document");
     setDocNotice(null);
@@ -575,6 +694,9 @@ export function Workspace() {
     pagesRef.current = [];
     projectIdRef.current = null;
     sourceRef.current = null;
+    setPictureFile(null);
+    setPdfSource(null);
+    setPictureSource(null);
     setFonts([]);
     releaseDocumentFonts([]);
     pastRef.current = [];
@@ -590,6 +712,7 @@ export function Workspace() {
     setSelectedBlockId(null);
     setRevisions([]);
     setAiMessage(null);
+    setAiProposal(null);
     setAiInstruction("");
     setAiScope("document");
     setAddTextMode(false);
@@ -656,11 +779,18 @@ export function Workspace() {
 
     const picture = type !== "application/pdf";
     setBusy({ label: picture ? "Opening the picture…" : "Opening the PDF…", percent: 2 });
+    // The picture itself is shown being scanned, beam synced to the reading,
+    // so opening it never looks like the page is merely loading.
+    const scanUrl = picture ? URL.createObjectURL(new Blob([buffer], { type })) : null;
+    if (scanUrl) setScanState({ url: scanUrl, percent: 2, label: "Opening the picture…" });
     try {
-      const progress = (percent: number, label: string) => setBusy({ percent, label });
+      const progress = (percent: number, label: string) => {
+        setBusy({ percent, label });
+        setScanState((was) => (was ? { ...was, percent, label } : was));
+      };
       const analyzed = picture
         ? { ...(await analyzeImage(buffer, type, progress)), fonts: [], scannedPages: 0, unreadScans: 0 }
-        : await analyzePdf(buffer, progress);
+        : await analyzePdf(buffer, progress, { rereadUnseen: true });
       if (analyzed.pages.length === 0) {
         throw new Error("No pages were found in that file.");
       }
@@ -675,6 +805,19 @@ export function Workspace() {
       const detail: ProjectDetail = { ...project, pages: analyzed.pages };
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
+      // A picture's words were read by OCR, which misreads look-alike
+      // characters. When a model is connected it checks the reading straight
+      // away and offers corrections preview-first, like any other AI edit —
+      // the scan's text is never silently overwritten.
+      const checkReading = picture && hasText && aiStatus?.generative === true;
+      if (checkReading) {
+        setQueuedEdit({
+          projectId: project.id,
+          instruction:
+            "This text was read automatically from a picture, so it may contain misreadings. Check every line for likely reading errors: digits read as letters or letters as digits (0/O, 1/l/I, 5/S, 8/B), mangled names, broken dates or amounts, and words no dictionary would produce. Propose a correction only where a reading is genuinely implausible; leave everything else exactly as it is, and never change a number or name that looks internally consistent.",
+        });
+      }
+
       if (!hasText) {
         setDocNotice(
           `No text could be read from this ${picture ? "picture" : "file"}. You can still add text on top and download it.`,
@@ -683,15 +826,18 @@ export function Workspace() {
       } else if (picture || analyzed.scannedPages > 0) {
         setDocNotice(
           `${picture ? "This is a picture" : "This file has scanned pages"}, so Unfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
-            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""
+            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""}${checkReading ? " Unfold AI is checking this reading for misreadings — any corrections will be offered for you to accept or discard." : ""}
           }`,
         );
         showNotice("success", `${fileName} is ready to edit.`);
       } else {
         showNotice("success", `${fileName} is ready to edit.`);
       }
+      return project.id;
     } finally {
       setBusy(null);
+      setScanState(null);
+      if (scanUrl) URL.revokeObjectURL(scanUrl);
       setLoadingWorkspace(false);
     }
   };
@@ -728,33 +874,35 @@ export function Workspace() {
     await removeFont(id);
   };
 
-  const handleFile = async (file: File) => {
+  /** Opens a file, and resolves to its project id if it became a document. */
+  const handleFile = async (file: File): Promise<string | null> => {
     if (isFontFile(file.name)) {
       await addFontFiles([file]);
-      return;
+      return null;
     }
     const type = sourceTypeOf(file);
     if (!type) {
       showNotice("error", "That file type isn’t supported. Choose a PDF, JPEG, or PNG.");
-      return;
+      return null;
     }
     if (file.size === 0) {
       showNotice("error", "That file is empty.");
-      return;
+      return null;
     }
     if (file.size > MAX_FILE_BYTES) {
       showNotice(
         "error",
         `That file is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
       );
-      return;
+      return null;
     }
 
     try {
       const buffer = await file.arrayBuffer();
-      await importBuffer(buffer, file.name, titleFromFileName(file.name), type);
+      return await importBuffer(buffer, file.name, titleFromFileName(file.name), type);
     } catch (error) {
       showNotice("error", getErrorMessage(error));
+      return null;
     }
   };
 
@@ -763,10 +911,11 @@ export function Workspace() {
     setBusy({ label: "Setting up a sample brief…", percent: 1 });
     try {
       const buffer = await buildSamplePdf();
-      await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
+      return await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
     } catch (error) {
       setLoadingWorkspace(false);
       showNotice("error", getErrorMessage(error));
+      return null;
     } finally {
       setBusy(null);
     }
@@ -928,12 +1077,86 @@ export function Workspace() {
     updateSelectedBlock((block) => ({ ...block, text }));
   };
 
+  // Text typed in place on the page, for the block double-clicked there.
+  const updateBlockText = (blockId: string, text: string) => {
+    if (!activePage) return;
+    const pageId = activePage.id;
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id === pageId
+          ? {
+              ...page,
+              blocks: page.blocks.map((block) => (block.id === blockId ? syncBlock({ ...block, text }) : block)),
+            }
+          : page,
+      ),
+    );
+  };
+
+  // Move a block where its words should stand, keeping it on the page. What was printed there stays where it was
+  // printed (`printed`), so the old words are still taken out there when the page is drawn.
+  const moveBlock = (blockId: string, dx: number, dy: number) => {
+    if (!activePage || (!dx && !dy)) return;
+    const pageId = activePage.id;
+    const shiftLine = (line: TextLine, mx: number, my: number): TextLine => ({
+      ...line,
+      x: line.x + mx,
+      baseline: line.baseline + my,
+      ...(line.top === undefined ? {} : { top: line.top + my }),
+      ...(line.words ? { words: line.words.map((word) => ({ ...word, x: word.x + mx })) } : {}),
+    });
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id !== pageId
+          ? page
+          : {
+              ...page,
+              blocks: page.blocks.map((block) => {
+                if (block.id !== blockId) return block;
+                const mx = clamp(dx, -block.x, Math.max(0, page.width - 12 - block.x));
+                const my = clamp(dy, -block.y, Math.max(0, page.height - 12 - block.y));
+                if (!mx && !my) return block;
+                return {
+                  ...block,
+                  edited: true,
+                  x: block.x + mx,
+                  y: block.y + my,
+                  column: block.column === undefined ? undefined : block.column + mx,
+                  limit: undefined,
+                  displaySize: undefined,
+                  fittedSize: undefined,
+                  printed: block.printed?.length
+                    ? block.printed
+                    : block.lines?.map((line) => ({ ...line, words: line.words?.map((word) => ({ ...word })) })),
+                  lines: block.lines?.map((line) => shiftLine(line, mx, my)),
+                };
+              }),
+            },
+      ),
+    );
+  };
+
   const updateSelectedStyle = (patch: BlockStylePatch) => {
     if (!activePage) return;
+    // A picture's words in another font are resized to look as big as before.
+    const page = activePage;
+    const was = selectedBlock;
+    const resize = patch.fontFamily !== undefined && patch.fontSize === undefined && was?.ocr && !was.isNew;
     updateSelectedBlock((block) => {
       const next: TextBlock = { ...block };
+      // A size or face chosen now stands in place of one the words were set smaller in.
+      if (block.fittedSize !== undefined && (patch.fontSize !== undefined || patch.fontFamily !== undefined)) {
+        next.fontSize = Math.min(block.fontSize, block.fittedSize);
+        delete next.fittedSize;
+        delete next.autoSize;
+      }
+      // Words set afresh in their place are set the way they were printed once a size or face is chosen for them.
+      if (block.reset && (patch.fontSize !== undefined || patch.fontFamily !== undefined)) delete next.reset;
 
-      if (patch.fontSize !== undefined) next.fontSize = clamp(patch.fontSize, 4, 200);
+      if (patch.fontSize !== undefined) {
+        next.fontSize = clamp(patch.fontSize, 4, 200);
+        delete next.displaySize;
+      }
       if (patch.fontFamily !== undefined) {
         next.letterSpacing = spacingFor(block, { fontFamily: patch.fontFamily, docFont: patch.docFont });
         next.fontFamily = patch.fontFamily;
@@ -980,6 +1203,27 @@ export function Workspace() {
 
       return next;
     });
+    if (!resize || !was) return;
+    const chosen = { ...was, fontFamily: patch.fontFamily!, fontName: patch.fontName, docFont: patch.docFont };
+    chosen.letterSpacing = spacingFor(was, chosen);
+    void sizeInFont(page, was, chosen, fonts).then((fontSize) =>
+      applyPages(
+        (previous) =>
+          previous.map((other) =>
+            other.id === page.id
+              ? {
+                  ...other,
+                  blocks: other.blocks.map((block) =>
+                    block.id === was.id && block.fontFamily === chosen.fontFamily && block.docFont === chosen.docFont
+                      ? syncBlock({ ...block, fontSize, autoSize: fontSize })
+                      : block,
+                  ),
+                }
+              : other,
+          ),
+        { record: false },
+      ),
+    );
   };
 
   const resetSelectedBlock = () => {
@@ -1088,11 +1332,204 @@ export function Workspace() {
     }
   };
 
+  /**
+   * Land a set of AI edits in the document: a picture's words given another
+   * font (and no size) are resized to match, the result becomes undoable,
+   * and a version snapshot is saved under the instruction that made it.
+   */
+  const applyAiEdits = async (
+    edits: AiEdit[],
+    meta: {
+      instruction: string;
+      message: string;
+      engineLabel: string;
+      fallbackReason?: string | null;
+    },
+    activeProjectId: string,
+  ): Promise<boolean> => {
+    const editMap = new Map(edits.map((edit) => [edit.blockId, edit] as const));
+    const edited = (block: TextBlock) => {
+      const edit = editMap.get(block.id);
+      if (!edit) return block;
+      const next: TextBlock = {
+        ...block,
+        ...(typeof edit.text === "string" ? { text: edit.text } : {}),
+        ...(edit.style ?? {}),
+      };
+      if (edit.style?.fontFamily !== undefined) {
+        Object.assign(next, withRequestedFont(block, edit.style, fonts));
+      }
+      return syncBlock(next);
+    };
+    // A picture's words given another font, and no size, are resized to match.
+    const sizes = new Map<string, number>();
+    for (const page of pagesRef.current) {
+      for (const block of page.blocks) {
+        const style = editMap.get(block.id)?.style;
+        if (!block.ocr || block.isNew || style?.fontFamily === undefined || style.fontSize !== undefined) continue;
+        const next = edited(block);
+        if (next.fontFamily !== block.fontFamily || next.docFont !== block.docFont) {
+          sizes.set(block.id, await sizeInFont(page, block, next, fonts));
+        }
+      }
+    }
+    if (projectIdRef.current !== activeProjectId) return false;
+    applyPages((previous) =>
+      previous.map((page) => ({
+        ...page,
+        blocks: page.blocks.map((block) => {
+          const fontSize = sizes.get(block.id);
+          const next = edited(block);
+          return fontSize === undefined ? next : syncBlock({ ...next, fontSize, autoSize: fontSize });
+        }),
+      })),
+    );
+    setAiMessage({
+      role: "assistant",
+      text: meta.message,
+      engine: meta.engineLabel,
+      count: edits.length,
+      note:
+        meta.fallbackReason && meta.fallbackReason !== meta.message
+          ? meta.fallbackReason
+          : null,
+      at: stampNow(),
+    });
+    setAiInstruction("");
+    await createRevision(`AI · ${meta.instruction}`, activeProjectId);
+    return true;
+  };
+
+  /** Apply the ticked edits in the pending proposal, skipping stale ones. */
+  const acceptAiProposal = async () => {
+    if (!aiProposal || aiBusy) return;
+    const activeProjectId = projectIdRef.current;
+    if (!activeProjectId) return;
+    const proposal = aiProposal;
+    setAiBusy(true);
+    try {
+      const currentById = new Map<string, TextBlock>();
+      for (const page of pagesRef.current) {
+        for (const block of page.blocks) currentById.set(block.id, block);
+      }
+      const ticked = proposal.edits.filter(proposalEditWillChange);
+      const fresh = ticked.filter((edit) => {
+        const current = currentById.get(edit.blockId);
+        return current !== undefined && current.text === edit.beforeText;
+      });
+      const stale = ticked.length - fresh.length;
+      if (fresh.length === 0) {
+        setAiProposal(null);
+        setAiMessage({
+          role: "assistant",
+          text:
+            stale > 0
+              ? "Those blocks changed after the proposal was made, so nothing was applied. Ask again when you’re ready."
+              : "No changes were ticked, so nothing was applied.",
+          engine: proposal.engineLabel,
+          count: 0,
+          at: stampNow(),
+        });
+        return;
+      }
+      const plainEdits: AiEdit[] = fresh
+        .map((edit) => {
+          const plain: AiEdit = { blockId: edit.blockId };
+          const text = proposalEditText(edit);
+          if (text !== undefined && text !== edit.beforeText) {
+            plain.text = text;
+          }
+          if (edit.style !== undefined && edit.accepted) {
+            plain.style = edit.style;
+          }
+          return plain;
+        })
+        .filter(
+          (edit) =>
+            edit.text !== undefined ||
+            (edit.style !== undefined &&
+              Object.keys(edit.style).length > 0),
+        );
+      const message =
+        stale > 0
+          ? `${proposal.message.replace(/[.\\s]+$/, "")} · ${stale} ${stale === 1 ? "change was" : "changes were"} skipped because that block changed after the proposal was made.`
+          : proposal.message;
+      const applied = await applyAiEdits(
+        plainEdits,
+        {
+          instruction: proposal.instruction,
+          message,
+          engineLabel: proposal.engineLabel,
+          fallbackReason: proposal.fallbackReason,
+        },
+        activeProjectId,
+      );
+      if (applied && projectIdRef.current === activeProjectId) {
+        setAiProposal(null);
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const rejectAiProposal = () => {
+    if (aiBusy) return;
+    const engineLabel = aiProposal?.engineLabel;
+    setAiProposal(null);
+    setAiMessage({
+      role: "assistant",
+      text: "Proposal discarded — nothing was changed.",
+      engine: engineLabel,
+      count: 0,
+      at: stampNow(),
+    });
+  };
+
+  /** Tick or untick one changed run inside a block's proposed text. */
+  const toggleAiProposalHunk = (
+    blockId: string,
+    segmentIndex: number,
+    accepted: boolean,
+  ) => {
+    setAiProposal((previous) =>
+      previous === null
+        ? previous
+        : {
+            ...previous,
+            edits: previous.edits.map((edit) =>
+              edit.blockId !== blockId || !edit.segments
+                ? edit
+                : {
+                    ...edit,
+                    segments: edit.segments.map((segment, index) =>
+                      index === segmentIndex && segment.kind === "change"
+                        ? { ...segment, accepted }
+                        : segment,
+                    ),
+                  },
+            ),
+          },
+    );
+  };
+
+  const toggleAiProposalEdit = (blockId: string, accepted: boolean) => {
+    setAiProposal((previous) =>
+      previous === null
+        ? previous
+        : {
+            ...previous,
+            edits: previous.edits.map((edit) =>
+              edit.blockId === blockId ? { ...edit, accepted } : edit,
+            ),
+          },
+    );
+  };
+
   const runAi = async (
     instructionOverride?: string,
     scopeOverride?: AiScope,
     idsOverride?: string[],
-  ) => {
+  ): Promise<{ failed: boolean; text: string } | undefined> => {
     if (!projectId || aiBusy) return;
     const activeProjectId = projectIdRef.current;
     if (!activeProjectId) return;
@@ -1123,6 +1560,7 @@ export function Workspace() {
 
     setAiBusy(true);
     setAiMessage(null);
+    setAiProposal(null);
 
     try {
       const payload = {
@@ -1167,41 +1605,41 @@ export function Workspace() {
       );
 
       if (usableEdits.length > 0) {
-        const editMap = new Map(
-          usableEdits.map((edit) => [edit.blockId, edit] as const),
-        );
-        applyPages((previous) =>
-          previous.map((page) => ({
-            ...page,
-            blocks: page.blocks.map((block) => {
-              const edit = editMap.get(block.id);
-              if (!edit) return block;
-              const next: TextBlock = {
-                ...block,
-                ...(typeof edit.text === "string" ? { text: edit.text } : {}),
-                ...(edit.style ?? {}),
-              };
-              if (edit.style?.fontFamily !== undefined) {
-                Object.assign(next, withRequestedFont(block, edit.style, fonts));
-              }
-              return syncBlock(next);
-            }),
-          })),
-        );
-
-        setAiMessage({
-          role: "assistant",
-          text: response.message,
-          engine: response.engineLabel,
-          count: usableEdits.length,
-          note:
-            response.fallbackReason && response.fallbackReason !== response.message
-              ? response.fallbackReason
-              : null,
+        // Preview first: stage the edits for review instead of applying
+        // them. Each carries the text it would replace, so the person can
+        // tick the changes they want and accept or discard the rest.
+        const origins = new Map<string, { text: string; pageIndex: number }>();
+        pagesRef.current.forEach((page, pageIndex) => {
+          for (const block of page.blocks) {
+            origins.set(block.id, { text: block.text, pageIndex });
+          }
+        });
+        const proposalEdits = usableEdits.map((edit) => {
+          const origin = origins.get(edit.blockId);
+          const beforeText = origin?.text ?? "";
+          return {
+            ...edit,
+            beforeText,
+            pageIndex: origin?.pageIndex ?? 0,
+            accepted: true,
+            segments:
+              typeof edit.text === "string"
+                ? buildSegments(beforeText, edit.text)
+                : undefined,
+          };
+        });
+        setAiProposal({
+          instruction,
+          message: response.message,
+          engineLabel: response.engineLabel,
+          fallbackReason: response.fallbackReason,
+          edits: proposalEdits,
           at: stampNow(),
         });
-        setAiInstruction("");
-        await createRevision(`AI · ${instruction}`, activeProjectId);
+        return {
+          failed: false,
+          text: `Unfold AI proposed ${proposalEdits.length} ${proposalEdits.length === 1 ? "change" : "changes"} — review them in the AI panel to apply.`,
+        };
       } else {
         setAiMessage({
           role: "assistant",
@@ -1211,6 +1649,7 @@ export function Workspace() {
           note: response.fallbackReason ?? null,
           at: stampNow(),
         });
+        return { failed: false, text: response.message };
       }
     } catch (error) {
       if (projectIdRef.current === activeProjectId) {
@@ -1219,6 +1658,7 @@ export function Workspace() {
           text: getErrorMessage(error),
           at: stampNow(),
         });
+        return { failed: true, text: getErrorMessage(error) };
       }
     } finally {
       setAiBusy(false);
@@ -1254,6 +1694,7 @@ export function Workspace() {
       setAddTextMode(false);
       setZoom(1);
       setAiMessage(null);
+      setAiProposal(null);
       setDocNotice(null);
 
       await createRevision(
@@ -1370,6 +1811,26 @@ export function Workspace() {
     return () => window.removeEventListener("keydown", handler);
   }, [undo, redo]);
 
+  // Arrow keys nudge the selected block a point at a time (ten with Shift), as dragging it does.
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (!selectedBlockId || !activePageId || isTypingTarget(event.target)) return;
+      const step = event.shiftKey ? 10 : 1;
+      const moves: Record<string, [number, number]> = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      };
+      const move = moves[event.key];
+      if (!move) return;
+      event.preventDefault();
+      moveBlock(selectedBlockId, move[0], move[1]);
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  });
+
   useEffect(() => {
     // Keep selection pointers valid when a page or block disappears. Defer to a
     // frame so the effect never triggers a synchronous re-render cascade.
@@ -1403,39 +1864,7 @@ export function Workspace() {
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [pages, activePageId, selectedBlockId]);
-
-  // Warn when an edited original block has grown past its original footprint,
-  // because replacement text can only be repainted inside that box without
-  // covering neighbouring content.
-  useEffect(() => {
-    const measurable = Boolean(
-      selectedBlock &&
-        !selectedBlock.isNew &&
-        selectedBlockId &&
-        selectedBlock.edited,
-    );
-    const frame = window.requestAnimationFrame(() => {
-      if (!measurable || !selectedBlock || !selectedBlockId) {
-        setOverflowWarning(false);
-        return;
-      }
-      const element = document.querySelector<HTMLElement>(
-        `[data-block-id="${selectedBlockId}"]`,
-      );
-      if (!element) {
-        setOverflowWarning(false);
-        return;
-      }
-      // The block's original height is measured from the printed text, so
-      // allow part of a line for line-height differences before calling a
-      // replacement "too tall".
-      const limit = (selectedBlock.y + selectedBlock.height) * displayScale;
-      const tolerance = Math.max(3, selectedBlock.fontSize * displayScale * 0.45);
-      setOverflowWarning(element.offsetTop + element.scrollHeight > limit + tolerance);
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [pages, selectedBlock, selectedBlockId, displayScale]);
+  }, [pages, selectedBlockId, activePageId]);
 
   useEffect(() => {
     const node = scrollRef.current;
@@ -1489,6 +1918,23 @@ export function Workspace() {
   }, [pages, projectId]);
 
   useEffect(() => {
+    if (!queuedEdit || queuedEdit.projectId !== projectId) return;
+    const timer = window.setTimeout(() => {
+      const { instruction } = queuedEdit;
+      setQueuedEdit(null);
+      setAiInstruction(instruction);
+      // Said on the page too: on a phone the AI panel is below the fold.
+      showNotice("info", `Unfold AI is working on “${instruction}”…`);
+      void runAi(instruction, "document").then((reply) => {
+        if (reply) showNotice(reply.failed ? "error" : "info", reply.text);
+      });
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // Runs once, when the queued document is the one on screen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedEdit, projectId]);
+
+  useEffect(() => {
     let cancelled = false;
     const boot = async () => {
       try {
@@ -1502,20 +1948,20 @@ export function Workspace() {
         setProjects(list.projects);
         setInBrowser(savesInBrowser());
 
-        // A PDF chosen on the homepage takes priority over reopening.
-        const handedOver = takePendingPdf();
-        if (handedOver) {
-          setLoadingWorkspace(false);
-          await handleFile(handedOver);
-          return;
-        }
-
+        // Work sent from another page takes priority over reopening.
+        const handoff = takeHandoff();
         const wantsSample =
+          Boolean(handoff?.sample) ||
           new URLSearchParams(window.location.search).get("sample") === "1";
-        if (wantsSample) {
-          window.history.replaceState({}, "", "/workspace");
+        if (handoff?.file || wantsSample) {
+          if (wantsSample) window.history.replaceState({}, "", "/workspace");
           setLoadingWorkspace(false);
-          await createSampleDocument();
+          const opened = handoff?.file
+            ? await handleFile(handoff.file)
+            : await createSampleDocument();
+          if (opened && handoff?.instruction) {
+            setQueuedEdit({ projectId: opened, instruction: handoff.instruction });
+          }
           return;
         }
 
@@ -1526,7 +1972,7 @@ export function Workspace() {
         setLoadingWorkspace(false);
       } catch (error) {
         if (!cancelled) {
-          takePendingPdf(); // Don't let it resurface on a later visit.
+          takeHandoff(); // Don't let it resurface on a later visit.
           showNotice("error", getErrorMessage(error));
           setLoadingWorkspace(false);
         }
@@ -1919,6 +2365,10 @@ export function Workspace() {
                   <PageCanvas
                     page={activePage}
                     fonts={fonts}
+                    pdfSource={sourceType === "application/pdf" ? (pdfSource ?? undefined) : undefined}
+                    bitmap={sourceType === "application/pdf" ? undefined : (pictureSource ?? undefined)}
+                    sourceType={sourceType}
+                    source={pictureFile}
                     imageUrl={
                       activePage.sourcePageIndex !== null
                         ? pageImages[activePage.sourcePageIndex]
@@ -1932,12 +2382,19 @@ export function Workspace() {
                       if (blockId) setAddTextMode(false);
                     }}
                     onPlaceText={addTextAt}
+                    onMoveBlock={moveBlock}
+                    onUpdateText={updateBlockText}
+                    onBeginTextEdit={beginTransaction}
+                    onEndTextEdit={endTransaction}
                     onComposed={setComposed}
+                    onFitted={reportFitted}
+                    onDisplayed={reportDisplayed}
                   />
                 </div>
                 <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
-                  Click text on the page to edit it. Only changed blocks are
-                  repainted; everything else stays as it was.
+                  Double-click text on the page to edit it right there;
+                  click once to select and drag to move. Only changed blocks
+                  are repainted; everything else stays as it was.
                 </p>
               </div>
             </div>
@@ -1945,15 +2402,22 @@ export function Workspace() {
 
           <Inspector
             projectId={projectId}
-            selectedBlock={selectedBlock}
+            selectedBlock={shownAs(selectedBlock)}
             fonts={fonts}
             drawnLetters={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.drawn : undefined}
-            overflowWarning={overflowWarning}
+            matchedFont={selectedBlock?.edited ? composed?.get(selectedBlock.id)?.matched : undefined}
+            drawnSize={selectedBlock ? drawnSizeOf(selectedBlock, composed?.get(selectedBlock.id)?.fontSize) : undefined}
+            fittedFrom={selectedBlock ? fittedFromOf(selectedBlock) : undefined}
             aiStatus={aiStatus}
             aiBusy={aiBusy}
             aiMessage={aiMessage}
             aiScope={aiScope}
             aiInstruction={aiInstruction}
+            aiProposal={aiProposal}
+            onToggleProposalEdit={toggleAiProposalEdit}
+            onToggleProposalHunk={toggleAiProposalHunk}
+            onAcceptProposal={() => void acceptAiProposal()}
+            onRejectProposal={rejectAiProposal}
             onAiScopeChange={setAiScope}
             onAiInstructionChange={setAiInstruction}
             onAsk={() => void runAi()}
@@ -2195,6 +2659,7 @@ export function Workspace() {
       ) : null}
 
       {busy ? <BusyOverlay busy={busy} /> : null}
+      {scanState ? <ScanSurface scan={scanState} /> : null}
       {sharing && hasDocument ? <ShareDialog prepare={prepareShare} onClose={() => setSharing(false)} /> : null}
       {notice ? (
         <Toast notice={notice} onDismiss={() => setNotice(null)} />

@@ -11,6 +11,29 @@ export function textFile(text: string, name: string, type = "text/plain;charset=
   return bytesFile(new TextEncoder().encode(text), name, type);
 }
 
+// What jsPDF's built-in fonts can write: Western European characters.
+const UNWRITABLE = /[^\n\r\x20-\x7e\xa0-\xff€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]/gu;
+
+/**
+ * Makes text safe for jsPDF, where one character outside its fonts garbles the
+ * whole line it is on. Such characters become "?", and `lost` says so.
+ */
+export function writableText(input: string): { text: string; lost: boolean } {
+  let lost = false;
+  const text = input
+    .normalize("NFC") // an accent stored as a separate mark joins its letter
+    .replace(/\t/g, "    ")
+    .replace(/[\u2000-\u200a\u202f]/g, " ")
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/[\u2010\u2011\u2212]/g, "-")
+    .replace(/[\v\f\u2028\u2029]/g, "\n")
+    .replace(UNWRITABLE, () => {
+      lost = true;
+      return "?";
+    });
+  return { text, lost };
+}
+
 export async function readFileBuffer(file: File): Promise<ArrayBuffer> {
   return file.arrayBuffer();
 }

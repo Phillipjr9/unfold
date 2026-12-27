@@ -5,5 +5,8 @@ export const QUICK_ACTIONS = [
   { label: "Simplify", instruction: "Simplify this in plain language." },
   { label: "Formal", instruction: "Make this more formal and professional." },
   { label: "Friendly", instruction: "Make this friendlier and more conversational." },
+  { label: "Confident", instruction: "Make this more confident and direct." },
   { label: "Bullets", instruction: "Turn this into bullet points." },
+  { label: "Numbered list", instruction: "Turn this into a numbered list." },
+  { label: "Summarize", instruction: "Summarize this in a couple of sentences, keeping the key facts." },
 ];
