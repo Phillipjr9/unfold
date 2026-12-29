@@ -30,6 +30,7 @@ import { canvasFont, composePicture, displayPage, drawPlaced, loadFonts, type Co
 import { drawText, metricsOf, setText } from "./export";
 import { decodePicture, drawBitmap } from "./import";
 import { letteringFor } from "./lettering";
+import { readBlockStyle } from "./stylefit";
 import { movedOf, printedBlock, printedLinesOf, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
 
 export type PictureSource = {
@@ -559,26 +560,56 @@ export async function drawPicture(
     // where it leaned. Its own printed letters, cut from the page as
     // rendered, are the exact face, weight and slant; letters the page
     // never showed are fitted to them. Embedded fonts draw exactly as
-    // they are, so they keep the typeset path.
-    if (
+    // they are, so they keep the typeset path. Only while the words are
+    // still set as they were printed: a face, weight or slant chosen in
+    // the panel is the typeset path's to honour.
+    const asPrinted =
       !block.ocr &&
       !block.isNew &&
       block.original &&
       block.lines?.length &&
-      drawnSet.layout.lines.length &&
       resolveFont(block, block.text.trim() || block.originalText, input.fonts ?? []).origin !== "embedded" &&
-      // Only while the words are still set as they were printed: a face,
-      // weight or slant chosen in the panel is the typeset path's to honour.
       block.bold === block.original.bold &&
       block.italic === block.original.italic &&
       block.fontFamily === block.original.fontFamily &&
-      (block.docFont ?? "") === (block.original.docFont ?? "") &&
+      (block.docFont ?? "") === (block.original.docFont ?? "");
+    // The weight and slant as rendered, read off the pristine page: the
+    // flags of a font the file doesn't carry may say neither, and the
+    // settled drawing must not flip away from the face the words were just
+    // seen in — neither for the letters fitted to the print below, nor for
+    // typesetting where no letters could be cut.
+    let styleBlock = block;
+    if (asPrinted && drawnSet.layout.lines.length) {
+      const reading = await readBlockStyle(pristineContext, block, pristineContext.canvas.height / page.height, input.fonts ?? []);
+      if (reading.bold !== undefined || reading.italic !== undefined) {
+        styleBlock = {
+          ...block,
+          ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+          ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+          original: block.original
+            ? {
+                ...block.original,
+                bold: reading.bold ?? block.original.bold,
+                italic: reading.italic ?? block.original.italic,
+              }
+            : block.original,
+        };
+        if (styleBlock.bold !== block.bold || styleBlock.italic !== block.italic) {
+          // Set in the measured face, laid out where the block was laid out.
+          const fresh = await setOn({ ...styleBlock, fontSize: size }, printed);
+          drawnSet = { ...fresh, layout: drawnSet.layout };
+        }
+      }
+    }
+    if (
+      asPrinted &&
+      drawnSet.layout.lines.length &&
       drawnSet.layout.lines.every((line) => Math.abs((line.size ?? drawnSet.layout.size ?? size) / size - 1) < 0.02)
     ) {
-      const own = await drawOwnLetters(context, pristineContext, page, source(printed), block, drawnSet, size);
+      const own = await drawOwnLetters(context, pristineContext, page, source(printed), styleBlock, drawnSet, size);
       if (own) continue;
     }
-    drawText(context, block, drawnSet, input.fonts ?? []);
+    drawText(context, styleBlock, drawnSet, input.fonts ?? []);
   }
   context.restore();
   return { canvas, composed, shown: printed, shifts };

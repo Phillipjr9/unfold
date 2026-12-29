@@ -65,6 +65,8 @@ export type PageCanvasProps = {
   /** Group one on-page editing session into a single history entry. */
   onBeginTextEdit?: () => void;
   onEndTextEdit?: () => void;
+  /** The weight and slant measured off the rendered page for the block just edited. */
+  onCorrectStyle?: (blockId: string, style: StyleReading) => void;
 };
 
 const NO_SHIFTS: Shift[] = [];
@@ -433,6 +435,7 @@ export function PageCanvas({
   onUpdateText,
   onBeginTextEdit,
   onEndTextEdit,
+  onCorrectStyle,
   pdfSource,
   bitmap,
   sourceType,
@@ -483,6 +486,12 @@ export function PageCanvas({
     onBeginTextEdit?.();
   };
   const endEdit = () => {
+    // Keep the weight and slant measured off the page: the settled drawing
+    // and later edits read the flags, and must not flip away from what was
+    // just seen matching the print.
+    if (editingId && liveReading && (liveReading.bold !== undefined || liveReading.italic !== undefined)) {
+      onCorrectStyle?.(editingId, liveReading);
+    }
     setEditing(null);
     onEndTextEdit?.();
   };

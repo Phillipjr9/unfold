@@ -1093,6 +1093,43 @@ export function Workspace() {
     );
   };
 
+  // The weight and slant read off the rendered page for the block just
+  // edited: set on the block and its printed style alike, where neither
+  // was chosen in the panel, so later redraws keep the face that matched.
+  const correctBlockStyle = (blockId: string, style: { bold?: boolean; italic?: boolean }) => {
+    if (!activePage) return;
+    const pageId = activePage.id;
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id === pageId
+          ? {
+              ...page,
+              blocks: page.blocks.map((block) => {
+                if (block.id !== blockId || block.isNew || !block.original) return block;
+                const bold =
+                  style.bold !== undefined && block.bold === block.original.bold && block.bold !== style.bold ? style.bold : undefined;
+                const italic =
+                  style.italic !== undefined && block.italic === block.original.italic && block.italic !== style.italic
+                    ? style.italic
+                    : undefined;
+                if (bold === undefined && italic === undefined) return block;
+                return syncBlock({
+                  ...block,
+                  ...(bold !== undefined ? { bold } : {}),
+                  ...(italic !== undefined ? { italic } : {}),
+                  original: {
+                    ...block.original,
+                    ...(bold !== undefined ? { bold } : {}),
+                    ...(italic !== undefined ? { italic } : {}),
+                  },
+                });
+              }),
+            }
+          : page,
+      ),
+    );
+  };
+
   // Move a block where its words should stand, keeping it on the page. What was printed there stays where it was
   // printed (`printed`), so the old words are still taken out there when the page is drawn.
   const moveBlock = (blockId: string, dx: number, dy: number) => {
@@ -2383,6 +2420,7 @@ export function Workspace() {
                     }}
                     onPlaceText={addTextAt}
                     onMoveBlock={moveBlock}
+                    onCorrectStyle={correctBlockStyle}
                     onUpdateText={updateBlockText}
                     onBeginTextEdit={beginTransaction}
                     onEndTextEdit={endTransaction}
