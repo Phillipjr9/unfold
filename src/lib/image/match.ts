@@ -67,22 +67,26 @@ function blur(data: Float32Array, width: number, height: number): Float32Array {
 }
 
 /** Area-average a mask to a new size. */
-function resample(word: InkWord, width: number, height: number): Float32Array {
+function resampleMask(mask: Float32Array, fromWidth: number, fromHeight: number, width: number, height: number): Float32Array {
   const output = new Float32Array(width * height);
-  const sx = word.width / width;
-  const sy = word.height / height;
+  const sx = fromWidth / width;
+  const sy = fromHeight / height;
   for (let y = 0; y < height; y += 1) {
     const y0 = Math.floor(y * sy);
-    const y1 = Math.max(y0 + 1, Math.min(word.height, Math.ceil((y + 1) * sy)));
+    const y1 = Math.max(y0 + 1, Math.min(fromHeight, Math.ceil((y + 1) * sy)));
     for (let x = 0; x < width; x += 1) {
       const x0 = Math.floor(x * sx);
-      const x1 = Math.max(x0 + 1, Math.min(word.width, Math.ceil((x + 1) * sx)));
+      const x1 = Math.max(x0 + 1, Math.min(fromWidth, Math.ceil((x + 1) * sx)));
       let sum = 0;
-      for (let v = y0; v < y1; v += 1) for (let u = x0; u < x1; u += 1) sum += word.mask[v * word.width + u];
+      for (let v = y0; v < y1; v += 1) for (let u = x0; u < x1; u += 1) sum += mask[v * fromWidth + u];
       output[y * width + x] = sum / ((x1 - x0) * (y1 - y0));
     }
   }
   return output;
+}
+
+function resample(word: InkWord, width: number, height: number): Float32Array {
+  return resampleMask(word.mask, word.width, word.height, width, height);
 }
 
 type Shape = { data: Float32Array; width: number };
@@ -271,9 +275,8 @@ class Matcher {
       const gaps = word.text.length - 1;
       const gap = apart && gaps > 0 ? Math.max(0, (word.width * inkHeight) / word.height - inkWidth) / gaps : 0;
       const spanned = inkWidth + gap * gaps;
-      // The candidate is set at the printed word's own proportions, never
-      // stretched to fit it: a face with wrong widths, feet or proportions
-      // then shows it in the ink, not just in a separate penalty.
+      // The candidate is set at its natural proportions first; where it is
+      // laid over the printed shape below is another matter.
       let drawn: Float32Array;
       let drawnWidth: number;
       // Blur hides a little extra weight, so stroke widths are weighed as well.
@@ -302,17 +305,14 @@ class Matcher {
         if (own && its) heaviness = Math.abs(Math.log(own / its));
       }
 
-      // Both shapes on one canvas, ink boxes aligned at the top left, so ink
-      // that falls outside the other shape counts against this face.
-      const width = Math.max(shape.width, drawnWidth);
-      const placed = (data: Float32Array, from: number) => {
-        if (from === width) return data;
-        const out = new Float32Array(width * SHAPE_HEIGHT);
-        for (let y = 0; y < SHAPE_HEIGHT; y += 1) out.set(data.subarray(y * from, (y + 1) * from), y * width);
-        return out;
-      };
+      // Letterforms are compared at the printed word's own proportions: a
+      // picture taken at a slight angle squeezes every letter the same way,
+      // which says nothing about the face, and a face whose widths are wrong
+      // still shows it — stretched letterforms overlap badly, and its natural
+      // proportions are weighed by the ratio below.
       const ratio = Math.abs(Math.log(spanned / inkHeight / (word.width / word.height)));
-      const ov = overlap(placed(shape.data, shape.width), blur(placed(drawn, drawnWidth), width, SHAPE_HEIGHT));
+      const drawnFit = resampleMask(drawn, drawnWidth, SHAPE_HEIGHT, shape.width, SHAPE_HEIGHT);
+      const ov = overlap(shape.data, blur(drawnFit, shape.width, SHAPE_HEIGHT));
       const value = ov * Math.exp(-0.6 * ratio - 0.3 * heaviness);
       total += value * word.text.length;
       weights += word.text.length;
