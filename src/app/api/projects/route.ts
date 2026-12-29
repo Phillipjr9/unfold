@@ -49,7 +49,7 @@ export async function GET(request: Request) {
 
     return Response.json({ projects: rows.map(toProjectSummary) });
   } catch (error) {
-    console.error("[unfold] listing projects failed", error);
+    console.error("[docunfold] listing projects failed", error);
     return jsonError("Your workspace couldn’t be loaded right now.", 500);
   }
 }
@@ -113,7 +113,7 @@ export async function POST(request: Request) {
 
     return Response.json({ project: toProjectSummary(created) }, { status: 201 });
   } catch (error) {
-    console.error("[unfold] creating project failed", error);
-    return jsonError("Unfold couldn’t save that document. Please try again.", 500);
+    console.error("[docunfold] creating project failed", error);
+    return jsonError("DocUnfold couldn’t save that document. Please try again.", 500);
   }
 }

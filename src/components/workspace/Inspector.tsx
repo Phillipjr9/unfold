@@ -79,7 +79,7 @@ function describeProposalStyle(style: Partial<BlockStyle>): string {
   return parts.length > 0 ? `Style: ${parts.join(", ")}` : "";
 }
 
-/** The catalog's other names: fonts Unfold doesn't ship itself. */
+/** The catalog's other names: fonts DocUnfold doesn't ship itself. */
 const DEVICE_GROUPS = FONT_GROUPS.map((group) => ({
   ...group,
   fonts: group.fonts.filter((entry) => !libraryFamily(entry.key)),
@@ -368,7 +368,7 @@ export function Inspector({
       ? [{ label: "Your fonts", options: LIBRARY.filter((family) => family.files).map(ownOption) }]
       : []),
     {
-      label: "Included with Unfold",
+      label: "Included with DocUnfold",
       options: LIBRARY.filter((family) => !family.files).map(ownOption),
     },
     ...DEVICE_GROUPS.map((group) => ({
@@ -607,7 +607,7 @@ export function Inspector({
           <div className="flex min-w-0 items-center gap-2.5">
             <AiAvatar size={34} busy={aiBusy} />
             <div className="min-w-0">
-              <h2 className="font-serif text-lg leading-none">Unfold AI</h2>
+              <h2 className="font-serif text-lg leading-none">DocUnfold AI</h2>
               <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.16em] text-paper/45">
                 Edit with words
               </p>
@@ -657,7 +657,7 @@ export function Inspector({
         </div>
 
         <textarea
-          aria-label="Instruction for Unfold AI"
+          aria-label="Instruction for DocUnfold AI"
           value={aiInstruction}
           onChange={(event) => onAiInstructionChange(event.target.value)}
           onKeyDown={(event) => {
@@ -892,7 +892,7 @@ export function Inspector({
                 <span>
                   {aiMessage.role === "error"
                     ? "Couldn’t apply that"
-                    : `Unfold AI${aiMessage.engine ? ` · ${aiMessage.engine}` : ""}`}
+                    : `DocUnfold AI${aiMessage.engine ? ` · ${aiMessage.engine}` : ""}`}
                 </span>
                 {typeof aiMessage.count === "number" && aiMessage.count > 0 ? (
                   <span>{aiMessage.count} changed</span>

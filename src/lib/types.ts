@@ -126,7 +126,7 @@ export type TextRule = {
 
 export type PageState = {
   id: string;
-  /** Zero-based page index in the original PDF. `null` means a blank page created in Unfold. */
+  /** Zero-based page index in the original PDF. `null` means a blank page created in DocUnfold. */
   sourcePageIndex: number | null;
   /** A page of a PDF that is a picture of its words: drawn again where anything on it changes, as a picture is. */
   pictured?: boolean;

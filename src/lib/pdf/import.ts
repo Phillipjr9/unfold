@@ -8,6 +8,7 @@ import { ligate } from "@/lib/fonts/ligatures";
 import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
 import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
+import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
 import { rulesOn } from "@/lib/pdf/marks";
 import {
   groupParagraphs,
@@ -868,6 +869,96 @@ function blocksFromParagraphs(
 
 type PrintedWidths = Map<string, Piece[]>;
 
+function loadDataImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("The page image couldn’t be loaded."));
+    image.src = url;
+  });
+}
+
+/**
+ * The weight and slant each block was rendered in, where the file doesn't
+ * carry its font to say so. Read off the rendered pages and set on the
+ * fonts and blocks alike, so the editor, the redraw and the exports all
+ * set the words as heavily, and as leaning, as they were printed. A font's
+ * blocks vote together; a lone block is believed only where its own print
+ * was clear.
+ */
+async function detectStyles(pages: PageState[], images: Record<number, string>, fonts: DocumentFont[]): Promise<void> {
+  type Reading = { block: TextBlock; key?: string; weight: number; reading: StyleReading };
+  const readings: Reading[] = [];
+  for (const page of pages) {
+    if (page.pictured || page.sourcePageIndex === null) continue;
+    const url = images[page.sourcePageIndex];
+    if (!url) continue;
+    try {
+      const image = await loadDataImage(url);
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth || image.width;
+      canvas.height = image.naturalHeight || image.height;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context || !canvas.width) continue;
+      context.drawImage(image, 0, 0);
+      const scale = canvas.width / page.width;
+      for (const block of page.blocks) {
+        if (block.ocr || block.isNew || !block.lines?.length) continue;
+        const font = block.docFont ? fonts.find((each) => each.key === block.docFont) : undefined;
+        if (font?.embedded) continue;
+        const reading = await readBlockStyle(context, block, scale, fonts);
+        if (reading.bold === undefined && reading.italic === undefined) continue;
+        readings.push({ block, key: block.docFont, weight: Math.max(1, block.originalText.length), reading });
+      }
+    } catch {
+      continue;
+    }
+    await yieldToBrowser();
+  }
+  if (!readings.length) return;
+  const applyStyle = (block: TextBlock, bold?: boolean, italic?: boolean) => {
+    if (bold !== undefined) {
+      block.bold = bold;
+      if (block.original) block.original.bold = bold;
+    }
+    if (italic !== undefined) {
+      block.italic = italic;
+      if (block.original) block.original.italic = italic;
+    }
+  };
+  const byKey = new Map<string, Reading[]>();
+  for (const reading of readings) {
+    if (!reading.key) continue;
+    byKey.set(reading.key, [...(byKey.get(reading.key) ?? []), reading]);
+  }
+  const decided = new Map<string, StyleReading>();
+  for (const [key, list] of byKey) {
+    const font = fonts.find((each) => each.key === key);
+    if (!font) continue;
+    const reading: StyleReading = {};
+    for (const dim of ["bold", "italic"] as const) {
+      let yes = 0;
+      let no = 0;
+      for (const each of list) {
+        const value = each.reading[dim];
+        if (value === undefined) continue;
+        if (value) yes += each.weight;
+        else no += each.weight;
+      }
+      const total = yes + no;
+      if (total && Math.max(yes, no) / total >= 0.75) reading[dim] = yes >= no;
+    }
+    if (reading.bold === undefined && reading.italic === undefined) continue;
+    decided.set(key, reading);
+    if (reading.bold !== undefined) font.bold = reading.bold;
+    if (reading.italic !== undefined) font.italic = reading.italic;
+  }
+  for (const reading of readings) {
+    const fontLevel = reading.key ? decided.get(reading.key) : undefined;
+    applyStyle(reading.block, fontLevel?.bold ?? reading.reading.bold, fontLevel?.italic ?? reading.reading.italic);
+  }
+}
+
 /**
  * How the printed lines were spaced, so retyped text matches: the tracking of a
  * heading that was tracked out, and whether a two-line paragraph was justified.
@@ -1127,7 +1218,7 @@ export async function analyzePdf(
     if (total < 1) throw new Error("This PDF doesn’t contain any pages.");
     if (total > MAX_PAGES) {
       throw new Error(
-        `This PDF has ${total} pages. Unfold handles up to ${MAX_PAGES} pages per file.`,
+        `This PDF has ${total} pages. DocUnfold handles up to ${MAX_PAGES} pages per file.`,
       );
     }
 
@@ -1175,7 +1266,7 @@ export async function analyzePdf(
         if (pages[index].blocks.length > 0) scannedPages += 1;
         page.cleanup();
       } catch (error) {
-        console.error("[unfold] reading a scanned page failed", error);
+        console.error("[docunfold] reading a scanned page failed", error);
         unreadScans += wanted.length - position;
         break; // the document still opens; its scans just aren't editable
       }
@@ -1183,6 +1274,7 @@ export async function analyzePdf(
 
     onProgress?.(96, "Preparing the fonts…");
     const fonts = await registerDocumentFonts(collector.finish(await fontPrograms(data, collector.unnamed())));
+    await detectStyles(pages, images, fonts);
     await measureSpacing(pages, printed, fonts);
     pages.forEach(settleColumns);
 

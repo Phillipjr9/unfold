@@ -43,7 +43,7 @@ export async function GET(request: Request, { params }: RouteContext) {
       revision: { ...toRevisionSummary(row), pages: row.pages },
     });
   } catch (error) {
-    console.error("[unfold] loading revision failed", error);
+    console.error("[docunfold] loading revision failed", error);
     return jsonError("That version couldn’t be loaded right now.", 500);
   }
 }

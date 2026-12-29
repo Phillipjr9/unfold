@@ -89,7 +89,7 @@ export default function HomePage() {
               </h1>
 
               <p className="text-balance mx-auto mt-5 max-w-xl text-[16.5px] leading-[1.65] text-paper/65">
-                Drop in a PDF or a photo and say what should change. Unfold
+                Drop in a PDF or a photo and say what should change. DocUnfold
                 rewrites it right on the page, in matching fonts.
               </p>
 
@@ -108,7 +108,7 @@ export default function HomePage() {
           </section>
 
           {/* Numbers */}
-          <section aria-label="Unfold in numbers" className="border-y border-white/10 bg-white/[0.025]">
+          <section aria-label="DocUnfold in numbers" className="border-y border-white/10 bg-white/[0.025]">
             <dl className="mx-auto grid max-w-6xl grid-cols-2 px-5 sm:px-8 md:grid-cols-4">
               {STATS.map(([value, label]) => (
                 <div key={label} className="flex flex-col-reverse items-center py-8 text-center">
@@ -131,7 +131,7 @@ export default function HomePage() {
                 title={<>Most converters end where the work <em className="hp-gradient">starts.</em></>}
               >
                 Getting a PDF into another format is table stakes. The hard part
-                is changing what it says without breaking how it looks. Unfold
+                is changing what it says without breaking how it looks. DocUnfold
                 treats the page as the workspace.
               </SectionHeading>
 

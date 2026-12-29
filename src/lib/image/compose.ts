@@ -18,7 +18,7 @@ import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
 import type { Seated } from "./print";
-import { asItsOwn, growthOf, makeRoom, printedBlock, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
+import { asItsOwn, growthOf, makeRoom, movedOf, printedBlock, printedLinesOf, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
 
 /** How far the words of a block read from a picture have been moved from where they were printed, along their line and down. */
 export function movedBy(shifts: Shift[], block: TextBlock): { dx: number; dy: number } {
@@ -161,8 +161,10 @@ function heightFitOf(block: TextBlock, resolved: ResolvedFont): number {
  */
 function limitsOf(context: CanvasRenderingContext2D, page: PageState, block: TextBlock): { left: number; right: number } {
   const limit = { left: 0, right: page.width };
-  const lines = block.lines;
-  if (!lines?.length) return limit;
+  // Beside the lines as printed: this reads the untouched picture, where a
+  // dragged block's words are not where the block now stands.
+  const lines = printedLinesOf(block);
+  if (!lines.length) return limit;
   const sx = context.canvas.width / page.width;
   const sy = context.canvas.height / page.height;
   const size = block.original?.fontSize ?? block.fontSize;
@@ -651,7 +653,8 @@ function region(block: TextBlock, line: TextLine, from: number, to: number, padL
   for (const other of slope === 0 ? (block.lines ?? []) : []) {
     if (other.top === undefined || other.height === undefined) continue;
     if (other.baseline < line.baseline) top = Math.max(top, Math.min(other.top + other.height + 0.5, line.baseline - ascent));
-    if (other.baseline > line.baseline) bottom = Math.min(bottom, Math.max(other.top - 0.5, line.baseline + descent));
+    if (other.baseline > line.baseline)
+      bottom = Math.min(bottom, Math.max(other.top - 0.5, line.baseline + Math.max(size * 0.15, descent * 0.55)));
   }
   return {
     x: from - padLeft,
@@ -717,8 +720,27 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
   const origin = lines[0]?.x ?? block.x;
   // Words set as printed keep their own ink.
   const printed = layout.asPrinted !== undefined;
+  // Lines the layout keeps as printed keep their ink here too: the paint-out
+  // before composing already spares them, and taking them out here instead
+  // left them erased with nothing setting them again, since a kept line is
+  // in no layout line to be placed. A dragged block's kept lines go with
+  // the drag, so there they are set again like the rest.
+  const rows = block.printed?.length ? block.printed : (block.lines ?? []);
+  const stays = new Set<{ x: number; line: number }>();
+  const keptLines: TextLine[] = [];
+  if (!movedOf(block)) {
+    for (const line of layout.kept ?? []) {
+      const row = rows.findIndex(
+        (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+      );
+      if (row < 0) continue;
+      keptLines.push(block.lines?.[row] ?? rows[row]);
+      const words = rows[row].words?.length ? rows[row].words : [{ x: rows[row].x, width: rows[row].width }];
+      words.forEach((word) => stays.add({ x: word.x, line: row }));
+    }
+  }
   return {
-    erase: erasing(block, new Set()),
+    erase: erasing(block, stays),
     moves: [],
     placed: lines.flatMap((line): Placed[] =>
       (line.spread ? piecesOf(line, () => 0) : [{ text: line.text, x: line.x, width: line.width }]).map((piece) => ({
@@ -734,7 +756,7 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
         ...(printed ? { printed: true } : {}),
       })),
     ),
-    ...(printed ? { kept: block.lines ?? [] } : {}),
+    ...(printed ? { kept: block.lines ?? [] } : keptLines.length ? { kept: keptLines } : {}),
   };
 }
 
@@ -1272,17 +1294,83 @@ export async function composePicture(
     context.putImageData(target, x, y);
   });
 
-  for (const { block, plan, lettering } of plans) {
+  for (const { block, plan, lettering, resolved } of plans) {
     if (!lettering) continue;
+    // Settled in one face, as a PDF block is: a lettering that is a matched
+    // look-alike wholesale would change the changed words' face the moment
+    // the block settles, away from the face they were just typed and dragged
+    // in. Leave those to typesetting below, in the face the words were seen
+    // in while editing, where every letter is set alike. The block is then
+    // reported as set in its matched face, which is true.
+    if (lettering.matched) {
+      const done = composed.get(block.id);
+      if (done) composed.set(block.id, { ...done, matched: done.resolved.label, drawn: undefined });
+      continue;
+    }
     let painted = false;
+    const turned = block.angle ?? 0;
+    const slope = Math.tan((turned * Math.PI) / 180);
+    // Words this block itself printed, in letters of its own: painted from
+    // the picture, exactly as they stand there. A word with a letter the
+    // block never printed is typeset instead — a letter borrowed from
+    // another block, or fitted from a look-alike, can stand grossly wrong
+    // in the line, raised far above its neighbours or sunk below them.
+    const own = (text: string) => !lettering.lacksOwn(text).length && !lettering.missing(text).length;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
       // Lettering is cut at the size it was printed in: a piece set at another size is typeset in that size below.
       if (piece.style?.size !== undefined && Math.abs(piece.style.size - block.fontSize) > 0.01) continue;
-      lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0, piece.color, piece.style);
+      // A piece left exactly as it was printed is painted whole, in its own
+      // letters at their printed places, as it always was.
+      const unchanged = printedLinesOf(block).some(
+        (line) =>
+          Math.abs(line.baseline + slope * (piece.x - line.x) - piece.baseline) < 0.6 &&
+          Math.abs(line.x - piece.x) < 1 &&
+          line.text.replace(/\s+/g, " ").trim() === piece.text.replace(/\s+/g, " ").trim(),
+      );
+      if (unchanged) {
+        lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, turned, piece.color, piece.style);
+        piece.typeset = false;
+        piece.fresh = true;
+        painted = true;
+        continue;
+      }
+      const tokens = piece.text.match(/\S+|\s+/g) ?? [piece.text];
+      if (tokens.length <= 1) {
+        if (!own(piece.text)) continue;
+        lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, turned, piece.color, piece.style);
+        piece.typeset = false;
+        piece.fresh = true;
+        painted = true;
+        continue;
+      }
+      // Several words in one piece: paint the words the block itself
+      // printed, word by word, and typeset only the words it didn't. Words
+      // left as they were printed are never set from the block's text,
+      // which for a picture is only the reader's guess at them.
+      let x = piece.x;
+      const drawn: Placed[] = [];
+      for (const token of tokens) {
+        const advance = lettering.measure(token).advance / sx;
+        if (!/\s/.test(token)) {
+          const baseline = piece.baseline + slope * (x - piece.x);
+          if (own(token)) {
+            lettering.paint(context, token, x * sx, baseline * sy, turned, piece.color, piece.style);
+            painted = true;
+          } else {
+            drawn.push({ text: token, x, baseline, width: advance, typeset: true, color: piece.color, style: piece.style });
+          }
+        }
+        x += advance;
+      }
+      if (drawn.length) {
+        context.save();
+        context.setTransform(sx, 0, 0, sy, 0, 0);
+        drawPlaced(context, block, resolved, drawn);
+        context.restore();
+      }
       piece.typeset = false;
       piece.fresh = true;
-      painted = true;
     }
     if (painted) {
       const done = composed.get(block.id);

@@ -17,6 +17,7 @@ import { measureType } from "./calibrate";
 import { strokeRuns } from "./match";
 import { coloursOf, patchOf, sharp, softened, type Patch } from "./patch";
 import { faceOf, paintType, printOf, seatLines, shadesOf, type Print, type Seated } from "./print";
+import { printedLinesOf } from "./reflow";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -73,6 +74,8 @@ export type Lettering = {
   paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number, color?: string, style?: Seated): void;
   /** The characters of `text` the picture doesn't have in this style. */
   missing(text: string): string[];
+  /** The characters of `text` this block's own print doesn't have, so no letter of its own can stand for them. */
+  lacksOwn(text: string): string[];
   /** How a colour read from some of the block's words shows in print. */
   shade(color: string): string;
   /**
@@ -123,8 +126,12 @@ const fontOf = (type: Type, size: number) =>
   `${type.italic ? "italic " : ""}${type.weight} ${size}px "${libraryCssName(type.family)}"`;
 
 function typeOf(block: TextBlock): Type | null {
-  const face = resolveFont(block, block.text, []).faces[0];
-  if (face.type !== "library") return null;
+  // A built-in font's first face is the device name it was rendered in; the
+  // library twin behind it is the model the letters the page lacks are
+  // fitted to, so it is the type here whatever stands first.
+  const faces = resolveFont(block, block.text, []).faces;
+  const face = faces.find((each) => each.type === "library") ?? faces[0];
+  if (!face || face.type !== "library") return null;
   return { family: face.family, weight: face.weight, italic: face.italic, spacing: block.letterSpacing ?? 0 };
 }
 
@@ -594,7 +601,10 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
   const source: Source = { type, size, letters: [], pairs: [], spaces: [], sits: [] };
   if (size < 7) return source; // too small to tell letters apart
 
-  const lines = block.lines ?? [];
+  // Cut where the words were printed, however far the block has since been
+  // dragged: the letters are on the untouched picture at their printed
+  // places, and a dragged block's lines now stand somewhere else entirely.
+  const lines = printedLinesOf(block);
   for (const [row, line] of lines.entries()) {
     const words = line.words ?? [];
     if (words.length === 0) continue;
@@ -663,8 +673,12 @@ export async function letteringFor(
   picture: object,
   page: PageState,
   block: TextBlock,
+  /** A PDF block whose font the page was rendered in without carrying it
+   * (a built-in font): its own printed letters are the exact face, weight
+   * and slant, where a substitute's are only metrically alike. */
+  allowDocument = false,
 ): Promise<Lettering | null> {
-  if (block.docFont) return null;
+  if (block.docFont && !allowDocument) return null;
   let type = typeOf(block);
   if (!type) return null;
   const canvas = context.canvas;
@@ -842,6 +856,12 @@ export async function letteringFor(
 
   const found = (char: string) => pool.get(char)?.[0] ?? pool.get(ALIKE[char] ?? "")?.[0];
 
+  // This block's own printed letters: the only ones reused for its new words.
+  // A letter borrowed from another block was cut at that block's size and
+  // setting, and in this line it can stand grossly wrong — raised far above
+  // its neighbours, or sunk below them.
+  const ownChars = new Set((mineFirst?.letters ?? []).map((letter) => letter.char));
+
   // How much to scale each block's letters. Sizes as read are only estimates, so
   // letters both blocks have are compared, and small differences are ignored.
   const mine = await read(block);
@@ -878,7 +898,11 @@ export async function letteringFor(
 
   const scaleOf = (letter: Letter) => {
     const scale = likeOwn(letter) ?? factors.get(letter.block) ?? size / letter.size;
-    return Math.abs(scale - 1) < 0.04 ? 1 : scale;
+    // A letter lent from a block set very differently stands grossly wrong
+    // however it is scaled; keep every borrowed letter near this block's own
+    // size, as the blocks that lend are already chosen near it.
+    const clamped = Math.min(1.6, Math.max(0.45, scale));
+    return Math.abs(clamped - 1) < 0.04 ? 1 : clamped;
   };
 
   // Clear space between neighbouring ink, as printed: a seen pair's step
@@ -954,6 +978,7 @@ export async function letteringFor(
     },
     space,
     missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !found(char)))],
+    lacksOwn: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !ownChars.has(char)))],
     paint: (target, text, x, baseline, turned, color, style) => {
       // A word unlike the rest of the block has no letters to lend it.
       if (style && (style.bold !== undefined || style.italic !== undefined) && matched) {
@@ -1009,6 +1034,7 @@ function typeset(
     measure: (text, style) => measureType(faceOf(at, style), text, at.size),
     space: measureType(faceOf(at), " ", at.size).advance + 2 * at.spacing * at.size,
     missing: () => [],
+    lacksOwn: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char)))],
     paint: (target, text, x, baseline, turned, color, style) =>
       paintType(target, at, text, x, baseline, (turned * Math.PI) / 180, style ?? {}, color ? rgb(color) : ink),
   };

@@ -29,7 +29,9 @@ import { canvasFrom, erasePrinted, loadImage, paintCovers } from "./cleanup";
 import { canvasFont, composePicture, displayPage, drawPlaced, loadFonts, type Composed, type Reset } from "./compose";
 import { drawText, metricsOf, setText } from "./export";
 import { decodePicture, drawBitmap } from "./import";
-import { printedBlock, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
+import { letteringFor } from "./lettering";
+import { readBlockStyle } from "./stylefit";
+import { movedOf, printedBlock, printedLinesOf, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
 
 export type PictureSource = {
   sourceType?: string;
@@ -298,9 +300,30 @@ export async function drawPicture(
     // The changed lines' covers are painted out whole: painting only over the
     // old glyphs' shapes leaves their halos behind whenever the face or
     // position they are painted in is a fraction off the print's.
+    // Every printed line of a changed block that is not kept, as a whole-line
+    // cover at its printed place, whatever path laid the block out: a deleted
+    // or reworded line must not survive as halos around its old glyphs, on
+    // any path — with room made below another block as without.
+    const goneCoversOf = () =>
+      page.blocks.flatMap((block) => {
+        if (block.isNew || !typed.has(block.id) || !printedLinesOf(block).length) return [];
+        // Painted out where the words were printed, not where a dragged
+        // block now stands: its lines were carried with it, its print wasn't.
+        const kept = movedOf(block) ? [] : (typed.get(block.id)?.layout.kept ?? []);
+        return printedLinesOf(block)
+          .filter(
+            (line) =>
+              !kept.some(
+                (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+              ),
+          )
+          .flatMap((line) => coverLinesOf(block, [line], []));
+      });
     const paintOutCovers = () => {
       if (room.covers.length && original) {
         paintCovers(printedOn, source(page), coversOf());
+        const gone = goneCoversOf();
+        if (gone.length) paintCovers(printedOn, source(page), gone);
         if (room.shifts.length) {
           for (const cover of room.covers) paintCovers(printedOn, source(page), [cover]);
           for (const each of made) erasePrinted(printedOn, coverLinesOf(each.block, each.lines, each.at));
@@ -309,11 +332,15 @@ export async function drawPicture(
         // Printed lines that new words were set over, and the place words moved down were printed in, are bare.
         bare = took();
         paintCovers(printedOn, source(page), coversOf());
+        const gone = goneCoversOf();
+        if (gone.length) paintCovers(printedOn, source(page), gone);
         if (bare.length) erasePrinted(printedOn, bare);
       } else if (only) {
         // A PDF's own page with nothing moved for room: `composePicture` is
         // given no covers below in this mode, so paint the changed lines here.
         paintCovers(printedOn, source(page), coversOf());
+        const gone = goneCoversOf();
+        if (gone.length) paintCovers(printedOn, source(page), gone);
       }
     };
     if (only) {
@@ -321,9 +348,23 @@ export async function drawPicture(
       context.save();
       context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
       for (const block of retypedBlocks(page)) {
-        if (block.isNew || !block.lines?.length) continue;
+        if (block.isNew || !printedLinesOf(block).length) continue;
         const set = typed.get(block.id);
-        if (set) await eraseFromBare(context, page, block, block.lines, input, set);
+        if (!set) continue;
+        // Lines whose words never changed keep their printed pixels: painting
+        // them out here in another face's glyphs, and never setting them
+        // again, is what left their halos standing around the new words.
+        // A dragged block is the exception: its printed pixels stay where
+        // they were printed while the block stands elsewhere, so every
+        // printed line is painted out there and set again at the new place.
+        const kept = movedOf(block) ? [] : set.layout.kept;
+        const lines = printedLinesOf(block).filter(
+          (line) =>
+            !kept.some(
+              (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+            ),
+        );
+        if (lines.length) await eraseFromBare(context, page, block, lines, input, set);
       }
       for (const block of page.blocks) if (block.isNew && block.background !== page.background) {
         context.fillStyle = block.background;
@@ -362,7 +403,40 @@ export async function drawPicture(
         size: laid?.layout.size,
       });
     }
-    const result = await composePicture(context, source(page), input.fonts ?? [], {
+    // A picture block's weight and slant are its matcher's guess, as a
+    // built-in PDF font's flags are the file's guess: measure the print on
+    // the untouched page and set the composer down with the measured style,
+    // so the settled words are drawn in the weight they were printed in —
+    // the same correction the typeset path below makes for a PDF block.
+    const composeSource = source(page);
+    const measuredBlocks = await Promise.all(
+      composeSource.blocks.map(async (block) => {
+        if (!block.ocr || block.isNew || !block.edited) return block;
+        const reading = await readBlockStyle(
+          pristineContext,
+          block,
+          pristineContext.canvas.height / page.height,
+          input.fonts ?? [],
+        );
+        if (reading.bold === undefined && reading.italic === undefined) return block;
+        return {
+          ...block,
+          ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+          ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+          original: block.original
+            ? {
+                ...block.original,
+                ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+                ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+              }
+            : block.original,
+        };
+      }),
+    );
+    const composePage = measuredBlocks.some((block, index) => block !== composeSource.blocks[index])
+      ? { ...composeSource, blocks: measuredBlocks }
+      : composeSource;
+    const result = await composePicture(context, composePage, input.fonts ?? [], {
       // The letters are set here, in the picture's own lettering or in the font matched to it, and nothing is left for the caller.
       typeset: true,
       letters: pristineContext,
@@ -492,7 +566,18 @@ export async function drawPicture(
       // was set at, where the page was made bare of all that was printed there.
       const size = set.layout.reset && set.layout.size !== undefined ? set.layout.size : Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
       const value = block.text.trim() || block.originalText;
-      const resolved = resolveFont(block, value, input.fonts ?? []);
+      // In the weight and slant as rendered, measured on the untouched page,
+      // not only in the face the picture was matched to (see above).
+      const reading = await readBlockStyle(pristineContext, block, pristineContext.canvas.height / page.height, input.fonts ?? []);
+      const styled =
+        reading.bold === undefined && reading.italic === undefined
+          ? block
+          : {
+              ...block,
+              ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+              ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+            };
+      const resolved = resolveFont(styled, value, input.fonts ?? []);
       await loadFonts(resolved, value);
       drawLines(context, block, resolved, size, setLinesOf(set.layout), set.measure);
       continue;
@@ -502,11 +587,162 @@ export async function drawPicture(
       continue;
     }
     const size = Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
-    const drawnSet = set ?? (await setOn(size === block.fontSize ? block : { ...block, fontSize: size }, printed));
-    drawText(context, block, drawnSet);
+    let drawnSet = set ?? (await setOn(size === block.fontSize ? block : { ...block, fontSize: size }, printed));
+    // A dragged block's kept lines are set again at their new place with the
+    // rest: left as printed pixels they would stand at the old place, where
+    // they were painted out above.
+    if (movedOf(block) && drawnSet.layout.kept.length) {
+      drawnSet = {
+        ...drawnSet,
+        layout: {
+          ...drawnSet.layout,
+          lines: [
+            ...drawnSet.layout.lines,
+            ...drawnSet.layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width })),
+          ],
+        },
+      };
+    }
+    // A PDF block whose font the page was rendered in without carrying it
+    // (a built-in font, or one not stored in the file): a substitute face is
+    // only metrically alike — lighter where the print was bold, upright
+    // where it leaned. Its own printed letters, cut from the page as
+    // rendered, are the exact face, weight and slant; letters the page
+    // never showed are fitted to them. Embedded fonts draw exactly as
+    // they are, so they keep the typeset path. Only while the words are
+    // still set as they were printed: a face, weight or slant chosen in
+    // the panel is the typeset path's to honour.
+    const asPrinted =
+      !block.ocr &&
+      !block.isNew &&
+      block.original &&
+      block.lines?.length &&
+      resolveFont(block, block.text.trim() || block.originalText, input.fonts ?? []).origin !== "embedded" &&
+      block.bold === block.original.bold &&
+      block.italic === block.original.italic &&
+      block.fontFamily === block.original.fontFamily &&
+      (block.docFont ?? "") === (block.original.docFont ?? "");
+    // The weight and slant as rendered, read off the pristine page: the
+    // flags of a font the file doesn't carry may say neither, and the
+    // settled drawing must not flip away from the face the words were just
+    // seen in — neither for the letters fitted to the print below, nor for
+    // typesetting where no letters could be cut.
+    let styleBlock = block;
+    if (asPrinted && drawnSet.layout.lines.length) {
+      const reading = await readBlockStyle(pristineContext, block, pristineContext.canvas.height / page.height, input.fonts ?? []);
+      if (reading.bold !== undefined || reading.italic !== undefined) {
+        styleBlock = {
+          ...block,
+          ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+          ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+          original: block.original
+            ? {
+                ...block.original,
+                bold: reading.bold ?? block.original.bold,
+                italic: reading.italic ?? block.original.italic,
+              }
+            : block.original,
+        };
+        if (styleBlock.bold !== block.bold || styleBlock.italic !== block.italic) {
+          // Set in the measured face, laid out where the block was laid out.
+          const fresh = await setOn({ ...styleBlock, fontSize: size }, printed);
+          drawnSet = { ...fresh, layout: drawnSet.layout };
+        }
+      }
+    }
+    if (
+      asPrinted &&
+      drawnSet.layout.lines.length &&
+      drawnSet.layout.lines.every((line) => Math.abs((line.size ?? drawnSet.layout.size ?? size) / size - 1) < 0.02)
+    ) {
+      const own = await drawOwnLetters(context, pristineContext, page, source(printed), styleBlock, drawnSet, size);
+      if (own) continue;
+    }
+    drawText(context, styleBlock, drawnSet, input.fonts ?? []);
   }
   context.restore();
   return { canvas, composed, shown: printed, shifts };
+}
+
+/**
+ * Set a changed block's new words in the letters cut from the page as it was
+ * rendered: the exact face, weight and slant the print used, where a
+ * substitute font — however metrically alike — draws them lighter or
+ * upright. Letters the page never showed are fitted to those. Returns false
+ * where there is nothing to cut, leaving the caller to typeset.
+ */
+async function drawOwnLetters(
+  context: CanvasRenderingContext2D,
+  pristine: CanvasRenderingContext2D,
+  page: PageState,
+  printedPage: PageState,
+  block: TextBlock,
+  set: Setting2,
+  size: number,
+): Promise<boolean> {
+  const sx = context.canvas.width / page.width;
+  const sy = context.canvas.height / page.height;
+  if (size * sy < 12) return false;
+  // Where a printed line's words weren't read off, their places are the
+  // line's own width shared out as the words measure — exact for the
+  // built-in fonts this serves, and near enough elsewhere: letters are cut
+  // by their ink inside each word's patch, not by the patch's edges.
+  const wordsOf = (line: TextLine) => {
+    if (line.words?.length) return line.words;
+    const tokens = [...line.text.matchAll(/\S+|\s+/g)].map((each) => each[0]);
+    const widths = tokens.map((token) => set.measure(token));
+    const total = widths.reduce((sum, width) => sum + width, 0);
+    const scale = total > 0 ? line.width / total : 1;
+    let x = line.x;
+    const words: NonNullable<TextLine["words"]> = [];
+    tokens.forEach((token, index) => {
+      const width = widths[index] * scale;
+      if (token.trim()) words.push({ text: token, x, width });
+      x += width;
+    });
+    return words;
+  };
+  // Cut from where the words were printed, however far the block was
+  // dragged from there: the letters are on the pristine page at their
+  // printed places, and the layout lines they are painted into stand where
+  // the block stands now.
+  const clone: TextBlock = {
+    ...block,
+    fontSize: size,
+    lines: printedLinesOf(block).map((line) => ({ ...line, words: wordsOf(line) })),
+  };
+  let lettering: Awaited<ReturnType<typeof letteringFor>>;
+  try {
+    lettering = await letteringFor(pristine, pristine.canvas, printedPage, clone, true);
+  } catch {
+    return false;
+  }
+  if (!lettering) return false;
+  // A lettering set wholesale from a matched look-alike, or one that must
+  // fit letters the page never showed from that look-alike, would change
+  // the changed words' face the moment the block settles — away from the
+  // face they were just dragged in. Leave those to typesetting in the
+  // measured face, where every letter is set alike.
+  if (lettering.matched || lettering.missing(block.text).length) return false;
+  const fill = (bar: ReturnType<typeof barsOf>[number]) => {
+    context.fillStyle = bar.color;
+    context.fillRect(bar.x, bar.y, bar.width, bar.height);
+  };
+  for (const line of set.layout.lines) {
+    const at = line.size ?? set.layout.size ?? size;
+    barsOf(line, at, "under").forEach(fill);
+    lettering.paint(
+      context,
+      line.text,
+      line.x * sx,
+      line.baseline * sy,
+      block.angle ?? 0,
+      line.mark?.color ?? block.color,
+      line.mark ? { bold: line.mark.bold, italic: line.mark.italic } : undefined,
+    );
+    barsOf(line, at, "over").forEach(fill);
+  }
+  return true;
 }
 
 /** A line of the PDF's own text, printed in the page as it was, now set lower down. */
@@ -527,14 +763,27 @@ function coverLinesOf(block: TextBlock, lines: TextLine[], at: Shift[]): Area[] 
   const own = block.original?.fontSize ?? block.fontSize;
   const first = lines[0];
   if (!first) return [];
-  const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.2;
-  const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.2;
+  const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.3;
+  const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.3;
   const top = first.baseline - own * 0.95;
   const bottom = lines[lines.length - 1].baseline + own * 0.3;
   const middle = first.x + first.width / 2;
   const slope = slopeOf(block);
   const was = shiftAt(at, middle, first.baseline) + shiftAt(at, middle, first.baseline + slope * (x1 - first.x) - own * 0.5);
-  return [{ x: x0, y: top + was, width: x1 - x0, height: bottom - top, color: block.background }];
+  // In tightly set text the cover stops short of the lines either side,
+  // whose letters it would otherwise clip as this line comes out.
+  const printed = printedLinesOf(block);
+  const above = [...printed].filter((line) => line.baseline < first.baseline - 0.01).pop();
+  const below = printed.find((line) => line.baseline > lines[lines.length - 1].baseline + 0.01);
+  let y0 = top;
+  let y1 = bottom;
+  if (below) y1 = Math.min(y1, (below.top ?? below.baseline - own * 0.8) - own * 0.02);
+  if (above) y0 = Math.max(y0, (above.top ?? above.baseline - own * 0.8) + (above.height ?? own * 0.3) + own * 0.02);
+  if (y1 - y0 < own * 0.35) {
+    y0 = top;
+    y1 = bottom;
+  }
+  return [{ x: x0, y: y0 + was, width: x1 - x0, height: y1 - y0, color: block.background }];
 }
 
 /** The canvas of a drawing saved as JPEG or PNG. */

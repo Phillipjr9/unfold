@@ -80,7 +80,7 @@ export function getProvider(): ModelProvider | null {
       { max_tokens: MAX_OUTPUT_TOKENS, reasoning: { effort: "low" } },
       {
         "HTTP-Referer": envValue("OPENROUTER_SITE_URL") || "http://localhost:3000",
-        "X-Title": "Unfold PDF",
+        "X-Title": "DocUnfold PDF",
       },
     );
   }

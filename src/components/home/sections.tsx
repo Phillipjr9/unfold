@@ -37,7 +37,7 @@ const STEPS = [
   {
     number: "01",
     title: "Bring a PDF or picture",
-    body: "Drop it on this page, choose a file, or start with the sample brief. Unfold turns the text into paragraphs, reading it from the image when it has to.",
+    body: "Drop it on this page, choose a file, or start with the sample brief. DocUnfold turns the text into paragraphs, reading it from the image when it has to.",
     note: "PDF · JPEG · PNG · up to 12 MB",
   },
   {
@@ -88,7 +88,7 @@ export function HowItWorks() {
 
 const FAQS = [
   {
-    question: "Is Unfold a PDF converter?",
+    question: "Is DocUnfold a PDF converter?",
     answer:
       "It converts: a PDF can leave as PDF, Word, Markdown, or plain text, and a picture can also stay a picture. The difference is that you can change what it says first, on the page itself.",
   },
@@ -100,7 +100,7 @@ const FAQS = [
   {
     question: "Will my edits use the same font?",
     answer:
-      "In a PDF, Unfold reuses the font stored in the file. PDFs often carry only the letters they used, so if your new words need others, it switches to a full copy of that family from its open library, or the closest one, and tells you which. A picture carries no font at all: Unfold compares letter shapes with 62 open families and picks the closest. That is an estimate, and you can change it.",
+      "In a PDF, DocUnfold reuses the font stored in the file. PDFs often carry only the letters they used, so if your new words need others, it switches to a full copy of that family from its open library, or the closest one, and tells you which. A picture carries no font at all: DocUnfold compares letter shapes with 62 open families and picks the closest. That is an estimate, and you can change it.",
   },
   {
     question: "Does AI keep my layout?",
@@ -213,7 +213,7 @@ const FOOTER_COLUMNS = [
   {
     heading: "About",
     links: [
-      ["Why Unfold", "#why"],
+      ["Why DocUnfold", "#why"],
       ["How it works", "#how"],
       ["Questions", "#faq"],
     ],
@@ -253,14 +253,14 @@ export function SiteFooter() {
         </div>
 
         <div className="mt-14 flex flex-col gap-2 border-t border-white/10 pt-5 text-[11px] text-paper/50 sm:flex-row sm:justify-between">
-          <p>© 2026 Unfold. Edit first, convert second.</p>
+          <p>© 2026 DocUnfold. Edit first, convert second.</p>
           <p>Built with Next.js, PostgreSQL, PDF.js, and a stubborn dislike of flat files.</p>
         </div>
         <p
           aria-hidden="true"
           className="hp-display pointer-events-none mt-2 select-none text-center text-[32vw] italic leading-[0.78] text-paper/[0.05] xl:text-[26rem]"
         >
-          Unfold
+          DocUnfold
         </p>
       </div>
     </footer>

@@ -41,7 +41,7 @@ export async function GET(request: Request, { params }: RouteContext) {
       "Cache-Control": "private, max-age=60",
     });
   } catch (error) {
-    console.error("[unfold] serving the original file failed", error);
+    console.error("[docunfold] serving the original file failed", error);
     return jsonError("The original file couldn’t be loaded.", 500);
   }
 }
@@ -72,7 +72,7 @@ export async function PUT(request: Request, { params }: RouteContext) {
     if (!whole) return jsonError("That upload didn’t arrive cleanly. Try it again.", 400);
     // Pictures are served back with their type, so check they are what they say.
     if (offset === 0 && !(SIGNATURES[row.mimeType] ?? []).every((value, index) => piece[index] === value)) {
-      return jsonError("That file doesn’t look like a picture Unfold can open.", 400);
+      return jsonError("That file doesn’t look like a picture DocUnfold can open.", 400);
     }
 
     const appended = await db
@@ -89,7 +89,7 @@ export async function PUT(request: Request, { params }: RouteContext) {
 
     return Response.json({ ok: true });
   } catch (error) {
-    console.error("[unfold] storing the original file failed", error);
-    return jsonError("Unfold couldn’t save that document. Please try again.", 500);
+    console.error("[docunfold] storing the original file failed", error);
+    return jsonError("DocUnfold couldn’t save that document. Please try again.", 500);
   }
 }

@@ -407,12 +407,12 @@ export function LiveDemo() {
           </div>
         </div>
 
-        {/* Unfold AI */}
+        {/* DocUnfold AI */}
         <div className="flex min-w-0 flex-col gap-3 rounded-[18px] bg-white/[0.05] p-4">
           <div className="flex items-center gap-2.5">
             <AiAvatar size={36} />
             <div>
-              <p className="text-sm font-semibold">Unfold AI</p>
+              <p className="text-sm font-semibold">DocUnfold AI</p>
               <p className="flex items-center gap-1.5 text-[11.5px] text-paper/55">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#7fd99a]" aria-hidden="true" />
                 Working on the selected paragraph
@@ -508,7 +508,7 @@ export function LiveDemo() {
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               placeholder="Or type: make it bold"
-              aria-label="Tell Unfold how to change the paragraph"
+              aria-label="Tell DocUnfold how to change the paragraph"
               maxLength={200}
               className="min-w-0 flex-1 bg-transparent text-[13px] text-paper outline-none placeholder:text-paper/45"
             />

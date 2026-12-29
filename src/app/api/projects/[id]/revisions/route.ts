@@ -48,7 +48,7 @@ export async function GET(request: Request, { params }: RouteContext) {
 
     return Response.json({ revisions: rows.map(toRevisionSummary) });
   } catch (error) {
-    console.error("[unfold] listing revisions failed", error);
+    console.error("[docunfold] listing revisions failed", error);
     return jsonError("Version history couldn’t be loaded right now.", 500);
   }
 }
@@ -80,7 +80,7 @@ export async function POST(request: Request, { params }: RouteContext) {
 
     return Response.json({ revision: toRevisionSummary(row) }, { status: 201 });
   } catch (error) {
-    console.error("[unfold] creating revision failed", error);
+    console.error("[docunfold] creating revision failed", error);
     return jsonError("That version couldn’t be saved.", 500);
   }
 }

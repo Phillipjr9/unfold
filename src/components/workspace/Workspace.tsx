@@ -824,9 +824,16 @@ export function Workspace() {
         );
         showNotice("info", "No text found — you can still add text and download it.");
       } else if (picture || analyzed.scannedPages > 0) {
+        const faces = [
+          ...new Set(
+            analyzed.pages.flatMap((page) =>
+              page.blocks.map((block) => `${block.fontName ?? block.fontFamily}${block.italic ? " italic" : ""} ${block.bold ? "bold" : "regular"}`),
+            ),
+          ),
+        ].slice(0, 4);
         setDocNotice(
-          `${picture ? "This is a picture" : "This file has scanned pages"}, so Unfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
-            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""}${checkReading ? " Unfold AI is checking this reading for misreadings — any corrections will be offered for you to accept or discard." : ""}
+          `${picture ? "This is a picture" : "This file has scanned pages"}, so DocUnfold read the words from the image and matched each font by how it looks${faces.length ? ` — ${faces.join(", ")}` : ""}. A picture holds no font file, so this is the closest face in the library; words already in the picture stay as printed. Check the reading before you rely on it.${
+            analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""}${checkReading ? " DocUnfold AI is checking this reading for misreadings — any corrections will be offered for you to accept or discard." : ""}
           }`,
         );
         showNotice("success", `${fileName} is ready to edit.`);
@@ -892,7 +899,7 @@ export function Workspace() {
     if (file.size > MAX_FILE_BYTES) {
       showNotice(
         "error",
-        `That file is ${formatBytes(file.size)}. Unfold handles files up to 12 MB.`,
+        `That file is ${formatBytes(file.size)}. DocUnfold handles files up to 12 MB.`,
       );
       return null;
     }
@@ -1087,6 +1094,43 @@ export function Workspace() {
           ? {
               ...page,
               blocks: page.blocks.map((block) => (block.id === blockId ? syncBlock({ ...block, text }) : block)),
+            }
+          : page,
+      ),
+    );
+  };
+
+  // The weight and slant read off the rendered page for the block just
+  // edited: set on the block and its printed style alike, where neither
+  // was chosen in the panel, so later redraws keep the face that matched.
+  const correctBlockStyle = (blockId: string, style: { bold?: boolean; italic?: boolean }) => {
+    if (!activePage) return;
+    const pageId = activePage.id;
+    applyPages((previous) =>
+      previous.map((page) =>
+        page.id === pageId
+          ? {
+              ...page,
+              blocks: page.blocks.map((block) => {
+                if (block.id !== blockId || block.isNew || !block.original) return block;
+                const bold =
+                  style.bold !== undefined && block.bold === block.original.bold && block.bold !== style.bold ? style.bold : undefined;
+                const italic =
+                  style.italic !== undefined && block.italic === block.original.italic && block.italic !== style.italic
+                    ? style.italic
+                    : undefined;
+                if (bold === undefined && italic === undefined) return block;
+                return syncBlock({
+                  ...block,
+                  ...(bold !== undefined ? { bold } : {}),
+                  ...(italic !== undefined ? { italic } : {}),
+                  original: {
+                    ...block.original,
+                    ...(bold !== undefined ? { bold } : {}),
+                    ...(italic !== undefined ? { italic } : {}),
+                  },
+                });
+              }),
             }
           : page,
       ),
@@ -1544,7 +1588,7 @@ export function Workspace() {
     if (!instruction) {
       setAiMessage({
         role: "error",
-        text: "Tell Unfold what to change first — a phrase, a sentence, or a full instruction.",
+        text: "Tell DocUnfold what to change first — a phrase, a sentence, or a full instruction.",
         at: stampNow(),
       });
       return;
@@ -1638,7 +1682,7 @@ export function Workspace() {
         });
         return {
           failed: false,
-          text: `Unfold AI proposed ${proposalEdits.length} ${proposalEdits.length === 1 ? "change" : "changes"} — review them in the AI panel to apply.`,
+          text: `DocUnfold AI proposed ${proposalEdits.length} ${proposalEdits.length === 1 ? "change" : "changes"} — review them in the AI panel to apply.`,
         };
       } else {
         setAiMessage({
@@ -1743,7 +1787,7 @@ export function Workspace() {
     exportDocument({
       pages: pagesRef.current,
       images: pageImages,
-      title: (titleDraft.trim() || currentProject?.title || "unfold-document").trim(),
+      title: (titleDraft.trim() || currentProject?.title || "docunfold-document").trim(),
       format,
       selectableText: true,
       source: sourceRef.current,
@@ -1924,7 +1968,7 @@ export function Workspace() {
       setQueuedEdit(null);
       setAiInstruction(instruction);
       // Said on the page too: on a phone the AI panel is below the fold.
-      showNotice("info", `Unfold AI is working on “${instruction}”…`);
+      showNotice("info", `DocUnfold AI is working on “${instruction}”…`);
       void runAi(instruction, "document").then((reply) => {
         if (reply) showNotice(reply.failed ? "error" : "info", reply.text);
       });
@@ -2383,6 +2427,7 @@ export function Workspace() {
                     }}
                     onPlaceText={addTextAt}
                     onMoveBlock={moveBlock}
+                    onCorrectStyle={correctBlockStyle}
                     onUpdateText={updateBlockText}
                     onBeginTextEdit={beginTransaction}
                     onEndTextEdit={endTransaction}
@@ -2464,7 +2509,7 @@ export function Workspace() {
               file.
             </h1>
             <p className="mx-auto mt-5 max-w-xl text-[16px] leading-[1.75] text-soft sm:text-[17px]">
-              Drop in a PDF, JPEG, or PNG and Unfold will turn its text into
+              Drop in a PDF, JPEG, or PNG and DocUnfold will turn its text into
               paragraphs you can edit on the page, in matching fonts. You can
               also start with a short sample brief if you would rather look
               around first.
@@ -2544,7 +2589,7 @@ export function Workspace() {
                 >
                   Add it first
                 </button>{" "}
-                and Unfold can use the real letters.
+                and DocUnfold can use the real letters.
               </p>
             </div>
 

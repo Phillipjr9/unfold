@@ -3,7 +3,7 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFDocument, PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { barsOf, blockAtSize, displaySizeOf, fittedResets, fittedSizes, layoutChanged, layoutRetyped, movedBlock, piecesOf, placeLines, printedBounds, retypedBlocks, setLinesOf, type Layout, type Rect, type SetLine, type Setting } from "@/lib/fonts/layout";
+import { barsOf, blockAtSize, displaySizeOf, fittedResets, fittedSizes, layoutChanged, layoutRetyped, movedBlock, piecesOf, placeLines, printedBounds, printedLineCover, retypedBlocks, setLinesOf, type Layout, type Rect, type SetLine, type Setting } from "@/lib/fonts/layout";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
@@ -12,8 +12,9 @@ import { canvasFrom, erasePrinted, jpegQuality, loadImage, paintCovers } from "@
 import { drawPicture } from "@/lib/image/render";
 import type { Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
-import { printedBlock, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
+import { movedOf, printedBlock, printedLinesOf, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import { renderScanPage } from "@/lib/pdf/import";
+import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
 import { openOriginal, type OriginalPdf } from "@/lib/pdf/original";
 import { measureRuns, PdfTextWriter, prepare } from "@/lib/pdf/text";
 import type { PageState, SourceType, TextBlock, TextLine } from "@/lib/types";
@@ -73,12 +74,13 @@ function weightedBodySize(pages: PageState[]): number {
 }
 
 function exportFilename(title: string, extension: string, suffix = ""): string {
-  return `${fileStem(title) || "unfold-document"}${suffix}.${extension}`;
+  return `${fileStem(title) || "docunfold-document"}${suffix}.${extension}`;
 }
 
 // ---------------------------------------------------------------------------
 // PDF: pages with no changes are copied from the imported file, and a page of
-// the PDF's own text whose words didn't change is set in the PDF's own fonts.
+// the PDF's own text is set in the PDF's own fonts, changed words included
+// where their style could be read off the rendering.
 // Every other page is drawn as a picture, the way the editor shows it and a
 // JPEG of it is saved, with invisible text laid over everything so it can
 // still be selected.
@@ -274,6 +276,21 @@ async function setOriginal(
     const block = page.blocks.find((each) => each.id === id);
     if (block && !afresh.has(id) && !(block.ocr && typed.get(id)?.layout.size !== undefined)) typed.set(id, await setText(writer, block, page, fonts, size));
   }
+  // A dragged block's kept lines are set again at its new place: their
+  // printed pixels are painted out where they were printed (below), so
+  // left as kept they would stand at the old place beside the moved ones.
+  for (const [id, set] of typed) {
+    const block = page.blocks.find((each) => each.id === id);
+    if (!block || !movedOf(block) || !set.layout.kept.length) continue;
+    set.layout = {
+      ...set.layout,
+      lines: [
+        ...set.layout.lines,
+        ...set.layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width })),
+      ],
+      kept: [],
+    };
+  }
   const coversOf = () =>
     page.blocks.flatMap((block) => (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })));
   // New lines set past a column move what is printed below them.
@@ -297,7 +314,21 @@ async function setOriginal(
     for (const block of moved) again.set(block.id, await setText(writer, block, page, fonts));
     for (const [id, layout] of await layoutRetyped(page, (block) => again.get(block.id)?.setting() ?? typed.get(block.id)!.setting(), room.shifts)) typed.get(id)!.layout = layout;
   }
-  const covers = [...coversOf(), ...(room?.covers ?? [])];
+  // Where the words were printed is painted out as well as where the new
+  // words now go — for a dragged block the two are different places, and
+  // the old ones must not survive beside the moved ones.
+  const printedCovers = page.blocks.flatMap((block) => {
+    const layout = typed.get(block.id)?.layout;
+    if (!layout || block.isNew) return [];
+    const kept = movedOf(block) ? [] : layout.kept;
+    return printedLinesOf(block)
+      .filter(
+        (line) =>
+          !kept.some((each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text)),
+      )
+      .map((line) => ({ ...printedLineCover(block)(line), color: block.background }));
+  });
+  const covers = [...coversOf(), ...(room?.covers ?? []), ...printedCovers];
   // The page as its saved PDF draws it, finely enough to print, wherever something on it changed.
   const changed = page.blocks.some((block) => block.edited || block.isNew);
   const rendered = input.images[page.sourcePageIndex as number];
@@ -369,6 +400,68 @@ async function drawVisibleText(writer: PdfTextWriter, pdfPage: PDFPage, block: T
   if (set.layout.moved?.length) await drawHiddenText(writer, pdfPage, { ...block, lines: set.layout.moved }, set.page, fonts);
 }
 
+/**
+ * A page of the PDF's own text with its weight and slant as they were
+ * rendered, for setting its changed words as real text: fonts the file
+ * carries, and styles chosen in the panel, are trusted as they stand;
+ * where the font isn't carried, the rendered page itself is measured
+ * (see `readBlockStyle`). Null where that couldn't be read clearly —
+ * the caller then draws the page as a picture instead, as before.
+ */
+async function styledForExport(page: PageState, imageUrl: string | undefined, fonts: DocumentFont[]): Promise<PageState | null> {
+  const checks = page.blocks.filter(
+    (block) =>
+      block.edited &&
+      !block.isNew &&
+      !block.ocr &&
+      block.original &&
+      block.docFont &&
+      block.lines?.length &&
+      block.bold === block.original.bold &&
+      block.italic === block.original.italic &&
+      block.fontFamily === block.original.fontFamily,
+  );
+  // A built-in font's substitute is never the face the page was rendered
+  // in, however the flags read: setting its changed words as visible text
+  // would show a different weight from the lines around them. Those pages
+  // keep the drawn path, whose new words are the page's own letters cut
+  // from its rendering (with the new words still laid over unseen).
+  if (checks.some((block) => resolveFont(block, block.text, fonts).origin === "standard")) return null;
+  const measured = checks.filter((block) => {
+    const font = fonts.find((each) => each.key === block.docFont);
+    return font !== undefined && !font.embedded;
+  });
+  if (!measured.length) return page;
+  if (!imageUrl || page.sourcePageIndex === null) return null;
+  let canvas: HTMLCanvasElement;
+  try {
+    canvas = canvasFrom(await loadImage(imageUrl));
+  } catch {
+    return null;
+  }
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context || !canvas.width) return null;
+  const scale = canvas.width / page.width;
+  const readings = new Map<string, StyleReading>();
+  for (const block of measured) {
+    const reading = await readBlockStyle(context, block, scale, fonts);
+    if (reading.bold === undefined && reading.italic === undefined) return null;
+    readings.set(block.id, reading);
+  }
+  return {
+    ...page,
+    blocks: page.blocks.map((block) => {
+      const reading = readings.get(block.id);
+      if (!reading) return block;
+      const style = {
+        ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+        ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+      };
+      return { ...block, ...style, original: block.original ? { ...block.original, ...style } : block.original };
+    }),
+  };
+}
+
 async function exportPdf(input: ExportInput): Promise<ExportResult> {
   const pages = input.pages;
   if (pages.length === 0) throw new Error("There are no pages to export.");
@@ -418,10 +511,16 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
       pdfPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: pdfLib.rgb(...unit(page.background)) });
     } else {
       const picture = input.sourceType !== undefined && input.sourceType !== "application/pdf";
-      // A page of the PDF's own text whose words didn't change is set in the PDF's own fonts, as it always was.
-      if (!picture && original && page.blocks.every((block) => !block.edited && !block.isNew)) {
+      // A page of the PDF's own text is set in the PDF's own fonts, as it
+      // always was — changed words included, where their rendered weight
+      // and slant could be read (see `styledForExport`); the rest of the
+      // page is its own rendering with the changed lines painted out.
+      const ownText =
+        !picture && original !== null && !page.pictured && page.sourcePageIndex !== null && page.blocks.every((block) => !block.ocr);
+      const styled = ownText ? await styledForExport(page, input.images[page.sourcePageIndex as number], fonts) : null;
+      if (ownText && styled) {
         const counter = { count: 0 };
-        await setOriginal(pdfPage, page, index, input, original, output, writer, counter);
+        await setOriginal(pdfPage, styled, index, input, original, output, writer, counter);
         simplified += counter.count;
         continue;
       }
@@ -578,9 +677,9 @@ async function exportDocx(input: ExportInput): Promise<NamedFile> {
   }
 
   const doc = new Document({
-    creator: "Unfold PDF",
+    creator: "DocUnfold PDF",
     title: input.title,
-    description: "Exported from Unfold",
+    description: "Exported from DocUnfold",
     sections: [
       {
         properties: {

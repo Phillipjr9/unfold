@@ -33,6 +33,26 @@ export type Shift = {
 
 export const slopeOf = (block: TextBlock) => Math.tan(((block.angle ?? 0) * Math.PI) / 180);
 
+/**
+ * The lines as they were printed, before any dragging moved the block's own
+ * lines to where it now stands. Everything that paints the old words out,
+ * or cuts letters from them, must work from these: the print is still
+ * there, however far the block was taken from it.
+ */
+export function printedLinesOf(block: TextBlock): TextLine[] {
+  return block.printed?.length ? block.printed : (block.lines ?? []);
+}
+
+/** Whether the block was dragged from where it was printed. */
+export function movedOf(block: TextBlock): boolean {
+  if (!block.printed?.length) return false;
+  const lines = block.lines ?? [];
+  if (lines.length !== block.printed.length) return true;
+  return block.printed.some(
+    (line, index) => Math.abs(line.x - (lines[index]?.x ?? 1e9)) > 0.01 || Math.abs(line.baseline - (lines[index]?.baseline ?? 1e9)) > 0.01,
+  );
+}
+
 /** Where a point printed on `line` at `x` is on the page, down from the line's own baseline. */
 export const alongLine = (line: { x: number; baseline: number }, x: number, slope: number) => line.baseline + slope * (x - line.x);
 

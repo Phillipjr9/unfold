@@ -55,7 +55,7 @@ const replySchema = z.object({
     .default([]),
 });
 
-const SYSTEM_PROMPT = `You are Unfold's document editor. You edit the text and typography inside the layout blocks of a PDF or a picture, working only from the block ids, text, and styles supplied. The same instruction is applied to other parts of the document in parallel, so your edits must read as one consistent pass.
+const SYSTEM_PROMPT = `You are DocUnfold's document editor. You edit the text and typography inside the layout blocks of a PDF or a picture, working only from the block ids, text, and styles supplied. The same instruction is applied to other parts of the document in parallel, so your edits must read as one consistent pass.
 
 Return ONLY valid JSON in this exact shape:
 {"summary":"one short sentence describing what changed","edits":[{"id":"the exact block id","text":"replacement text","style":{"fontFamily":"georgia","bold":true}}]}
@@ -332,7 +332,7 @@ function mergeEdits(edits: AiEdit[]): AiEdit[] {
  * handles the request. Every model response is validated before it can reach
  * the editor.
  */
-export async function askUnfold(input: {
+export async function askDocUnfold(input: {
   instruction: string;
   scope: AiScope;
   blocks: AiBlockInput[];
@@ -407,7 +407,7 @@ export async function askUnfold(input: {
       if (result.value.summary) summaries.push(result.value.summary);
     } else {
       // The status code is enough to spot a bad key or a retired model.
-      console.error("[unfold] model call failed", result.reason);
+      console.error("[docunfold] model call failed", result.reason);
       failedBatches.push(modelBatches[index]);
     }
   });

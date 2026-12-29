@@ -140,8 +140,9 @@ async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrL
         const slope = x1 > x0 ? (y1 - y0) / (x1 - x0) : 0;
         for (const words of columns(parted(found, line.bbox, image))) {
           const text = words.map((word) => word.text).join(" ");
-          const length = words.reduce((sum, word) => sum + word.text.length, 0);
-          const confidence = words.reduce((sum, word) => sum + word.confidence * word.text.length, 0) / length;
+          const strong = words.filter((word) => word.confidence >= 35);
+          const strongCharacters = strong.reduce((sum, word) => sum + readable(word.text), 0);
+          const confidence = weightedConf(strongCharacters >= readable(text) * 0.5 ? strong : words);
           lines.push({ text, confidence, slope, words, box: boxOf(words) });
         }
       }
@@ -151,6 +152,33 @@ async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrL
 }
 
 const readable = (text: string) => text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+
+/** Character-weighted confidence of a set of words. */
+function weightedConf(words: OcrWord[]): number {
+  const length = words.reduce((sum, word) => sum + word.text.length, 0);
+  return length ? words.reduce((sum, word) => sum + word.confidence * word.text.length, 0) / length : 0;
+}
+
+/**
+ * The words recognition is sure of, how much of the line they carry, and how
+ * sure it is of them. One invented token among solid words should neither
+ * sink a real line nor drag its confidence down; the weak words stay in the
+ * line's text — they are printed there, and can be fixed by hand — they just
+ * don't get a vote.
+ */
+function sureOf(line: OcrLine, floor = 35): { words: OcrWord[]; characters: number; confidence: number } {
+  const words = line.words.filter((word) => word.confidence >= floor);
+  return {
+    words,
+    characters: words.reduce((sum, word) => sum + readable(word.text), 0),
+    confidence: weightedConf(words.length ? words : line.words),
+  };
+}
+
+const sureConf = (line: OcrLine) => {
+  const sure = sureOf(line);
+  return sure.characters >= readable(line.text) * 0.5 ? sure.confidence : 0;
+};
 
 /**
  * Whether a reading looks like language rather than recognition noise.
@@ -314,13 +342,17 @@ async function readAlone(worker: Worker, ink: HTMLCanvasElement, box: OcrBox, si
 /** Among leftovers are icons and stray edges, so these have to be surer than the rest. */
 function certain(line: OcrLine): boolean {
   const characters = readable(line.text);
-  // A lone letter here is nearly always an icon, a sliver or grain; a digit may be a quantity.
-  if (characters === 1 && !/\p{N}/u.test(line.text)) return false;
-  if (characters === 0 || line.confidence < (characters < 3 ? 85 : 70)) return false;
+  if (characters === 0) return false;
+  // Judged on the words recognition is sure of, which must carry at least
+  // half the line: a lone letter among them is nearly always an icon, a
+  // sliver or grain; a digit may be a quantity.
+  const sure = sureOf(line, 50);
+  if (sure.characters === 1 && !/\d/u.test(sure.words.map((word) => word.text).join(""))) return false;
+  if (sure.characters < characters * 0.5) return false;
+  if (sure.confidence < (sure.characters < 3 ? 85 : 70)) return false;
   // Invented lines from tiny or patterned print read fluently but not like
   // language; short readings keep the stricter confidence gate above.
-  if (characters >= 4 && !cleanText(line.text)) return false;
-  return !line.words.some((word) => word.confidence < 50);
+  return characters < 4 || cleanText(line.text);
 }
 
 /**
@@ -329,7 +361,7 @@ function certain(line: OcrLine): boolean {
  * repeated character ("0000" off a halftone dot is not a footer).
  */
 function tinyCertain(line: OcrLine): boolean {
-  if (!certain(line) || line.confidence < 82) return false;
+  if (!certain(line) || sureOf(line, 50).confidence < 82) return false;
   const chars = [...line.text.replace(/\s/g, "")];
   if (chars.length < 4) return false;
   return !chars.every((char) => char === chars[0]);
@@ -337,11 +369,8 @@ function tinyCertain(line: OcrLine): boolean {
 
 /** Plausible, though not certain: the strict sweeps judge these further. */
 function plausible(line: OcrLine): boolean {
-  return (
-    readable(line.text) >= 3 &&
-    line.confidence >= 50 &&
-    line.words.every((word) => word.confidence >= 35)
-  );
+  const sure = sureOf(line);
+  return sure.characters >= 3 && sure.characters >= readable(line.text) * 0.5 && sure.confidence >= 50;
 }
 
 /** An odd size can garble small figures, so an unsure reading gets two more tries. */
@@ -544,8 +573,9 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
         ? found.filter(
             (line) =>
               readable(line.text) >= 3 &&
-              (line.confidence >= 85 ||
-                (line.confidence >= 60 && digitLine(line.text))),
+              (sureConf(line) >= 85 ||
+                (sureConf(line) >= 68 && cleanText(line.text)) ||
+                (sureConf(line) >= 60 && digitLine(line.text))),
           )
         : found
       ).filter(notOrnament);

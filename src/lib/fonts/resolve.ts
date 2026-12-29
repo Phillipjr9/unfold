@@ -59,6 +59,18 @@ const GENERIC: Record<FontCategory, string> = {
   script: "cursive",
 };
 
+/**
+ * The device face pdf.js renders a built-in PDF font with, where the device
+ * has one: the page's own glyphs are that face, so new words set in it match
+ * the page letter for letter. The shipped metric twin follows for devices
+ * without it.
+ */
+const STANDARD_DEVICE: Record<StandardFontName, string> = {
+  Courier: "Courier New",
+  Times: "Times New Roman",
+  Helvetica: "Helvetica",
+};
+
 const suffix = (weight: FontWeight, italic: boolean) =>
   `${weight === 700 ? " Bold" : ""}${italic ? " Italic" : ""}`;
 
@@ -133,7 +145,7 @@ function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, 
     const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
     const capScale = embedded[0].capScale;
     const capitals: Face[] = capScale === undefined ? [] : [{ ...fallback, scale: capScale, capitals: true }];
-    const source = stand.files ? "your font file" : twin?.name === font.family ? "Unfold's copy of it" : stand.name;
+    const source = stand.files ? "your font file" : twin?.name === font.family ? "DocUnfold's copy of it" : stand.name;
     const spare = spareFor(stand, weight, choice.italic);
     return {
       faces: [...embedded.map((other): Face => ({ type: "document", font: other })), ...capitals, fallback, ...spare],
@@ -161,10 +173,10 @@ function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, 
     const style = availableStyle(metric, weight, choice.italic);
     return {
       faces: [{ type: "standard", name: standard }, { type: "library", family: metric, ...style }],
-      css: `"${libraryCssName(metric)}", ${GENERIC[metric.category]}`,
+      css: `"${STANDARD_DEVICE[standard]}", "${libraryCssName(metric)}", ${GENERIC[metric.category]}`,
       ...style,
       label: `${standard}${suffix(style.weight, style.italic)}`,
-      note: `A built-in PDF font. Shown here with ${metric.name}, which has the same letter widths.`,
+      note: `A built-in PDF font. Shown here with your device's ${STANDARD_DEVICE[standard]} where you have one — the face the page itself is rendered in — else ${metric.name}, which has the same letter widths.`,
       origin: "standard",
     };
   }
@@ -173,7 +185,7 @@ function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, 
     faces.length === 0
       ? `This PDF has no ${suffix(weight, choice.italic).trim().toLowerCase() || "regular"} ${font.family}`
       : `${font.family} isn't stored inside this PDF`;
-  const substitute = stand.files ? "your font file" : stand.name === font.family ? "Unfold's copy" : stand.name;
+  const substitute = stand.files ? "your font file" : stand.name === font.family ? "DocUnfold's copy" : stand.name;
   return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${substitute}.`);
 }
 
@@ -199,7 +211,7 @@ function chooseFont(choice: FontChoice, text: string, fonts: DocumentFont[]): Re
     const own = fonts.filter(
       (font) => font.embedded && font.family === documentFont.family && font.bold === choice.bold && font.italic === choice.italic,
     );
-    const note = "The font in your PDF, set from Unfold's copy of it so its letters stay kerned.";
+    const note = "The font in your PDF, set from DocUnfold's copy of it so its letters stay kerned.";
     const kept = libraryResult(twin, choice.bold, choice.italic, note, own.map((font): Face => ({ type: "document", font })));
     return { ...kept, ligatures: documentFont.ligatures };
   }
@@ -223,9 +235,16 @@ function chooseFont(choice: FontChoice, text: string, fonts: DocumentFont[]): Re
       : family.files
         ? own
         : family.id === choice.fontFamily || wanted === family.name
-        ? "Included with Unfold, so exports match."
+        ? "Included with DocUnfold, so exports match."
         : `Uses ${family.name}, which has the same letter widths as ${wanted}.`;
-    return libraryResult(family, choice.bold, choice.italic, note);
+    const resolved = libraryResult(family, choice.bold, choice.italic, note);
+    // A block the PDF named in a built-in font (its own copy not among the
+    // document fonts): the page was rendered in the device face for that
+    // font, so it draws the new words too, ahead of the metric twin.
+    const standard = (["Courier", "Times", "Helvetica"] as StandardFontName[]).find(
+      (name) => choice.fontName === name && matchLibraryFamily(name)?.id === family.id,
+    );
+    return standard ? { ...resolved, css: `"${STANDARD_DEVICE[standard]}", ${resolved.css}` } : resolved;
   }
 
   // A font we don't ship: the device's copy on screen, a built-in font in exports.

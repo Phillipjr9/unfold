@@ -186,7 +186,10 @@ export function paintCovers(context: CanvasRenderingContext2D, page: PageState, 
       const sampled = sampleInkPaper(context, left, top, w, h);
       if (sampled) {
         try {
-          eraseRegions(context, [{ x: left, y: top, width: w, height: h, ink: sampled.ink, paper: sampled.paper }]);
+          // On a picture the paper may be patterned: take out the ink only,
+          // and leave the pattern standing (see `eraseRegions`).
+          const onlyInk = page.pictured || page.blocks.some((block) => block.ocr);
+          eraseRegions(context, [{ x: left, y: top, width: w, height: h, ink: sampled.ink, paper: sampled.paper, ...(onlyInk ? { onlyInk: true } : {}) }]);
           erased = true;
         } catch {
           erased = false;

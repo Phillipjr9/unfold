@@ -1,6 +1,6 @@
-# Unfold
+# DocUnfold
 
-Unfold is a workspace for editing documents that were meant to stay flat.
+DocUnfold is a workspace for editing documents that were meant to stay flat.
 Upload a PDF, a scan, or a JPEG or PNG picture, edit its paragraphs in place in
 the fonts they were printed in (or the closest match), direct changes in plain
 English, and export to PDF, the original picture format, Word, Markdown, or
@@ -8,7 +8,7 @@ plain text.
 
 ## What makes it different
 
-Most converters stop at "download". Unfold turns a page into editable
+Most converters stop at "download". DocUnfold turns a page into editable
 paragraphs that sit exactly where they were:
 
 - **In-place editing** — click any paragraph or line and type a change. Only
@@ -38,7 +38,7 @@ paragraphs that sit exactly where they were:
 - **Embedded in the PDF**: the editor and the exports use that font, letter by
   letter, including letters the pages never showed when the file carries them.
   Most PDFs carry only the letters they use. Only the characters the file
-  really lacks come from somewhere else (Unfold's copy of the family, or a
+  really lacks come from somewhere else (DocUnfold's copy of the family, or a
   similar font scaled to the same letter height), and the panel lists them.
   Finding unshown letters needs a TrueType font that names them; for other
   kinds, only the letters the pages show are reused.
@@ -82,7 +82,7 @@ find-and-replace. To enable a model, set **one** of these on the server
 | Google Gemini  | `GEMINI_API_KEY`       | `gemini-3.5-flash-lite` | `GEMINI_MODEL`, `GEMINI_BASE_URL`                                |
 | Anthropic      | `ANTHROPIC_API_KEY`    | `claude-haiku-5-5`      | `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`                          |
 
-There are no accounts, so anyone who can open the site can use the key. Unfold
+There are no accounts, so anyone who can open the site can use the key. DocUnfold
 refuses requests from other websites' pages and allows each visitor 40 model
 calls per 10-minute window (300 per server instance); past that, the built-in
 engine answers. These counts are held in memory, so **set a spending limit with your

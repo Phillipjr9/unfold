@@ -7,7 +7,7 @@ import { Brand } from "@/components/Brand";
 
 const LINKS = [
   { href: "#demo", label: "Live demo" },
-  { href: "#why", label: "Why Unfold" },
+  { href: "#why", label: "Why DocUnfold" },
   { href: "/tools", label: "Tools" },
   { href: "#faq", label: "FAQ" },
 ];

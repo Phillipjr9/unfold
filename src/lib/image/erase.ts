@@ -24,6 +24,13 @@ export type EraseRegion = {
    * in the same style beside them and stays. Boxes are in the canvas's pixels.
    */
   inkOnly?: Array<{ x: number; y: number; width: number; height: number }>;
+  /**
+   * Only pixels of the ink's own colour are taken out, filled from the pixels
+   * around them; the rest of the box stands exactly as printed. For patterned
+   * paper, where taking the whole box out smooths the pattern away with the
+   * words and leaves a washed patch behind them.
+   */
+  onlyInk?: boolean;
 };
 
 const distance = (a: Rgb, b: Rgb) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -109,6 +116,112 @@ export function eraseRegions(context: CanvasRenderingContext2D, regions: EraseRe
       const i = ((y - top) * image.width + (x - left)) * 4;
       return [image.data[i], image.data[i + 1], image.data[i + 2]];
     };
+
+    if (region.onlyInk) {
+      // Take out only the ink itself: pixels near the ink's colour are filled
+      // from their neighbours, layer by layer, and every other pixel — the
+      // pattern of the paper included — is left standing. A box taken out
+      // whole on patterned paper comes back smooth and washed where the
+      // words were, which is plainer than the words were.
+      const limit = distance(region.ink, region.paper) * 0.48;
+      const vals = new Float32Array(width * height * 3);
+      const mask = new Uint8Array(width * height);
+      const filled = new Uint8Array(width * height);
+      let masked = 0;
+      for (let j = 0; j < height; j += 1) {
+        for (let i = 0; i < width; i += 1) {
+          const at = ((y0 + j - top) * image.width + (x0 + i - left)) * 4;
+          const o = (j * width + i) * 3;
+          vals[o] = image.data[at];
+          vals[o + 1] = image.data[at + 1];
+          vals[o + 2] = image.data[at + 2];
+          if (distance([vals[o], vals[o + 1], vals[o + 2]], region.ink) < limit) {
+            mask[j * width + i] = 1;
+            masked += 1;
+          } else {
+            filled[j * width + i] = 1;
+          }
+        }
+      }
+      if (masked > 0 && masked < width * height * 0.85) {
+        const updates: number[] = [];
+        let remaining = masked;
+        for (let pass = 0; remaining > 0 && pass <= width + height; pass += 1) {
+          updates.length = 0;
+          for (let j = 0; j < height; j += 1) {
+            for (let i = 0; i < width; i += 1) {
+              const idx = j * width + i;
+              if (filled[idx]) continue;
+              let r = 0;
+              let g = 0;
+              let b = 0;
+              let n = 0;
+              const around: Array<[number, number]> = [
+                [i - 1, j],
+                [i + 1, j],
+                [i, j - 1],
+                [i, j + 1],
+              ];
+              for (const [x, y] of around) {
+                if (x < 0 || y < 0 || x >= width || y >= height || !filled[y * width + x]) continue;
+                const o = (y * width + x) * 3;
+                r += vals[o];
+                g += vals[o + 1];
+                b += vals[o + 2];
+                n += 1;
+              }
+              if (n) updates.push(idx, r / n, g / n, b / n);
+            }
+          }
+          if (!updates.length) break;
+          for (let u = 0; u < updates.length; u += 4) {
+            const idx = updates[u];
+            const o = idx * 3;
+            vals[o] = updates[u + 1];
+            vals[o + 1] = updates[u + 2];
+            vals[o + 2] = updates[u + 3];
+            if (!filled[idx]) {
+              filled[idx] = 1;
+              remaining -= 1;
+            }
+          }
+        }
+        // The grain of the paper just outside the box, laid over the filled
+        // ink as the whole-box fill below lays it over its own.
+        const lightAt = (x: number, y: number) => {
+          const [r, g, b] = pixel(x, y);
+          return 0.299 * r + 0.587 * g + 0.114 * b;
+        };
+        const steps: number[] = [];
+        for (const y of [y0 - 2, y1 + 1]) {
+          if (y < 0 || y >= canvas.height) continue;
+          for (let x = x0; x + 2 < x1; x += 1) steps.push(Math.abs(lightAt(x + 2, y) - lightAt(x, y)));
+        }
+        steps.sort((a, b) => a - b);
+        const grain = Math.min(8, steps[steps.length >> 1] ?? 0);
+        let seed = 2463534242;
+        const random = () => {
+          seed ^= seed << 13;
+          seed ^= seed >>> 17;
+          seed ^= seed << 5;
+          return (seed >>> 0) / 0xffffffff - 0.5;
+        };
+        for (let j = 0; j < height; j += 1) {
+          for (let i = 0; i < width; i += 1) {
+            const idx = j * width + i;
+            const at = ((y0 + j - top) * image.width + (x0 + i - left)) * 4;
+            const o = idx * 3;
+            const jitter = mask[idx] ? (random() + random()) * grain * 2.5 : 0;
+            image.data[at] = vals[o] + jitter;
+            image.data[at + 1] = vals[o + 1] + jitter;
+            image.data[at + 2] = vals[o + 2] + jitter;
+            image.data[at + 3] = 255;
+          }
+        }
+        context.putImageData(image, left, top);
+        continue;
+      }
+    }
 
     // The middle value of three pixels stepping away from the box.
     const sample = (x: number, y: number, dx: number, dy: number): Rgb => {

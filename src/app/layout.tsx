@@ -4,12 +4,12 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: {
-    default: "Unfold — the PDF editor that edits back",
-    template: "%s · Unfold",
+    default: "DocUnfold — the PDF editor that edits back",
+    template: "%s · DocUnfold",
   },
   description:
-    "Unfold turns PDFs and pictures into living documents. Edit any paragraph in place in its own font, direct changes in plain English, and export to PDF, JPG, PNG, Word, Markdown, or text.",
-  applicationName: "Unfold",
+    "DocUnfold turns PDFs and pictures into living documents. Edit any paragraph in place in its own font, direct changes in plain English, and export to PDF, JPG, PNG, Word, Markdown, or text.",
+  applicationName: "DocUnfold",
   keywords: [
     "PDF editor",
     "PDF converter",
