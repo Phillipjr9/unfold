@@ -22,13 +22,14 @@ import {
   type Setting,
 } from "@/lib/fonts/layout";
 import { ligate } from "@/lib/fonts/ligatures";
-import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
+import { joinsOf, resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { clamp, cn } from "@/lib/format";
 import type { Composed } from "@/lib/image/compose";
 import { drawPicture, type PictureDrawing } from "@/lib/image/render";
 import { clampCover, sampleInkPaper } from "@/lib/image/cleanup";
 import { eraseRegions } from "@/lib/image/erase";
 import { decodePicture } from "@/lib/image/import";
+import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
 import { roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import type { SourceType } from "@/lib/types";
 import type { PageState, TextBlock } from "@/lib/types";
@@ -88,6 +89,56 @@ type Source = { sourceType?: SourceType; source?: ArrayBuffer | null; bitmap?: P
 type Retyped = { layout: Layout; font: ReturnType<typeof resolveFont> };
 
 type Redrawn = PictureDrawing & { of: PageState };
+
+/**
+ * The word under a point, as a range in the block's text: the printed (or
+ * laid-out) line nearest the point, the place along it the point falls by
+ * measuring the words before it, then out to the word's edges — and that
+ * into the block's own text, by finding the line there in its turn.
+ * Nothing where the line isn't in the block's text as it stands.
+ */
+function wordRangeAt(
+  block: TextBlock,
+  lines: Array<{ text: string; x: number; baseline: number; size: number }>,
+  px: number,
+  py: number,
+  font: ResolvedFont,
+  letterSpacing: number,
+): { start: number; end: number } | null {
+  if (!lines.length) return null;
+  const line = lines.reduce((best, each) => (Math.abs(each.baseline - py) < Math.abs(best.baseline - py) ? each : best), lines[0]);
+  if (!(line.size > 0)) return null;
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) return null;
+  context.font = `${font.italic ? "italic " : ""}${font.weight} 100px ${font.css}`;
+  const widthOf = (value: string) => (context.measureText(value).width * line.size) / 100 + letterSpacing * line.size * value.length;
+  const local = Math.max(0, px - line.x);
+  let lo = 0;
+  let hi = line.text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (widthOf(line.text.slice(0, mid)) <= local) lo = mid;
+    else hi = mid - 1;
+  }
+  let at = Math.min(lo, line.text.length - 1);
+  if (at < 0) return null;
+  let start = at;
+  let end = at;
+  while (start > 0 && !/\s/.test(line.text[start - 1])) start -= 1;
+  while (end < line.text.length && !/\s/.test(line.text[end])) end += 1;
+  if (start === end) return null;
+  let cursor = 0;
+  let lineStart = -1;
+  for (const each of lines) {
+    const found = block.text.indexOf(each.text, cursor);
+    if (found < 0) return null;
+    if (each === line) lineStart = found;
+    cursor = found + each.text.length;
+    if (each === line) break;
+  }
+  if (lineStart < 0) return null;
+  return { start: lineStart + start, end: lineStart + end };
+}
 
 /**
  * The page drawn the way it is saved: `drawPicture`, the same drawing the
@@ -405,8 +456,11 @@ export function PageCanvas({
   const [editing, setEditing] = useState<{ pageId: string; id: string } | null>(null);
   const editingId = editing && editing.pageId === page.id ? editing.id : null;
   const editOrigin = useRef("");
-  const beginEdit = (block: TextBlock) => {
+  // The word a double-click landed on, to select in place of the whole block.
+  const pendingRange = useRef<{ start: number; end: number } | null>(null);
+  const beginEdit = (block: TextBlock, range: { start: number; end: number } | null = null) => {
     if (addTextMode || !onUpdateText) return;
+    pendingRange.current = range;
     editOrigin.current = block.text;
     setEditing({ pageId: page.id, id: block.id });
     onSelectBlock(block.id);
@@ -454,6 +508,55 @@ export function PageCanvas({
     };
   }, [bitmap]);
   const picture = decoded && decoded.from === bitmap ? decoded.bits : null;
+
+  // The page's own image as a canvas, so the block being edited can be
+  // measured as it was rendered — for a block imported before its weight
+  // and slant were read at import, the words typed under it are still set
+  // as heavily as they were printed.
+  const [pageBits, setPageBits] = useState<{ from?: string; canvas: HTMLCanvasElement } | null>(null);
+  useEffect(() => {
+    if (!imageUrl) return;
+    let live = true;
+    const image = new Image();
+    image.onload = () => {
+      if (!live) return;
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth || image.width;
+      canvas.height = image.naturalHeight || image.height;
+      canvas.getContext("2d")?.drawImage(image, 0, 0);
+      setPageBits({ from: imageUrl, canvas });
+    };
+    image.onerror = () => {
+      if (live) setPageBits(null);
+    };
+    image.src = imageUrl;
+    return () => {
+      live = false;
+    };
+  }, [imageUrl]);
+  const pageCanvas = pageBits && pageBits.from === imageUrl ? pageBits.canvas : null;
+
+  const [liveStyle, setLiveStyle] = useState<{ id: string; reading: StyleReading } | null>(null);
+  const liveStyleLines = useRef<TextBlock["lines"]>(null);
+  useEffect(() => {
+    if (!editingId || !pageCanvas) return;
+    const target = page.blocks.find((each) => each.id === editingId);
+    if (!target || target.ocr || target.isNew || !target.lines?.length) return;
+    if (liveStyleLines.current === target.lines) return;
+    liveStyleLines.current = target.lines;
+    const font = target.docFont ? fonts.find((each) => each.key === target.docFont) : undefined;
+    if (font?.embedded) return;
+    const context = pageCanvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return;
+    let live = true;
+    void readBlockStyle(context, target, pageCanvas.width / page.width, fonts).then((reading) => {
+      if (live) setLiveStyle({ id: editingId, reading });
+    });
+    return () => {
+      live = false;
+    };
+  }, [editingId, pageCanvas, fonts, page]);
+  const liveReading = editingId && liveStyle?.id === editingId ? liveStyle.reading : undefined;
 
   const coverPatches = useMemo(() => {
     const patches = new Map<string, string>();
@@ -519,7 +622,17 @@ export function PageCanvas({
   const editLines: Array<{ x: number; width: number; baseline: number; size?: number }> = editLaid
     ? setLinesOf(editLaid.layout)
     : (editBlock?.lines ?? []).map((line) => ({ x: line.x, width: line.width, baseline: line.baseline }));
-  const editFont = editLaid?.font ?? (editBlock ? resolveFont(editBlock, editBlock.text, fonts) : null);
+  const editFontBase = editLaid?.font ?? (editBlock ? resolveFont(editBlock, editBlock.text, fonts) : null);
+  // Set as heavily and as leaning as the block was rendered, where that was
+  // read off the page just now and the flags didn't say so.
+  const editFont =
+    editFontBase && liveReading && (liveReading.bold !== undefined || liveReading.italic !== undefined)
+      ? {
+          ...editFontBase,
+          weight: liveReading.bold === undefined ? editFontBase.weight : liveReading.bold ? 700 : 400,
+          italic: liveReading.italic === undefined ? editFontBase.italic : liveReading.italic,
+        }
+      : editFontBase;
   const editSize = editBlock
     ? editLaid
       ? (editLines[0]?.size ?? editLaid.layout.size ?? fitted.get(editBlock.id) ?? displaySizeOf(editBlock))
@@ -651,8 +764,8 @@ export function PageCanvas({
               // own text joins its letters and Unfold's copy of its font is used, join them.
               fontVariantLigatures: here.font.ligatures && !joinsOf(here.font) ? "common-ligatures" : undefined,
               fontFamily: here.font.css,
-              fontWeight: here.font.weight,
-              fontStyle: here.font.italic ? "italic" : "normal",
+              fontWeight: block.id === editingId && liveReading?.bold !== undefined ? (liveReading.bold ? 700 : 400) : here.font.weight,
+              fontStyle: block.id === editingId && liveReading?.italic !== undefined ? (liveReading.italic ? "italic" : "normal") : here.font.italic ? "italic" : "normal",
               textAlign: "left",
               color: block.color,
             };
@@ -704,8 +817,8 @@ export function PageCanvas({
               lineHeight: block.lineHeight,
               letterSpacing: block.letterSpacing ? `${block.letterSpacing}em` : undefined,
               fontFamily: font.css,
-              fontWeight: font.weight,
-              fontStyle: slant ? "italic" : "normal",
+              fontWeight: block.id === editingId && liveReading?.bold !== undefined ? (liveReading.bold ? 700 : 400) : font.weight,
+              fontStyle: block.id === editingId && liveReading?.italic !== undefined ? (liveReading.italic ? "italic" : "normal") : slant ? "italic" : "normal",
               textAlign: block.align,
               color: block.color,
             };
@@ -755,7 +868,29 @@ export function PageCanvas({
               }}
               onDoubleClick={(event) => {
                 event.stopPropagation();
-                beginEdit(stored);
+                // The word under the click, where it can be found in the
+                // block's text; the whole block otherwise, as before.
+                let range: { start: number; end: number } | null = null;
+                const root = event.currentTarget.parentElement?.getBoundingClientRect();
+                if (root) {
+                  const lines = here
+                    ? setLinesOf(here.layout).map((line) => ({
+                        text: line.text,
+                        x: line.x,
+                        baseline: line.baseline,
+                        size: line.size ?? here.layout.size ?? fitted.get(block.id) ?? (here.layout.reset ? (block.original?.fontSize ?? block.fontSize) : block.fontSize),
+                      }))
+                    : (stored.lines ?? []).map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, size: stored.fontSize }));
+                  range = wordRangeAt(
+                    stored,
+                    lines,
+                    (event.clientX - root.left) / scale,
+                    (event.clientY - root.top) / scale,
+                    here ? here.font : resolveFont(stored, stored.text, fonts),
+                    stored.letterSpacing ?? 0,
+                  );
+                }
+                beginEdit(stored, range);
               }}
             >
               {here ? (
@@ -856,7 +991,14 @@ export function PageCanvas({
               caretColor: editBlock.color,
             }}
             onChange={(event) => onUpdateText?.(editBlock.id, event.target.value)}
-            onFocus={(event) => event.currentTarget.select()}
+            onFocus={(event) => {
+              // The word double-clicked, where one was found; the whole
+              // block otherwise.
+              const range = pendingRange.current;
+              pendingRange.current = null;
+              if (range) event.currentTarget.setSelectionRange(range.start, range.end);
+              else event.currentTarget.select();
+            }}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();

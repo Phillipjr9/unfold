@@ -14,6 +14,7 @@ import type { Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
 import { printedBlock, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import { renderScanPage } from "@/lib/pdf/import";
+import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
 import { openOriginal, type OriginalPdf } from "@/lib/pdf/original";
 import { measureRuns, PdfTextWriter, prepare } from "@/lib/pdf/text";
 import type { PageState, SourceType, TextBlock, TextLine } from "@/lib/types";
@@ -78,7 +79,8 @@ function exportFilename(title: string, extension: string, suffix = ""): string {
 
 // ---------------------------------------------------------------------------
 // PDF: pages with no changes are copied from the imported file, and a page of
-// the PDF's own text whose words didn't change is set in the PDF's own fonts.
+// the PDF's own text is set in the PDF's own fonts, changed words included
+// where their style could be read off the rendering.
 // Every other page is drawn as a picture, the way the editor shows it and a
 // JPEG of it is saved, with invisible text laid over everything so it can
 // still be selected.
@@ -369,6 +371,62 @@ async function drawVisibleText(writer: PdfTextWriter, pdfPage: PDFPage, block: T
   if (set.layout.moved?.length) await drawHiddenText(writer, pdfPage, { ...block, lines: set.layout.moved }, set.page, fonts);
 }
 
+/**
+ * A page of the PDF's own text with its weight and slant as they were
+ * rendered, for setting its changed words as real text: fonts the file
+ * carries, and styles chosen in the panel, are trusted as they stand;
+ * where the font isn't carried, the rendered page itself is measured
+ * (see `readBlockStyle`). Null where that couldn't be read clearly —
+ * the caller then draws the page as a picture instead, as before.
+ */
+async function styledForExport(page: PageState, imageUrl: string | undefined, fonts: DocumentFont[]): Promise<PageState | null> {
+  const checks = page.blocks.filter(
+    (block) =>
+      block.edited &&
+      !block.isNew &&
+      !block.ocr &&
+      block.original &&
+      block.docFont &&
+      block.lines?.length &&
+      block.bold === block.original.bold &&
+      block.italic === block.original.italic &&
+      block.fontFamily === block.original.fontFamily,
+  );
+  const measured = checks.filter((block) => {
+    const font = fonts.find((each) => each.key === block.docFont);
+    return font !== undefined && !font.embedded;
+  });
+  if (!measured.length) return page;
+  if (!imageUrl || page.sourcePageIndex === null) return null;
+  let canvas: HTMLCanvasElement;
+  try {
+    canvas = canvasFrom(await loadImage(imageUrl));
+  } catch {
+    return null;
+  }
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context || !canvas.width) return null;
+  const scale = canvas.width / page.width;
+  const readings = new Map<string, StyleReading>();
+  for (const block of measured) {
+    const reading = await readBlockStyle(context, block, scale, fonts);
+    if (reading.bold === undefined && reading.italic === undefined) return null;
+    readings.set(block.id, reading);
+  }
+  return {
+    ...page,
+    blocks: page.blocks.map((block) => {
+      const reading = readings.get(block.id);
+      if (!reading) return block;
+      const style = {
+        ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+        ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+      };
+      return { ...block, ...style, original: block.original ? { ...block.original, ...style } : block.original };
+    }),
+  };
+}
+
 async function exportPdf(input: ExportInput): Promise<ExportResult> {
   const pages = input.pages;
   if (pages.length === 0) throw new Error("There are no pages to export.");
@@ -418,10 +476,16 @@ async function exportPdf(input: ExportInput): Promise<ExportResult> {
       pdfPage.drawRectangle({ x: 0, y: 0, width: page.width, height: page.height, color: pdfLib.rgb(...unit(page.background)) });
     } else {
       const picture = input.sourceType !== undefined && input.sourceType !== "application/pdf";
-      // A page of the PDF's own text whose words didn't change is set in the PDF's own fonts, as it always was.
-      if (!picture && original && page.blocks.every((block) => !block.edited && !block.isNew)) {
+      // A page of the PDF's own text is set in the PDF's own fonts, as it
+      // always was — changed words included, where their rendered weight
+      // and slant could be read (see `styledForExport`); the rest of the
+      // page is its own rendering with the changed lines painted out.
+      const ownText =
+        !picture && original !== null && !page.pictured && page.sourcePageIndex !== null && page.blocks.every((block) => !block.ocr);
+      const styled = ownText ? await styledForExport(page, input.images[page.sourcePageIndex as number], fonts) : null;
+      if (ownText && styled) {
         const counter = { count: 0 };
-        await setOriginal(pdfPage, page, index, input, original, output, writer, counter);
+        await setOriginal(pdfPage, styled, index, input, original, output, writer, counter);
         simplified += counter.count;
         continue;
       }

@@ -224,13 +224,14 @@ body::after {
 /* The on-page editor over a block being edited in place: it takes the
    typing, but the words themselves are drawn by the block's hotspot under
    it, set by their baselines — so its own letters are not drawn at all,
-   only its caret (in the block's colour, set inline). */
+   only its caret (in the block's colour, set inline) and its selection,
+   a translucent wash the hotspot's words show through. */
 .page-editor {
   -webkit-text-fill-color: transparent;
 }
 
 .page-editor::selection {
-  background: transparent;
+  background: rgba(241, 216, 121, 0.55);
 }
 
 .document-shadow {
