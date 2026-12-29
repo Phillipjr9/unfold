@@ -9,6 +9,7 @@ import { joinsOf, resolveFont } from "@/lib/fonts/resolve";
 import { readPicture } from "@/lib/image/import";
 import { createOcrWorker } from "@/lib/image/ocr";
 import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
+import { markSignatureBlocks } from "@/lib/signature";
 import { rulesOn } from "@/lib/pdf/marks";
 import {
   groupParagraphs,
@@ -1277,6 +1278,7 @@ export async function analyzePdf(
     await detectStyles(pages, images, fonts);
     await measureSpacing(pages, printed, fonts);
     pages.forEach(settleColumns);
+    markSignatureBlocks(pages);
 
     onProgress?.(100, "Wrapping this into your workspace…");
     return { pages, images, fonts, scannedPages, unreadScans };

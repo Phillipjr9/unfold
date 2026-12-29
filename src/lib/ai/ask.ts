@@ -72,6 +72,7 @@ Rules:
 - Keep one voice throughout: match the tone, terminology, and formatting of the supplied blocks (and the voice reference, when given) consistently, using the same term for the same thing in every block.
 - "font" says what each block is set in. Leave fonts alone unless the instruction asks for a change. To match another block, put that block's family name in style.fontName.
 - Some documents are pictures read by text recognition, so a word may be misread. Correct obvious misreadings inside blocks you are changing anyway.
+- A block flagged "signature": true sits in a signature area: its label, the signer's printed name, and the short title, company, or date lines with it. When the instruction talks about the signature or the signer, edit that block (the name, title, or date it asks about) and leave the label alone unless asked. A flagged block whose text is the signer's name is the signature to replace when asked to change it. Never invent a handwritten signature or an attestation that was not supplied.
 - Match the language of the original unless asked to translate.
 - Turn line breaks into spaces inside a paragraph. Bullet lists use "• " at the start of each line; numbered lists use "1. ", "2. ", and so on.
 - Never return empty text unless the instruction asks to delete or clear that text.
@@ -234,6 +235,7 @@ async function askModelForBatch(
       italic: block.italic,
       color: block.color,
       align: block.align,
+      ...(block.signature ? { signature: true } : {}),
     })),
   });
 

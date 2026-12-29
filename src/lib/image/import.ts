@@ -6,6 +6,7 @@
  */
 import type { Worker } from "tesseract.js";
 import { settleColumns } from "@/lib/fonts/layout";
+import { markSignatureBlocks } from "@/lib/signature";
 import { clamp, newId } from "@/lib/format";
 import {
   canJoinParagraph,
@@ -960,6 +961,7 @@ export async function analyzeImage(
       blocks: blocks.slice(0, 400),
     };
     settleColumns(page);
+    markSignatureBlocks([page]);
     return { pages: [page], images: { 0: image } };
   } finally {
     bitmap.close();

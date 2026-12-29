@@ -61,6 +61,8 @@ export type TextBlock = BlockStyle & {
   original: BlockStyle | null;
   /** The text was read from a picture, so changing it repaints the picture. */
   ocr?: boolean;
+  /** This block sits in a signature area (label, signer name, title, or date), so an instruction about the signature can find it in any kind of file. */
+  signature?: boolean;
   /** A block read from a picture: where its printed words were, line by line, whenever the block's own box has moved from there. */
   printed?: TextLine[];
   /** The size chosen when a picture's words were given another font. */
@@ -176,6 +178,8 @@ export type AiBlockInput = {
   italic?: boolean;
   color?: string;
   align?: BlockAlign;
+  /** The block belongs to a signature area; see TextBlock.signature. */
+  signature?: boolean;
 };
 
 export type AiEdit = {

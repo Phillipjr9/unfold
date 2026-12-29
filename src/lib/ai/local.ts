@@ -19,6 +19,14 @@ import {
   latestFullDate,
   parseDateInstruction,
 } from "./dates";
+import {
+  hasScriptFont,
+  hasSignatureCue,
+  isDateLikeText,
+  isNameLikeText,
+  isSignatureLabel,
+  signatureLineValue,
+} from "@/lib/signature";
 
 type LocalResult = { edits: AiEdit[]; message: string };
 type TextMap = [RegExp, string];
@@ -754,6 +762,132 @@ function parseStyleInstruction(
   return Object.keys(style).length > 0 ? style : null;
 }
 
+const SIGNATURE_TITLE =
+  /\b(?:manager|director|president|officer|owner|partner|attorney|lawyer|accountant|engineer|consultant|administrator|executive|chief|lead|senior|associate|assistant|clerk|representative|supervisor|coordinator|specialist|analyst|secretary|treasurer|chair|principal)\b/i;
+
+const SIGNATURE_DATE_TOKEN =
+  /\b(?:\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})\b/i;
+
+type SignaturePart = "label" | "date" | "title" | "name" | "other";
+
+function signaturePartOf(line: string): SignaturePart {
+  const value = line.trim();
+  if (!value) return "other";
+  if (isSignatureLabel(value)) return "label";
+  if (isDateLikeText(value)) return "date";
+  const words = value.split(/\s+/).filter(Boolean);
+  if (words.length <= 7 && SIGNATURE_TITLE.test(value)) return "title";
+  if (isNameLikeText(value)) return "name";
+  return "other";
+}
+
+function signatureCandidateScore(
+  block: AiBlockInput,
+  index: number,
+  total: number,
+  scope: AiScope,
+): number {
+  let score = 0;
+  if (block.signature) score += 42;
+  else if (hasSignatureCue(block.text)) score += 24;
+  if (hasScriptFont(block)) score += 14;
+  // A bare label (“Signature:”) is not the signer, but a label carrying a
+  // name (“Signed by Alex Morgan”) is.
+  if (isSignatureLabel(block.text) && !isNameLikeText(block.text)) score -= 70;
+  else if (isNameLikeText(block.text)) score += 18;
+  if (isDateLikeText(block.text)) score += 3;
+  if (block.text.trim().length <= 70) score += 6;
+  if (scope === "selection") score += 10;
+  if (total > 1) score += (index / (total - 1)) * 4;
+  return score;
+}
+
+function rankedSignatureCandidates(
+  blocks: AiBlockInput[],
+  scope: AiScope,
+): AiBlockInput[] {
+  return blocks
+    .map((block, index) => ({
+      block,
+      index,
+      score: signatureCandidateScore(block, index, blocks.length, scope),
+    }))
+    .filter(
+      ({ block, score }) =>
+        score >= 16 ||
+        (scope === "selection" && blocks.length === 1 && block.text.trim().length > 0),
+    )
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .map(({ block }) => block);
+}
+
+function replaceSignatureSegment(
+  text: string,
+  value: string,
+  kind: "name" | "title" | "date",
+): string {
+  const lines = text.split("\n");
+  let replaced = false;
+  const next = lines.map((line) => {
+    if (replaced) return line;
+    const labelled = /^(\s*(?:electronically\s+signed|digitally\s+signed|signed\s+by|signature|signer)\s*(?:by\s+)?[:\-]?\s+)(.+)$/i.exec(line);
+    if (labelled) {
+      replaced = true;
+      return `${labelled[1]}${value}`;
+    }
+    const part = signaturePartOf(line);
+    if (kind === "date" && SIGNATURE_DATE_TOKEN.test(line)) {
+      replaced = true;
+      return line.replace(SIGNATURE_DATE_TOKEN, value);
+    }
+    if (part === kind) {
+      replaced = true;
+      return value;
+    }
+    return line;
+  });
+  if (replaced) return next.join("\n");
+
+  // A one-line signature block that is not a label is the signer line itself.
+  if (lines.length === 1 && signaturePartOf(lines[0]) !== "label") {
+    const onlyPart = signaturePartOf(lines[0]);
+    if (kind === "name" && (onlyPart === "title" || onlyPart === "date")) return text;
+    if (kind === "date" && !SIGNATURE_DATE_TOKEN.test(lines[0])) return text;
+    if (kind === "title" && onlyPart === "name" && lines[0].trim().length > 0) {
+      // A lone name has no title line to replace.
+      return text;
+    }
+    return value;
+  }
+
+  // In a stacked name/title/date block, take the matching line even when it
+  // was read imperfectly.
+  const fallbackIndex = lines.findIndex((line) => {
+    const part = signaturePartOf(line);
+    if (part === "label") return false;
+    if (kind === "name") return part !== "date" && part !== "title";
+    if (kind === "title") return part === "title";
+    return part === "date";
+  });
+  if (fallbackIndex < 0) return text;
+  const copy = [...lines];
+  copy[fallbackIndex] = value;
+  return copy.join("\n");
+}
+
+function cleanSignatureValue(raw: string): string {
+  let value = raw.replace(/[“”‘’`]/g, '"').trim();
+  const quotedPair = /^"([^"]+)"\s+(?:with|to|for|into)\s+"([^"]*)"/i.exec(value);
+  if (quotedPair) value = quotedPair[2].trim();
+  else if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1).trim();
+  }
+  value = value.replace(/^[\"']|[\"']$/g, "").replace(/\s+/g, " ").trim();
+  value = value.replace(/[.,;]+$/, "").trim();
+  return value;
+}
+
+
 export function localAsk(
   instruction: string,
   blocks: AiBlockInput[],
@@ -889,6 +1023,290 @@ export function localAsk(
     if ([...perBlockStyle.values()].some((style) => style.fontSize !== undefined)) {
       styleNouns.push(bigger ? "larger type" : "smaller type");
     }
+  }
+
+  // A signature ask names its own block: the signer’s name, title, or date
+  // beside the signature label (flagged at import, and recognised here for
+  // documents saved before that flag existed). Without this, “change the
+  // signature to …” would happily rewrite the word in the label instead.
+  if (/\b(?:signature|signer|signed\s+name)\b/i.test(trimmedInstruction)) {
+    const signatureText = trimmedInstruction.replace(/[“”‘’]/g, '"');
+    const candidates = rankedSignatureCandidates(usable, scope);
+    const best = candidates[0] ?? null;
+
+    const signatureStyle = (
+      extraFont?: string,
+    ): Partial<BlockStyle> | undefined => {
+      const style: Partial<BlockStyle> = { ...(styleInstruction ?? {}) };
+      const fontMatch =
+        /(?:signature|signer)(?:'s)?\s+(?:font|typeface|style)\s+(?:to|as)?\s*"?([^"\n]+?)"?(?:\s+font)?$/i.exec(
+          signatureText,
+        ) ??
+        /(?:font|typeface)\s+(?:of|for)\s+(?:the\s+)?(?:signature|signer)\s+(?:to|as)?\s*"?([^"\n]+?)"?(?:\s+font)?$/i.exec(
+          signatureText,
+        );
+      const requestedFont =
+        extraFont ??
+        fontMatch?.[1]
+          ?.replace(/\s+(?:font|typeface)$/i, "")
+          .replace(/[.,;]+$/, "")
+          .trim();
+      if (requestedFont && !/^(?:size|weight)$/i.test(requestedFont)) {
+        const resolved = resolveFontRequest(requestedFont);
+        style.fontFamily = resolved.fontFamily;
+        style.fontName = resolved.fontName;
+      } else if (/\b(?:script|cursive|handwrit\w*)\b/i.test(signatureText)) {
+        style.fontFamily = "great-vibes";
+        style.fontName = "Great Vibes";
+      }
+      const pointMatch = /(\d+(?:\.\d+)?)\s*(?:pt|points?)\b/i.exec(signatureText);
+      if (pointMatch && /\b(?:size|font|type|pt|points?)\b/i.test(signatureText)) {
+        const size = Number(pointMatch[1]);
+        if (Number.isFinite(size)) {
+          style.fontSize = Math.min(200, Math.max(4, size));
+        }
+      } else if (
+        best &&
+        typeof best.fontSize === "number" &&
+        best.fontSize > 0
+      ) {
+        // The generic bigger/smaller reading needs a font word beside it;
+        // here the signature itself is the thing being sized.
+        const signatureBigger =
+          /\b(?:bigger|larger|increase|enlarge|grow)\b/i.test(signatureText);
+        const signatureSmaller =
+          /\b(?:smaller|decrease|reduce|shrink)\b/i.test(signatureText);
+        if (signatureBigger) style.fontSize = Math.round(best.fontSize * 1.2 * 2) / 2;
+        else if (signatureSmaller) style.fontSize = Math.round(best.fontSize * 0.85 * 2) / 2;
+        else if (atLeastMatch) {
+          const minimum = Number(atLeastMatch[1]);
+          if (Number.isFinite(minimum)) {
+            style.fontSize = Math.max(best.fontSize, minimum);
+          }
+        }
+      }
+      if (/\b(?:unbold|not\s+bold|remove\s+bold|without\s+bold)\b/i.test(signatureText)) {
+        style.bold = false;
+      } else if (
+        /\bbold\b/i.test(signatureText) &&
+        !/\b(?:tone|voice|words|phrasing)\b/i.test(signatureText)
+      ) {
+        style.bold = true;
+      }
+      if (/\b(?:unitalic|upright|not\s+italic|remove\s+italic)\b/i.test(signatureText)) {
+        style.italic = false;
+      } else if (/\bitalic\b/i.test(signatureText)) {
+        style.italic = true;
+      }
+      return Object.keys(style).length > 0 ? style : undefined;
+    };
+
+    const noSignatureBlock = (action: string): LocalResult => {
+      const labelOnly = usable.some((block) => isSignatureLabel(block.text));
+      const hasSignerText = candidates.some(
+        (block) => !isSignatureLabel(block.text),
+      );
+      return {
+        edits: [],
+        message:
+          labelOnly && !hasSignerText
+            ? "I found the signature label, but no signer name or signature text to change. Select the signer’s name or signature line, or ask for the whole document."
+            : `I couldn’t find a signature block to ${action} in that scope. Select the signature or signer name, or switch to the whole document.`,
+      };
+    };
+
+    if (
+      /\b(?:remove|delete|clear|erase|drop)\s+(?:the\s+)?signature\b/i.test(
+        signatureText,
+      )
+    ) {
+      const plural = /\bsignatures\b/i.test(signatureText);
+      const targets = plural
+        ? candidates.filter((block) => !isSignatureLabel(block.text))
+        : [best ?? candidates.find((block) => !isSignatureLabel(block.text))].filter(
+            (block): block is AiBlockInput =>
+              Boolean(block) && !isSignatureLabel(block!.text),
+          );
+      if (targets.length === 0) return noSignatureBlock("remove");
+      return {
+        edits: targets.map((block) => ({ blockId: block.id, text: "" })),
+        message: `Removed the signature from ${countLabel(targets.length)}.`,
+      };
+    }
+
+    const quotedSignature = parseQuoted(signatureText);
+    if (quotedSignature.replace) {
+      const from = quotedSignature.replace.from.toLowerCase();
+      const pool = [
+        ...candidates.filter((block) =>
+          block.text.toLowerCase().includes(from),
+        ),
+        ...candidates,
+      ].filter((block, index, all) => all.indexOf(block) === index);
+      const edits = applyReplacement(pool, {
+        kind: "replace",
+        ...quotedSignature.replace,
+      });
+      if (edits.length > 0) {
+        return {
+          edits,
+          message: `Replaced “${quotedSignature.replace.from}” with “${quotedSignature.replace.to}” in the signature in ${countLabel(edits.length)}.`,
+        };
+      }
+    }
+    if (quotedSignature.remove) {
+      const phrase = quotedSignature.remove.toLowerCase();
+      const pool = candidates.filter((block) =>
+        block.text.toLowerCase().includes(phrase),
+      );
+      const edits = applyReplacement(pool, {
+        kind: "remove",
+        phrase: quotedSignature.remove,
+      });
+      if (edits.length > 0) {
+        return {
+          edits,
+          message: `Removed “${quotedSignature.remove}” from the signature in ${countLabel(edits.length)}.`,
+        };
+      }
+    }
+
+    const titleMatch =
+      /\b(?:change|set|replace|update|rename)\s+(?:the\s+)?(?:signer\s+title|signature\s+title|title\s+(?:under|below|on)\s+(?:the\s+)?signature)\s*(?:to|with|as|:)\s*(.+)$/i.exec(
+        signatureText,
+      );
+    if (titleMatch) {
+      const value = cleanSignatureValue(titleMatch[1]);
+      if (!value) return { edits: [], message: "Tell me the new signer title." };
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "title") !== block.text,
+      );
+      if (!target) return noSignatureBlock("retitle");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "title"),
+      };
+      const style = signatureStyle();
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signer title to “${value}”.`,
+      };
+    }
+
+    const dateMatch =
+      /\b(?:change|set|replace|update)\s+(?:the\s+)?(?:signature\s+date|date\s+(?:under|below|on)\s+(?:the\s+)?signature)\s*(?:to|with|as|:)\s*(.+)$/i.exec(
+        signatureText,
+      );
+    if (dateMatch) {
+      const value = cleanSignatureValue(dateMatch[1]);
+      if (!value) return { edits: [], message: "Tell me the new signature date." };
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "date") !== block.text,
+      );
+      if (!target) return noSignatureBlock("change");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "date"),
+      };
+      const style = signatureStyle();
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signature date to “${value}”.`,
+      };
+    }
+
+    const namePatterns: RegExp[] = [
+      /(?:change|set|replace|rename|update)\s+(?:the\s+)?(?:signature\s+name|signer\s+name|signed\s+name|signature|signer)\s*(?:to|with|as|:)\s*(.+)$/i,
+      /(?:replace|change)\s+(?:the\s+)?name\s+(?:on|under|below)\s+(?:the\s+)?(?:signature|signer)\s*(?:to|with|as|:)?\s*(.+)$/i,
+      /^signature\s*[:\-]\s*(.+)$/i,
+      /\bsign\s+(?:it\s+)?as\s+(.+)$/i,
+    ];
+    let rawName: string | undefined;
+    for (const pattern of namePatterns) {
+      const match = pattern.exec(signatureText);
+      if (match?.[1]) {
+        rawName = match[1];
+        break;
+      }
+    }
+    if (rawName !== undefined) {
+      let extraFont: string | undefined;
+      const inFont = /^(.+?)\s+in\s+(.+?)\s+font$/i.exec(rawName.trim());
+      if (inFont) {
+        rawName = inFont[1];
+        extraFont = inFont[2];
+      }
+      const value = cleanSignatureValue(rawName);
+      if (!value) {
+        return { edits: [], message: "Tell me the new signature name." };
+      }
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "name") !== block.text,
+      );
+      if (!target) return noSignatureBlock("change");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "name"),
+      };
+      const style = signatureStyle(extraFont);
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signature to “${value}”.`,
+      };
+    }
+
+    const styleCue =
+      /\b(?:font|typeface|script|cursive|handwrit\w*|bold|italic|bigger|smaller|larger|enlarge|shrink|cent(?:er|re)|left|right|align\w*|colou?r|size)\b|\d+(?:\.\d+)?\s*(?:pt|points?)\b/i.test(
+        signatureText,
+      );
+    if (styleCue) {
+      if (!best) return noSignatureBlock("restyle");
+      const style = signatureStyle();
+      if (!style) return noSignatureBlock("restyle");
+      return {
+        edits: [{ blockId: best.id, style }],
+        message: "Applied the requested styling to the signature.",
+      };
+    }
+
+    if (
+      best &&
+      /\b(?:polish|grammar|proofread|fix|correct|clean\s*up|tidy|formal|friendly|simplif\w*|shorten|shorter|concise|confident)\b/i.test(
+        signatureText,
+      )
+    ) {
+      let next = best.text;
+      if (/\bform(?:al|ally)\b/i.test(signatureText)) next = formalText(next);
+      else if (/\bfriendly|warm\w*|casual\b/i.test(signatureText)) next = friendlyText(next);
+      else if (/\bsimplif\w*|plain\s+(?:english|language)\b/i.test(signatureText)) {
+        next = simplifyText(next);
+      } else if (/\bconfident|assertive|direct\b/i.test(signatureText)) {
+        next = confidentText(next);
+      }
+      if (/\b(?:shorten|shorter|concise|cut)\b/i.test(signatureText)) {
+        next = tightenText(next, scope === "selection" ? 0.6 : 0.68, preserve);
+      }
+      next = polishText(next);
+      if (next !== best.text) {
+        return {
+          edits: [{ blockId: best.id, text: next }],
+          message: `Updated the signature in ${countLabel(1)}.`,
+        };
+      }
+      return {
+        edits: [],
+        message: `The signature “${signatureLineValue(best.text)}” already matches that request, so nothing changed.`,
+      };
+    }
+
+    return {
+      edits: [],
+      message:
+        "Tell me how to change the signature — for example, “change the signature to Jordan Lee”, “make the signature cursive”, or “remove the signature”.",
+    };
   }
 
   const hasAnyStyle =
@@ -1148,13 +1566,13 @@ export function localAsk(
   if (/\btranslate\b|\btranslation\b/i.test(trimmedInstruction)) {
     if (hasAnyStyle) {
       return styleOnlyResult(
-        "Translation itself needs a language model; connect one on the server and ask again.",
+        "Translation itself needs AI drafting; connect an AI key on the server and ask again.",
       );
     }
     return {
       edits: [],
       message:
-        "Translation needs a language model. Connect an AI provider key on the server and ask again — until then I can polish, shorten, simplify, and restructure the text here.",
+        "Translation needs AI drafting. Connect an AI key on the server and ask again — until then I can polish, shorten, simplify, and restructure the text here.",
     };
   }
 
@@ -1215,13 +1633,13 @@ export function localAsk(
   if (wants.expand && !wants.concise && !wants.formal && !wants.friendly) {
     if (hasAnyStyle) {
       return styleOnlyResult(
-        "Adding new detail needs a language model; connect one on the server and ask again.",
+        "Adding new detail needs AI drafting; connect an AI key on the server and ask again.",
       );
     }
     return {
       edits: [],
       message:
-        "Adding new detail needs a language model. Connect an AI provider key and ask again, or use Shorten, Simplify, or Polish here in local mode.",
+        "Adding new detail needs AI drafting. Connect an AI key and ask again, or use Shorten, Simplify, or Polish here in local mode.",
     };
   }
 
@@ -1247,7 +1665,7 @@ export function localAsk(
     return {
       edits: [],
       message:
-        "I can handle that in local mode when it maps to a clear edit. Try: “make it concise and formal”, “keep every number, just fix grammar”, “turn this into a numbered list”, “join the bullets into a paragraph”, “change the font to Georgia”, “make the font bigger”, “centre it”, “replace Friday with Monday”, or “change the title to …”. For freeform rewrites and translation, connect an AI provider key on the server.",
+        "I can handle that in local mode when it maps to a clear edit. Try: “make it concise and formal”, “keep every number, just fix grammar”, “turn this into a numbered list”, “join the bullets into a paragraph”, “change the font to Georgia”, “make the font bigger”, “centre it”, “replace Friday with Monday”, or “change the title to …”. For freeform rewrites and translation, connect an AI key on the server.",
     };
   }
 

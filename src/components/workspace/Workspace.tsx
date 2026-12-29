@@ -30,6 +30,7 @@ import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
 import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takeHandoff } from "@/lib/pending-file";
+import { signatureBlockIds } from "@/lib/signature";
 import {
   type AiEdit,
   type AiScope,
@@ -1611,21 +1612,28 @@ export function Workspace() {
         instruction,
         scope,
         selectedIds: targetIds,
-        pages: pagesRef.current.map((page, index) => ({
-          pageIndex: index,
-          blocks: page.blocks.map((block) => ({
-            id: block.id,
-            text: block.text,
-            fontSize: block.fontSize,
-            fontFamily: block.fontFamily,
-            fontName: block.fontName,
-            font: resolveFont(block, block.text, fonts).label,
-            bold: block.bold,
-            italic: block.italic,
-            color: block.color,
-            align: block.align,
-          })),
-        })),
+        pages: pagesRef.current.map((page, index) => {
+          // Saved documents opened before signature areas were flagged get
+          // the same reading here, so the signature is reachable either way.
+          const signatureIds = signatureBlockIds(page);
+          return {
+            pageIndex: index,
+            blocks: page.blocks.map((block) => ({
+              id: block.id,
+              text: block.text,
+              fontSize: block.fontSize,
+              fontFamily: block.fontFamily,
+              fontName: block.fontName,
+              font: resolveFont(block, block.text, fonts).label,
+              bold: block.bold,
+              italic: block.italic,
+              color: block.color,
+              align: block.align,
+              signature:
+                block.signature || signatureIds.has(block.id) ? true : undefined,
+            })),
+          };
+        }),
       };
 
       const response = await apiJson<AskResponse>("/api/ai/ask", {
