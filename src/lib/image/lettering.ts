@@ -17,6 +17,7 @@ import { measureType } from "./calibrate";
 import { strokeRuns } from "./match";
 import { coloursOf, patchOf, sharp, softened, type Patch } from "./patch";
 import { faceOf, paintType, printOf, seatLines, shadesOf, type Print, type Seated } from "./print";
+import { printedLinesOf } from "./reflow";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -598,7 +599,10 @@ async function sourceOf(context: CanvasRenderingContext2D, block: TextBlock, pag
   const source: Source = { type, size, letters: [], pairs: [], spaces: [], sits: [] };
   if (size < 7) return source; // too small to tell letters apart
 
-  const lines = block.lines ?? [];
+  // Cut where the words were printed, however far the block has since been
+  // dragged: the letters are on the untouched picture at their printed
+  // places, and a dragged block's lines now stand somewhere else entirely.
+  const lines = printedLinesOf(block);
   for (const [row, line] of lines.entries()) {
     const words = line.words ?? [];
     if (words.length === 0) continue;

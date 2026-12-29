@@ -23,6 +23,7 @@ import { clamp } from "@/lib/format";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import type { TextBlock } from "@/lib/types";
 import { canvasFont, loadFonts } from "./compose";
+import { printedLinesOf } from "./reflow";
 
 export type StyleReading = { bold?: boolean; italic?: boolean };
 
@@ -219,6 +220,11 @@ function renderRef(
  * a page image `scale` times the page's own size. Nothing where the file
  * carries the font (its flags are the truth), where the block is tilted or
  * too small to read, or where the print sits between the faces measured.
+ * A block read from a picture is measured the same way, against the library
+ * face it was matched to: its flags are that matcher's guess, and the print
+ * itself has the last word. Lines are taken as printed, so a block that has
+ * been dragged is still measured where its words actually are on the page
+ * being read.
  */
 export async function readBlockStyle(
   context: CanvasRenderingContext2D,
@@ -226,14 +232,14 @@ export async function readBlockStyle(
   scale: number,
   fonts: DocumentFont[],
 ): Promise<StyleReading> {
-  if (block.ocr || block.isNew || !block.lines?.length) return {};
+  if (block.isNew || !printedLinesOf(block).length) return {};
   if (Math.abs(block.angle ?? 0) > 2) return {};
   if (!(scale > 0)) return {};
   try {
     const face = resolveFont(block, block.originalText || block.text, fonts);
     if (face.origin === "embedded") return {};
     const paper = rgbOf(block.background || "#ffffff");
-    const lines = [...block.lines].sort((a, b) => b.width - a.width).slice(0, 4);
+    const lines = [...printedLinesOf(block)].sort((a, b) => b.width - a.width).slice(0, 4);
     const printed: number[] = [];
     const regular: number[] = [];
     const bold: number[] = [];

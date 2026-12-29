@@ -566,7 +566,10 @@ export function PageCanvas({
   useEffect(() => {
     if (!editingId || !pageCanvas) return;
     const target = page.blocks.find((each) => each.id === editingId);
-    if (!target || target.ocr || target.isNew || !target.lines?.length) return;
+    // A picture block is measured too: its flags are the matcher's guess at
+    // its weight, and the live words should be set in the weight as printed,
+    // then kept that way when the edit ends.
+    if (!target || target.isNew || !target.lines?.length) return;
     if (liveStyleLines.current === target.lines) return;
     liveStyleLines.current = target.lines;
     const font = target.docFont ? fonts.find((each) => each.key === target.docFont) : undefined;

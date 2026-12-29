@@ -403,7 +403,40 @@ export async function drawPicture(
         size: laid?.layout.size,
       });
     }
-    const result = await composePicture(context, source(page), input.fonts ?? [], {
+    // A picture block's weight and slant are its matcher's guess, as a
+    // built-in PDF font's flags are the file's guess: measure the print on
+    // the untouched page and set the composer down with the measured style,
+    // so the settled words are drawn in the weight they were printed in —
+    // the same correction the typeset path below makes for a PDF block.
+    const composeSource = source(page);
+    const measuredBlocks = await Promise.all(
+      composeSource.blocks.map(async (block) => {
+        if (!block.ocr || block.isNew || !block.edited) return block;
+        const reading = await readBlockStyle(
+          pristineContext,
+          block,
+          pristineContext.canvas.height / page.height,
+          input.fonts ?? [],
+        );
+        if (reading.bold === undefined && reading.italic === undefined) return block;
+        return {
+          ...block,
+          ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+          ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+          original: block.original
+            ? {
+                ...block.original,
+                ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+                ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+              }
+            : block.original,
+        };
+      }),
+    );
+    const composePage = measuredBlocks.some((block, index) => block !== composeSource.blocks[index])
+      ? { ...composeSource, blocks: measuredBlocks }
+      : composeSource;
+    const result = await composePicture(context, composePage, input.fonts ?? [], {
       // The letters are set here, in the picture's own lettering or in the font matched to it, and nothing is left for the caller.
       typeset: true,
       letters: pristineContext,
@@ -533,7 +566,18 @@ export async function drawPicture(
       // was set at, where the page was made bare of all that was printed there.
       const size = set.layout.reset && set.layout.size !== undefined ? set.layout.size : Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
       const value = block.text.trim() || block.originalText;
-      const resolved = resolveFont(block, value, input.fonts ?? []);
+      // In the weight and slant as rendered, measured on the untouched page,
+      // not only in the face the picture was matched to (see above).
+      const reading = await readBlockStyle(pristineContext, block, pristineContext.canvas.height / page.height, input.fonts ?? []);
+      const styled =
+        reading.bold === undefined && reading.italic === undefined
+          ? block
+          : {
+              ...block,
+              ...(reading.bold !== undefined ? { bold: reading.bold } : {}),
+              ...(reading.italic !== undefined ? { italic: reading.italic } : {}),
+            };
+      const resolved = resolveFont(styled, value, input.fonts ?? []);
       await loadFonts(resolved, value);
       drawLines(context, block, resolved, size, setLinesOf(set.layout), set.measure);
       continue;

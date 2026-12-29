@@ -18,7 +18,7 @@ import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
 import type { Seated } from "./print";
-import { asItsOwn, growthOf, makeRoom, printedBlock, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
+import { asItsOwn, growthOf, makeRoom, printedBlock, printedLinesOf, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
 
 /** How far the words of a block read from a picture have been moved from where they were printed, along their line and down. */
 export function movedBy(shifts: Shift[], block: TextBlock): { dx: number; dy: number } {
@@ -161,8 +161,10 @@ function heightFitOf(block: TextBlock, resolved: ResolvedFont): number {
  */
 function limitsOf(context: CanvasRenderingContext2D, page: PageState, block: TextBlock): { left: number; right: number } {
   const limit = { left: 0, right: page.width };
-  const lines = block.lines;
-  if (!lines?.length) return limit;
+  // Beside the lines as printed: this reads the untouched picture, where a
+  // dragged block's words are not where the block now stands.
+  const lines = printedLinesOf(block);
+  if (!lines.length) return limit;
   const sx = context.canvas.width / page.width;
   const sy = context.canvas.height / page.height;
   const size = block.original?.fontSize ?? block.fontSize;
@@ -1274,6 +1276,19 @@ export async function composePicture(
 
   for (const { block, plan, lettering } of plans) {
     if (!lettering) continue;
+    // Settled in one face, as a PDF block is: a lettering that must fit
+    // letters the picture never showed from a look-alike — or that is a
+    // look-alike wholesale — would change the changed words' face the
+    // moment the block settles, away from the face they were just typed
+    // and dragged in. Leave those to typesetting below, in the face the
+    // words were seen in while editing, where every letter is set alike.
+    // The block is then reported as set in its matched face, which is true.
+    const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text).join(" ");
+    if (lettering.matched || lettering.missing(words).length) {
+      const done = composed.get(block.id);
+      if (done) composed.set(block.id, { ...done, matched: done.resolved.label, drawn: undefined });
+      continue;
+    }
     let painted = false;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
