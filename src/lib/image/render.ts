@@ -300,9 +300,30 @@ export async function drawPicture(
     // The changed lines' covers are painted out whole: painting only over the
     // old glyphs' shapes leaves their halos behind whenever the face or
     // position they are painted in is a fraction off the print's.
+    // Every printed line of a changed block that is not kept, as a whole-line
+    // cover at its printed place, whatever path laid the block out: a deleted
+    // or reworded line must not survive as halos around its old glyphs, on
+    // any path — with room made below another block as without.
+    const goneCoversOf = () =>
+      page.blocks.flatMap((block) => {
+        if (block.isNew || !typed.has(block.id) || !printedLinesOf(block).length) return [];
+        // Painted out where the words were printed, not where a dragged
+        // block now stands: its lines were carried with it, its print wasn't.
+        const kept = movedOf(block) ? [] : (typed.get(block.id)?.layout.kept ?? []);
+        return printedLinesOf(block)
+          .filter(
+            (line) =>
+              !kept.some(
+                (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+              ),
+          )
+          .flatMap((line) => coverLinesOf(block, [line], []));
+      });
     const paintOutCovers = () => {
       if (room.covers.length && original) {
         paintCovers(printedOn, source(page), coversOf());
+        const gone = goneCoversOf();
+        if (gone.length) paintCovers(printedOn, source(page), gone);
         if (room.shifts.length) {
           for (const cover of room.covers) paintCovers(printedOn, source(page), [cover]);
           for (const each of made) erasePrinted(printedOn, coverLinesOf(each.block, each.lines, each.at));
@@ -311,30 +332,14 @@ export async function drawPicture(
         // Printed lines that new words were set over, and the place words moved down were printed in, are bare.
         bare = took();
         paintCovers(printedOn, source(page), coversOf());
+        const gone = goneCoversOf();
+        if (gone.length) paintCovers(printedOn, source(page), gone);
         if (bare.length) erasePrinted(printedOn, bare);
       } else if (only) {
         // A PDF's own page with nothing moved for room: `composePicture` is
         // given no covers below in this mode, so paint the changed lines here.
         paintCovers(printedOn, source(page), coversOf());
-        // Every printed line of a changed block that is not kept is painted
-        // out whole as well, whatever path laid the block out: a deleted
-        // address line must not survive as halos around its old glyphs.
-        const keptOf = (block: TextBlock) => typed.get(block.id)?.layout.kept ?? [];
-        const gone = page.blocks.flatMap((block) => {
-          if (block.isNew || !typed.has(block.id) || !printedLinesOf(block).length) return [];
-          // Painted out where the words were printed, not where a dragged
-          // block now stands: its lines were carried with it, its print wasn't.
-          const kept = movedOf(block) ? [] : keptOf(block);
-          return printedLinesOf(block)
-            .filter(
-              (line) =>
-                !kept.some(
-                  (each) =>
-                    each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
-                ),
-            )
-            .flatMap((line) => coverLinesOf(block, [line], []));
-        });
+        const gone = goneCoversOf();
         if (gone.length) paintCovers(printedOn, source(page), gone);
       }
     };
@@ -714,8 +719,8 @@ function coverLinesOf(block: TextBlock, lines: TextLine[], at: Shift[]): Area[] 
   const own = block.original?.fontSize ?? block.fontSize;
   const first = lines[0];
   if (!first) return [];
-  const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.2;
-  const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.2;
+  const x0 = Math.min(...lines.map((line) => line.x)) - own * 0.3;
+  const x1 = Math.max(...lines.map((line) => line.x + line.width)) + own * 0.3;
   const top = first.baseline - own * 0.95;
   const bottom = lines[lines.length - 1].baseline + own * 0.3;
   const middle = first.x + first.width / 2;

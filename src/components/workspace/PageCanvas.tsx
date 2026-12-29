@@ -585,9 +585,13 @@ export function PageCanvas({
 
   const coverPatches = useMemo(() => {
     const patches = new Map<string, string>();
-    if (!picture) return patches;
-    const px = picture.width / page.width;
-    const py = picture.height / page.height;
+    // A picture's decoded bitmap, or a PDF page's own image: either way the
+    // cover under the live words is the page's own paper with the old words
+    // taken out of it, not a flat rectangle of the block's colour.
+    const bits = picture ?? pageCanvas;
+    if (!bits) return patches;
+    const px = bits.width / page.width;
+    const py = bits.height / page.height;
     const margin = 30;
     for (const block of page.blocks) {
       if (!covering && (settled || editingId !== block.id)) continue;
@@ -601,14 +605,14 @@ export function PageCanvas({
           const ch = cover.height * py;
           const ox = Math.max(0, Math.floor(cx) - margin);
           const oy = Math.max(0, Math.floor(cy) - margin);
-          const sw = Math.min(picture.width - ox, Math.ceil(cw) + margin * 2);
-          const sh = Math.min(picture.height - oy, Math.ceil(ch) + margin * 2);
+          const sw = Math.min(bits.width - ox, Math.ceil(cw) + margin * 2);
+          const sh = Math.min(bits.height - oy, Math.ceil(ch) + margin * 2);
           if (sw < 2 || sh < 2 || cw < 1 || ch < 1) continue;
           const source = document.createElement("canvas");
           source.width = sw;
           source.height = sh;
           const sourceContext = source.getContext("2d", { willReadFrequently: true })!;
-          sourceContext.drawImage(picture, ox, oy, sw, sh, 0, 0, sw, sh);
+          sourceContext.drawImage(bits, ox, oy, sw, sh, 0, 0, sw, sh);
           const region = { x: cx - ox, y: cy - oy, width: cw, height: ch };
           const sampled = sampleInkPaper(sourceContext, region.x, region.y, region.width, region.height);
           if (sampled) eraseRegions(sourceContext, [{ ...region, ...sampled }]);
@@ -623,7 +627,7 @@ export function PageCanvas({
       }
     }
     return patches;
-  }, [picture, covering, page, retyped, editingId, settled]);
+  }, [picture, pageCanvas, covering, page, retyped, editingId, settled]);
   // Words of a PDF's own text moved down by lines set past a column.
   const at = own ? wideAt(layouts) : NO_SHIFTS;
 
