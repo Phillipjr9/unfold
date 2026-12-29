@@ -1,7 +1,6 @@
 import type { Viewport } from "next";
 import Link from "next/link";
 import { CommandBar } from "@/components/home/CommandBar";
-import { CompareSlider } from "@/components/home/CompareSlider";
 import { Icon } from "@/components/Icon";
 import { displayFont, monoFont, uiFont } from "@/components/home/fonts";
 import { LiveDemo } from "@/components/home/LiveDemo";
@@ -135,11 +134,8 @@ export default function HomePage() {
                 treats the page as the workspace.
               </SectionHeading>
 
-              <div className="mt-14 grid items-center gap-10 lg:grid-cols-[1.25fr_0.75fr] lg:gap-16">
-                <div className="hp-reveal">
-                  <CompareSlider />
-                </div>
-                <ul className="space-y-8">
+              <div className="mt-14">
+                <ul className="grid gap-8 sm:grid-cols-2 sm:gap-x-10">
                   {DIFFERENCES.map(([name, text]) => (
                     <li key={name} className="hp-reveal flex gap-4">
                       <Icon name="check.webp" size={28} className="mt-0.5" />

@@ -37,7 +37,7 @@ const STEPS = [
   {
     number: "01",
     title: "Bring a PDF or picture",
-    body: "Drop it on this page, choose a file, or start with the sample brief. DocUnfold turns the text into paragraphs, reading it from the image when it has to.",
+    body: "Drop it on this page or choose a file. DocUnfold turns the text into paragraphs, reading it from the image when it has to.",
     note: "PDF · JPEG · PNG · up to 12 MB",
   },
   {
@@ -179,13 +179,6 @@ export function FinalCta() {
               PDF, JPEG, or PNG · up to 12 MB
             </span>
           </ChoosePdfButton>
-          <Link
-            href="/workspace?sample=1"
-            className="group mx-auto mt-4 flex w-fit items-center gap-2 text-sm font-medium text-paper underline decoration-paper/30 decoration-2 underline-offset-4 hover:decoration-butter"
-          >
-            Try the sample brief instead
-            <Icon name="arrow-right.webp" size={18} className="transition-transform group-hover:translate-x-0.5" />
-          </Link>
         </div>
       </div>
     </div>
@@ -197,7 +190,6 @@ const FOOTER_COLUMNS = [
     heading: "Editor",
     links: [
       ["Open workspace", "/workspace"],
-      ["Sample brief", "/workspace?sample=1"],
       ["Live demo", "#demo"],
     ],
   },

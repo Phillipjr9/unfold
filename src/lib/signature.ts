@@ -27,7 +27,7 @@ export function isSignatureLabel(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (LABEL_ONLY.test(trimmed)) return true;
-  // “Signature: Alex Morgan” is a label carrying its name.
+  // A label with a name after it is a label carrying its name.
   return LABEL_PREFIX.test(trimmed) && trimmed.length <= 90;
 }
 
@@ -132,7 +132,7 @@ export function signatureBlockIds(page: PageState): Set<string> {
 
   for (const block of blocks) {
     if (ids.has(block.id)) continue;
-    // A block that names its signer outright: “Signed by Alex Morgan”.
+    // A block that names its signer outright.
     if (hasSignatureCue(block.text) && block.text.trim().length <= 160) {
       ids.add(block.id);
       continue;

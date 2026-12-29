@@ -28,7 +28,6 @@ import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { sizeInFont } from "@/lib/image/resize";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
-import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takeHandoff } from "@/lib/pending-file";
 import { signatureBlockIds } from "@/lib/signature";
 import {
@@ -911,21 +910,6 @@ export function Workspace() {
     } catch (error) {
       showNotice("error", getErrorMessage(error));
       return null;
-    }
-  };
-
-  const createSampleDocument = async () => {
-    setMobileFilesOpen(false);
-    setBusy({ label: "Setting up a sample brief…", percent: 1 });
-    try {
-      const buffer = await buildSamplePdf();
-      return await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
-    } catch (error) {
-      setLoadingWorkspace(false);
-      showNotice("error", getErrorMessage(error));
-      return null;
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -2002,15 +1986,9 @@ export function Workspace() {
 
         // Work sent from another page takes priority over reopening.
         const handoff = takeHandoff();
-        const wantsSample =
-          Boolean(handoff?.sample) ||
-          new URLSearchParams(window.location.search).get("sample") === "1";
-        if (handoff?.file || wantsSample) {
-          if (wantsSample) window.history.replaceState({}, "", "/workspace");
+        if (handoff?.file) {
           setLoadingWorkspace(false);
-          const opened = handoff?.file
-            ? await handleFile(handoff.file)
-            : await createSampleDocument();
+          const opened = await handleFile(handoff.file);
           if (opened && handoff?.instruction) {
             setQueuedEdit({ projectId: opened, instruction: handoff.instruction });
           }
@@ -2518,9 +2496,7 @@ export function Workspace() {
             </h1>
             <p className="mx-auto mt-5 max-w-xl text-[16px] leading-[1.75] text-soft sm:text-[17px]">
               Drop in a PDF, JPEG, or PNG and DocUnfold will turn its text into
-              paragraphs you can edit on the page, in matching fonts. You can
-              also start with a short sample brief if you would rather look
-              around first.
+              paragraphs you can edit on the page, in matching fonts.
             </p>
 
             <div
@@ -2578,14 +2554,6 @@ export function Workspace() {
                   className="inline-flex h-11 items-center justify-center rounded-full bg-ink px-5 text-sm font-semibold text-paper transition-colors hover:bg-flame"
                 >
                   Choose a file
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void createSampleDocument()}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-ink/20 bg-paper-3/60 px-5 text-sm font-medium text-ink transition-colors hover:border-ink/50 hover:bg-paper-3"
-                >
-                  <Icon name="sparkles.webp" size={20} />
-                  Try a sample brief
                 </button>
               </div>
               <p className="mt-5 text-xs leading-5 text-soft">

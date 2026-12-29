@@ -67,7 +67,7 @@ function useTypedIdea(ideas: string[], paused: boolean): string {
 
 /** The front door: say what to change, add a file, and the editor does it. */
 export function CommandBar() {
-  const { instruction, setInstruction, attached, detach, browse, send, openSample } =
+  const { instruction, setInstruction, attached, detach, browse, send } =
     useOpenFile();
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [focused, setFocused] = useState(false);
@@ -192,19 +192,9 @@ export function CommandBar() {
         ))}
       </ul>
 
-      <p className="mt-4 text-[13px] leading-6 text-paper/55">
-        No file handy?{" "}
-        <button
-          type="button"
-          onClick={openSample}
-          className="cursor-pointer font-medium text-butter underline decoration-butter/40 underline-offset-4 hover:decoration-butter"
-        >
-          Try it on the sample brief
-        </button>
-        <span className="block text-[12px] text-paper/45">
-          PDF, JPEG, or PNG up to 12 MB
-          <span className="hidden sm:inline">, or drop one anywhere on this page</span>.
-        </span>
+      <p className="mt-4 text-[12.5px] leading-6 text-paper/50">
+        PDF, JPEG, or PNG up to 12 MB
+        <span className="hidden sm:inline">, or drop one anywhere on this page</span>.
       </p>
     </div>
   );

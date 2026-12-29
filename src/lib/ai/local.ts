@@ -792,7 +792,7 @@ function signatureCandidateScore(
   else if (hasSignatureCue(block.text)) score += 24;
   if (hasScriptFont(block)) score += 14;
   // A bare label (“Signature:”) is not the signer, but a label carrying a
-  // name (“Signed by Alex Morgan”) is.
+  // name is.
   if (isSignatureLabel(block.text) && !isNameLikeText(block.text)) score -= 70;
   else if (isNameLikeText(block.text)) score += 18;
   if (isDateLikeText(block.text)) score += 3;
@@ -1305,7 +1305,7 @@ export function localAsk(
     return {
       edits: [],
       message:
-        "Tell me how to change the signature — for example, “change the signature to Jordan Lee”, “make the signature cursive”, or “remove the signature”.",
+        "Tell me how to change the signature — for example, “change the signature to a new name”, “make the signature cursive”, or “remove the signature”.",
     };
   }
 

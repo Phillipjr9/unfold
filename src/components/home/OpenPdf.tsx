@@ -29,8 +29,6 @@ type OpenFile = {
   browse: (intent?: PickIntent) => void;
   /** Sends the command bar: the added file if there is one, or asks for one. */
   send: () => void;
-  /** Opens the sample brief and runs the typed edit on it. */
-  openSample: () => void;
 };
 
 const OpenFileContext = createContext<OpenFile | null>(null);
@@ -127,8 +125,6 @@ export function OpenPdfProvider({ children }: { children: ReactNode }) {
       if (attached) openFile(attached, instruction);
       else browse("send");
     },
-    openSample: () =>
-      go({ sample: true, instruction: instruction.trim() || undefined }, "The sample brief"),
   };
 
   useEffect(() => {
