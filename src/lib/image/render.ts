@@ -669,6 +669,12 @@ async function drawOwnLetters(
     return false;
   }
   if (!lettering) return false;
+  // A lettering set wholesale from a matched look-alike, or one that must
+  // fit letters the page never showed from that look-alike, would change
+  // the changed words' face the moment the block settles — away from the
+  // face they were just dragged in. Leave those to typesetting in the
+  // measured face, where every letter is set alike.
+  if (lettering.matched || lettering.missing(block.text).length) return false;
   const fill = (bar: ReturnType<typeof barsOf>[number]) => {
     context.fillStyle = bar.color;
     context.fillRect(bar.x, bar.y, bar.width, bar.height);
