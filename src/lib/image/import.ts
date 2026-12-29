@@ -482,7 +482,9 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
   if (column && votes.left === 0 && box.x0 > pixels.width * 0.45) return "right";
   const most = Math.max(votes.left, votes.center, votes.right);
   if (most > 0) return votes.left === most ? "left" : votes.center === most ? "center" : "right";
-  if (balanced) return "center";
+  // Balanced clearances alone say nothing about alignment: a line on a
+  // card with pictures either side of it is as likely left-set as centred,
+  // and left keeps its words on the edge they were printed at.
   return after < before * 0.5 && after < height * 2 ? "right" : "left";
 }
 

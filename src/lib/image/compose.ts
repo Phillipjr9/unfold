@@ -873,16 +873,21 @@ function saidOf(text: string): string[] {
  */
 function standingPlan(block: TextBlock, kept: Kept, said: string[]): Plan {
   const own = block.lines ?? [];
-  const rest = own.slice(kept.lines.length);
-  if (!rest.length) return { erase: [], moves: [], placed: [], kept: own };
   const whole = { ...block, lines: own, ...block.original! };
   const measured = printedMeasure(whole, resolveFont(whole, block.originalText, []));
   const plain: Measure = (text) => ({ advance: measured(text), left: 0, right: measured(text) });
   const words = said.length ? said : saidOf(kept.setting.text);
   const exact = kept.setting.styled;
-  const plan = replan({ ...whole, lines: rest }, { id: "", sourcePageIndex: null, width: 0, height: 0, background: block.background, blocks: [] }, plain);
-  void words;
   void exact;
+  // Words changed inside the kept lines are set over all the block's lines,
+  // where they were printed: standing them as printed would leave the
+  // change undrawn, and setting the block afresh would move it.
+  const printedWords = own.flatMap((line) => line.text.split(/\s+/).filter(Boolean));
+  const changed = words.join(" ") !== printedWords.join(" ");
+  const rest = changed ? own : own.slice(kept.lines.length);
+  if (!rest.length) return { erase: [], moves: [], placed: [], kept: own };
+  const plan = replan({ ...whole, lines: rest }, { id: "", sourcePageIndex: null, width: 0, height: 0, background: block.background, blocks: [] }, plain);
+  if (changed) return plan;
   // What stood where the words go is taken out word by word, and nothing printed beside it.
   for (const region of plan.erase) region.inkOnly = rest.flatMap((line) => wordBoxes(block, line));
   return kept.lines.length ? { ...plan, kept: own.slice(0, kept.lines.length) } : plan;
