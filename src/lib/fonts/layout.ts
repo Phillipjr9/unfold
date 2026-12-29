@@ -1297,7 +1297,21 @@ export function printedLineCover(block: TextBlock): (line: TextLine) => Rect {
     const up = clamp(line.baseline - top, own * 0.76, own);
     const down = clamp(bottom - line.baseline, own * 0.22, own * 0.33);
     const side = Math.max(1.5, own * 0.18);
-    return { x: line.x - side, y: line.baseline - up, width: line.width + side * 2, height: up + down };
+    // In tightly set text the cover stops short of the lines either side,
+    // whose letters it would otherwise clip as this line comes out.
+    const lines = block.lines ?? [];
+    const at = lines.indexOf(line);
+    let y0 = line.baseline - up;
+    let y1 = line.baseline + down;
+    const above = at > 0 ? lines[at - 1] : undefined;
+    const below = at >= 0 && at + 1 < lines.length ? lines[at + 1] : undefined;
+    if (below) y1 = Math.min(y1, (below.top ?? below.baseline - own * 0.8) - own * 0.02);
+    if (above) y0 = Math.max(y0, (above.top ?? above.baseline - own * 0.8) + (above.height ?? own * 0.3) + own * 0.02);
+    if (y1 - y0 < own * 0.35) {
+      y0 = line.baseline - up;
+      y1 = line.baseline + down;
+    }
+    return { x: line.x - side, y: y0, width: line.width + side * 2, height: y1 - y0 };
   };
 }
 

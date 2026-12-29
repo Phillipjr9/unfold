@@ -898,7 +898,11 @@ export async function letteringFor(
 
   const scaleOf = (letter: Letter) => {
     const scale = likeOwn(letter) ?? factors.get(letter.block) ?? size / letter.size;
-    return Math.abs(scale - 1) < 0.04 ? 1 : scale;
+    // A letter lent from a block set very differently stands grossly wrong
+    // however it is scaled; keep every borrowed letter near this block's own
+    // size, as the blocks that lend are already chosen near it.
+    const clamped = Math.min(1.6, Math.max(0.45, scale));
+    return Math.abs(clamped - 1) < 0.04 ? 1 : clamped;
   };
 
   // Clear space between neighbouring ink, as printed: a seen pair's step

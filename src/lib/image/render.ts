@@ -719,12 +719,11 @@ async function drawOwnLetters(
   }
   if (!lettering) return false;
   // A lettering set wholesale from a matched look-alike, or one that must
-  // fit letters the page never showed from that look-alike — or borrow
-  // another block's letters, cut at another size — would change
+  // fit letters the page never showed from that look-alike, would change
   // the changed words' face the moment the block settles — away from the
   // face they were just dragged in. Leave those to typesetting in the
   // measured face, where every letter is set alike.
-  if (lettering.matched || lettering.missing(block.text).length || lettering.lacksOwn(block.text).length) return false;
+  if (lettering.matched || lettering.missing(block.text).length) return false;
   const fill = (bar: ReturnType<typeof barsOf>[number]) => {
     context.fillStyle = bar.color;
     context.fillRect(bar.x, bar.y, bar.width, bar.height);
@@ -771,7 +770,20 @@ function coverLinesOf(block: TextBlock, lines: TextLine[], at: Shift[]): Area[] 
   const middle = first.x + first.width / 2;
   const slope = slopeOf(block);
   const was = shiftAt(at, middle, first.baseline) + shiftAt(at, middle, first.baseline + slope * (x1 - first.x) - own * 0.5);
-  return [{ x: x0, y: top + was, width: x1 - x0, height: bottom - top, color: block.background }];
+  // In tightly set text the cover stops short of the lines either side,
+  // whose letters it would otherwise clip as this line comes out.
+  const printed = printedLinesOf(block);
+  const above = [...printed].filter((line) => line.baseline < first.baseline - 0.01).pop();
+  const below = printed.find((line) => line.baseline > lines[lines.length - 1].baseline + 0.01);
+  let y0 = top;
+  let y1 = bottom;
+  if (below) y1 = Math.min(y1, (below.top ?? below.baseline - own * 0.8) - own * 0.02);
+  if (above) y0 = Math.max(y0, (above.top ?? above.baseline - own * 0.8) + (above.height ?? own * 0.3) + own * 0.02);
+  if (y1 - y0 < own * 0.35) {
+    y0 = top;
+    y1 = bottom;
+  }
+  return [{ x: x0, y: y0 + was, width: x1 - x0, height: y1 - y0, color: block.background }];
 }
 
 /** The canvas of a drawing saved as JPEG or PNG. */

@@ -653,7 +653,8 @@ function region(block: TextBlock, line: TextLine, from: number, to: number, padL
   for (const other of slope === 0 ? (block.lines ?? []) : []) {
     if (other.top === undefined || other.height === undefined) continue;
     if (other.baseline < line.baseline) top = Math.max(top, Math.min(other.top + other.height + 0.5, line.baseline - ascent));
-    if (other.baseline > line.baseline) bottom = Math.min(bottom, Math.max(other.top - 0.5, line.baseline + descent));
+    if (other.baseline > line.baseline)
+      bottom = Math.min(bottom, Math.max(other.top - 0.5, line.baseline + Math.max(size * 0.15, descent * 0.55)));
   }
   return {
     x: from - padLeft,
@@ -1274,34 +1275,83 @@ export async function composePicture(
     context.putImageData(target, x, y);
   });
 
-  for (const { block, plan, lettering } of plans) {
+  for (const { block, plan, lettering, resolved } of plans) {
     if (!lettering) continue;
-    // Settled in one face, as a PDF block is: a lettering that must fit
-    // letters the picture never showed from a look-alike — or that is a
-    // look-alike wholesale — would change the changed words' face the
-    // moment the block settles, away from the face they were just typed
-    // and dragged in. Leave those to typesetting below, in the face the
-    // words were seen in while editing, where every letter is set alike.
-    // The block is then reported as set in its matched face, which is true.
-    // The same goes for a letter borrowed from another block, cut at that
-    // block's size and setting: in this line it can stand grossly wrong,
-    // raised far above its neighbours or sunk below them. Only this block's
-    // own printed letters are reused for its changed words.
-    const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text).join(" ");
-    if (lettering.matched || lettering.missing(words).length || lettering.lacksOwn(words).length) {
+    // Settled in one face, as a PDF block is: a lettering that is a matched
+    // look-alike wholesale would change the changed words' face the moment
+    // the block settles, away from the face they were just typed and dragged
+    // in. Leave those to typesetting below, in the face the words were seen
+    // in while editing, where every letter is set alike. The block is then
+    // reported as set in its matched face, which is true.
+    if (lettering.matched) {
       const done = composed.get(block.id);
       if (done) composed.set(block.id, { ...done, matched: done.resolved.label, drawn: undefined });
       continue;
     }
     let painted = false;
+    const turned = block.angle ?? 0;
+    const slope = Math.tan((turned * Math.PI) / 180);
+    // Words this block itself printed, in letters of its own: painted from
+    // the picture, exactly as they stand there. A word with a letter the
+    // block never printed is typeset instead — a letter borrowed from
+    // another block, or fitted from a look-alike, can stand grossly wrong
+    // in the line, raised far above its neighbours or sunk below them.
+    const own = (text: string) => !lettering.lacksOwn(text).length && !lettering.missing(text).length;
     for (const piece of plan.placed) {
       if (!piece.typeset) continue;
       // Lettering is cut at the size it was printed in: a piece set at another size is typeset in that size below.
       if (piece.style?.size !== undefined && Math.abs(piece.style.size - block.fontSize) > 0.01) continue;
-      lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, block.angle ?? 0, piece.color, piece.style);
+      // A piece left exactly as it was printed is painted whole, in its own
+      // letters at their printed places, as it always was.
+      const unchanged = printedLinesOf(block).some(
+        (line) =>
+          Math.abs(line.baseline + slope * (piece.x - line.x) - piece.baseline) < 0.6 &&
+          Math.abs(line.x - piece.x) < 1 &&
+          line.text.replace(/\s+/g, " ").trim() === piece.text.replace(/\s+/g, " ").trim(),
+      );
+      if (unchanged) {
+        lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, turned, piece.color, piece.style);
+        piece.typeset = false;
+        piece.fresh = true;
+        painted = true;
+        continue;
+      }
+      const tokens = piece.text.match(/\S+|\s+/g) ?? [piece.text];
+      if (tokens.length <= 1) {
+        if (!own(piece.text)) continue;
+        lettering.paint(context, piece.text, piece.x * sx, piece.baseline * sy, turned, piece.color, piece.style);
+        piece.typeset = false;
+        piece.fresh = true;
+        painted = true;
+        continue;
+      }
+      // Several words in one piece: paint the words the block itself
+      // printed, word by word, and typeset only the words it didn't. Words
+      // left as they were printed are never set from the block's text,
+      // which for a picture is only the reader's guess at them.
+      let x = piece.x;
+      const drawn: Placed[] = [];
+      for (const token of tokens) {
+        const advance = lettering.measure(token).advance / sx;
+        if (!/\s/.test(token)) {
+          const baseline = piece.baseline + slope * (x - piece.x);
+          if (own(token)) {
+            lettering.paint(context, token, x * sx, baseline * sy, turned, piece.color, piece.style);
+            painted = true;
+          } else {
+            drawn.push({ text: token, x, baseline, width: advance, typeset: true, color: piece.color, style: piece.style });
+          }
+        }
+        x += advance;
+      }
+      if (drawn.length) {
+        context.save();
+        context.setTransform(sx, 0, 0, sy, 0, 0);
+        drawPlaced(context, block, resolved, drawn);
+        context.restore();
+      }
       piece.typeset = false;
       piece.fresh = true;
-      painted = true;
     }
     if (painted) {
       const done = composed.get(block.id);
