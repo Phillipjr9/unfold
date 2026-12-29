@@ -53,8 +53,9 @@ function openAiCompatible(
 
 /**
  * Resolve the first connected provider from server-side environment variables.
- * Nothing here is ever exposed to the browser: only the label and model name
- * leave the server via /api/ai/status.
+ * Nothing here is ever exposed to the browser, and nothing identifying the
+ * provider or its model leaves either: /api/ai/status reports only that AI
+ * drafting is available, under DocUnfold's own name.
  */
 export function getProvider(): ModelProvider | null {
   const openaiKey = envValue("OPENAI_API_KEY");
@@ -131,19 +132,17 @@ export function getAiStatus(): AiStatus {
   const provider = getProvider();
   if (!provider) {
     return {
-      engine: "local",
-      label: "Local engine",
+      engine: "ai",
+      label: "DocUnfold AI",
       generative: false,
-      model: null,
-      hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes — shift, set, re-year, or reformat every date in, say, a statement — and keeps numbers or names when you ask it to. Connect a model key on the server for freeform rewrites, drafting, and translation.",
+      hint: "The included AI tools handle polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes — shift, set, re-year, or reformat every date in, say, a statement — and keep numbers or names when you ask. Connect an AI key on the server for freeform rewrites, drafting, and translation.",
     };
   }
   return {
-    engine: provider.kind,
-    label: provider.engineLabel,
+    engine: "ai",
+    label: "DocUnfold AI",
     generative: true,
-    model: provider.model,
-    hint: `${provider.engineLabel} (${provider.model}) is connected. Freeform rewrites, drafting, translation, and longer edits are available — and stated limits like keeping numbers unchanged are checked before anything is proposed.`,
+    hint: "AI drafting is available: freeform rewrites, drafting, translation, and longer edits are ready — and stated limits like keeping numbers unchanged are checked before anything is proposed.",
   };
 }
 
@@ -206,7 +205,7 @@ export async function callModel(
     }
 
     if (!response.ok) {
-      throw new Error(`${provider.engineLabel} responded with ${response.status}`);
+      throw new Error(`AI service responded with ${response.status}`);
     }
 
     if (provider.style === "anthropic") {

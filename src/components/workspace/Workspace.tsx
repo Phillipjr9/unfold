@@ -1,6 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Brand } from "@/components/Brand";
 import { Icon } from "@/components/Icon";
@@ -28,8 +29,8 @@ import { analyzeImage, decodePicture, displayImage } from "@/lib/image/import";
 import { sizeInFont } from "@/lib/image/resize";
 import { exportDocument, type ExportFormat } from "@/lib/pdf/export";
 import { analyzePdf, renderPdfPages } from "@/lib/pdf/import";
-import { buildSamplePdf } from "@/lib/pdf/sample";
 import { takeHandoff } from "@/lib/pending-file";
+import { signatureBlockIds } from "@/lib/signature";
 import {
   type AiEdit,
   type AiScope,
@@ -64,11 +65,10 @@ type NoticeKind = "success" | "error" | "info";
 type Notice = { kind: NoticeKind; text: string; file?: { url: string; name: string } };
 
 const FALLBACK_AI_STATUS: AiStatus = {
-  engine: "local",
-  label: "Local engine",
+  engine: "ai",
+  label: "DocUnfold AI",
   generative: false,
-  model: null,
-  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
+  hint: "The included AI tools handle polish, proofreading, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Plain questions about the document (“when does this expire?”) are answered by quoting the matching line. Connect an AI key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {
@@ -225,6 +225,7 @@ function IconButton({
   onClick,
   disabled = false,
   active = false,
+  tone = "light",
   className,
   children,
 }: {
@@ -233,6 +234,8 @@ function IconButton({
   onClick: () => void;
   disabled?: boolean;
   active?: boolean;
+  /** Dark chrome (header, toolbar) versus the light page surfaces. */
+  tone?: "light" | "dark";
   className?: string;
   children: ReactNode;
 }) {
@@ -246,10 +249,54 @@ function IconButton({
       aria-pressed={active || undefined}
       className={cn(
         "inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-35",
-        active
-          ? "border-ink bg-ink text-paper"
-          : "border-ink/12 bg-paper-3/70 text-ink hover:border-ink/35 hover:bg-paper-3",
+        tone === "dark"
+          ? active
+            ? "border-flame bg-flame text-white"
+            : "border-white/15 bg-white/[0.06] text-paper hover:border-white/40 hover:bg-white/[0.1]"
+          : active
+            ? "border-ink bg-ink text-paper"
+            : "border-ink/12 bg-paper-3/70 text-ink hover:border-ink/35 hover:bg-paper-3",
         className,
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** One button on the floating page-tool strip that rides the canvas edge. */
+function StripButton({
+  label,
+  title,
+  onClick,
+  disabled = false,
+  active = false,
+  danger = false,
+  children,
+}: {
+  label: string;
+  title?: string;
+  onClick: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  danger?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={title ?? label}
+      aria-pressed={active || undefined}
+      onClick={onClick}
+      disabled={disabled}
+      className={cn(
+        "inline-flex h-10 w-10 flex-none cursor-pointer items-center justify-center rounded-xl transition-colors disabled:cursor-not-allowed disabled:opacity-35",
+        active
+          ? "bg-flame text-white"
+          : danger
+            ? "text-paper/65 hover:bg-flame/20 hover:text-[#ffa27d]"
+            : "text-paper/65 hover:bg-white/10 hover:text-paper",
       )}
     >
       {children}
@@ -282,11 +329,11 @@ function BusyOverlay({ busy }: { busy: BusyState }) {
         <div className="mt-2 h-1 overflow-hidden rounded-full bg-ink/10">
           {typeof busy.percent === "number" ? (
             <div
-              className="h-full rounded-full bg-flame transition-[width] duration-300"
+              className="h-full rounded-full bg-flame transition-[width] duration-[240ms] ease-[cubic-bezier(.22,.8,.2,1)] motion-reduce:transition-none"
               style={{ width: `${clamp(busy.percent, 4, 100)}%` }}
             />
           ) : (
-            <div className="h-full w-1/3 animate-pulse rounded-full bg-flame" />
+            <div className="h-full w-1/3 animate-pulse rounded-full bg-flame motion-reduce:animate-none motion-reduce:w-full motion-reduce:opacity-60" />
           )}
         </div>
       </div>
@@ -314,9 +361,8 @@ function ScanSurface({ scan }: { scan: { url: string; percent: number; label: st
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src={scan.url} alt="" className="block max-h-[74vh] w-auto max-w-[92vw] bg-white" />
           <div aria-hidden="true" className="absolute inset-0 overflow-hidden">
-            <div className="scan-ambient absolute inset-x-0 h-28 bg-gradient-to-b from-transparent via-flame/[0.09] to-transparent" />
             <div
-              className="absolute inset-x-0 transition-[top] duration-300 ease-out"
+              className="absolute inset-x-0 transition-[top] duration-[240ms] ease-[cubic-bezier(.22,.8,.2,1)] motion-reduce:transition-none"
               style={{ top: `${percent}%` }}
             >
               <div className="h-[3px] w-full bg-flame shadow-[0_0_16px_3px_rgba(229,84,43,0.55)]" />
@@ -329,7 +375,9 @@ function ScanSurface({ scan }: { scan: { url: string; percent: number; label: st
           </div>
         </div>
         <p className="mt-3 text-center text-[13px] font-medium text-ink">
-          {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+          <span className="inline-block max-w-full rounded-full bg-paper-3/95 px-3.5 py-1.5 shadow-lg ring-1 ring-ink/10">
+            {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+          </span>
         </p>
       </div>
     </div>
@@ -806,10 +854,11 @@ export function Workspace() {
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
       // A picture's words were read by OCR, which misreads look-alike
-      // characters. When a model is connected it checks the reading straight
-      // away and offers corrections preview-first, like any other AI edit —
+      // characters. The reading is checked straight away — by the included
+      // tools when no model is connected — and corrections are offered
+      // preview-first, like any other AI edit —
       // the scan's text is never silently overwritten.
-      const checkReading = picture && hasText && aiStatus?.generative === true;
+      const checkReading = picture && hasText;
       if (checkReading) {
         setQueuedEdit({
           projectId: project.id,
@@ -910,21 +959,6 @@ export function Workspace() {
     } catch (error) {
       showNotice("error", getErrorMessage(error));
       return null;
-    }
-  };
-
-  const createSampleDocument = async () => {
-    setMobileFilesOpen(false);
-    setBusy({ label: "Setting up a sample brief…", percent: 1 });
-    try {
-      const buffer = await buildSamplePdf();
-      return await importBuffer(buffer, "northwind-q3-brief.pdf", "Northwind Q3 launch brief");
-    } catch (error) {
-      setLoadingWorkspace(false);
-      showNotice("error", getErrorMessage(error));
-      return null;
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -1215,6 +1249,9 @@ export function Workspace() {
       }
       if (patch.lineHeight !== undefined) {
         next.lineHeight = clamp(patch.lineHeight, 1, 2.4);
+      }
+      if (patch.letterSpacing !== undefined) {
+        next.letterSpacing = clamp(patch.letterSpacing, -0.05, 1);
       }
 
       if (patch.align !== undefined) {
@@ -1611,21 +1648,28 @@ export function Workspace() {
         instruction,
         scope,
         selectedIds: targetIds,
-        pages: pagesRef.current.map((page, index) => ({
-          pageIndex: index,
-          blocks: page.blocks.map((block) => ({
-            id: block.id,
-            text: block.text,
-            fontSize: block.fontSize,
-            fontFamily: block.fontFamily,
-            fontName: block.fontName,
-            font: resolveFont(block, block.text, fonts).label,
-            bold: block.bold,
-            italic: block.italic,
-            color: block.color,
-            align: block.align,
-          })),
-        })),
+        pages: pagesRef.current.map((page, index) => {
+          // Saved documents opened before signature areas were flagged get
+          // the same reading here, so the signature is reachable either way.
+          const signatureIds = signatureBlockIds(page);
+          return {
+            pageIndex: index,
+            blocks: page.blocks.map((block) => ({
+              id: block.id,
+              text: block.text,
+              fontSize: block.fontSize,
+              fontFamily: block.fontFamily,
+              fontName: block.fontName,
+              font: resolveFont(block, block.text, fonts).label,
+              bold: block.bold,
+              italic: block.italic,
+              color: block.color,
+              align: block.align,
+              signature:
+                block.signature || signatureIds.has(block.id) ? true : undefined,
+            })),
+          };
+        }),
       };
 
       const response = await apiJson<AskResponse>("/api/ai/ask", {
@@ -1633,7 +1677,7 @@ export function Workspace() {
         body: JSON.stringify(payload),
       });
 
-      // If the person switched documents while the model was thinking, do not
+      // If the person switched documents while the AI was drafting, do not
       // apply the edits to whatever happens to be open now.
       if (projectIdRef.current !== activeProjectId) return;
 
@@ -1994,15 +2038,9 @@ export function Workspace() {
 
         // Work sent from another page takes priority over reopening.
         const handoff = takeHandoff();
-        const wantsSample =
-          Boolean(handoff?.sample) ||
-          new URLSearchParams(window.location.search).get("sample") === "1";
-        if (handoff?.file || wantsSample) {
-          if (wantsSample) window.history.replaceState({}, "", "/workspace");
+        if (handoff?.file) {
           setLoadingWorkspace(false);
-          const opened = handoff?.file
-            ? await handleFile(handoff.file)
-            : await createSampleDocument();
+          const opened = await handleFile(handoff.file);
           if (opened && handoff?.instruction) {
             setQueuedEdit({ projectId: opened, instruction: handoff.instruction });
           }
@@ -2056,25 +2094,25 @@ export function Workspace() {
   // Page shell -------------------------------------------------------------
   return (
     <div className="flex min-h-dvh flex-col bg-paper">
-      <header className="sticky top-0 z-40 flex h-16 shrink-0 items-center gap-2 border-b border-ink/10 bg-paper/90 px-3 backdrop-blur sm:gap-3 sm:px-5">
+      <header className="sticky top-0 z-40 flex h-16 shrink-0 items-center gap-2 border-b border-white/10 bg-night-2/95 px-3 text-paper backdrop-blur sm:gap-3 sm:px-5">
         {hasDocument ? (
           <button
             type="button"
             onClick={() => setMobileFilesOpen(true)}
             aria-label="Open files and pages"
-            className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 lg:hidden"
+            className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-full border border-white/15 bg-white/[0.06] text-paper transition-colors hover:border-white/40 lg:hidden"
           >
             <Icon name="files.webp" size={22} />
           </button>
         ) : null}
 
-        <Brand compact responsive className="shrink-0" />
+        <Brand compact responsive light className="shrink-0" />
 
         {currentProject ? (
           <>
             <span
               aria-hidden="true"
-              className="hidden h-6 w-px bg-ink/10 md:block"
+              className="hidden h-6 w-px bg-white/10 md:block"
             />
             <input
               aria-label="Document title"
@@ -2092,9 +2130,26 @@ export function Workspace() {
               }}
               maxLength={160}
               spellCheck={false}
-              className="hidden max-w-[360px] min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1.5 font-serif text-[19px] font-semibold tracking-[-0.015em] text-ink outline-none transition-colors hover:border-ink/10 focus:border-ink/20 focus:bg-paper-3 md:block"
+              className="hidden max-w-[360px] min-w-0 flex-1 rounded-lg border border-transparent bg-transparent px-2 py-1.5 font-serif text-[19px] font-semibold tracking-[-0.015em] text-paper outline-none transition-colors hover:border-white/15 focus:border-white/25 focus:bg-white/[0.06] md:block"
             />
           </>
+        ) : null}
+
+        {hasDocument ? (
+          <nav aria-label="Workspace modes" className="ml-2 hidden items-center gap-1 lg:flex">
+            <span
+              aria-current="page"
+              className="inline-flex h-8 items-center rounded-full border border-white/15 bg-white/[0.08] px-3 text-xs font-semibold text-paper"
+            >
+              Edit
+            </span>
+            <Link
+              href="/tools"
+              className="inline-flex h-8 items-center rounded-full border border-transparent px-3 text-xs font-medium text-paper/60 transition-colors hover:border-white/15 hover:text-paper"
+            >
+              All tools
+            </Link>
+          </nav>
         ) : null}
 
         <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
@@ -2103,16 +2158,16 @@ export function Workspace() {
               <span
                 role="status"
                 aria-live="polite"
-                className="mr-1 hidden items-center gap-1.5 text-[11px] text-soft md:inline-flex"
+                className="mr-1 hidden items-center gap-1.5 text-[11px] text-paper/60 md:inline-flex"
               >
                 <span
                   className={cn(
                     "h-1.5 w-1.5 rounded-full",
                     saveState === "saved"
-                      ? "bg-moss"
+                      ? "bg-emerald-400"
                       : saveState === "saving"
                         ? "animate-pulse bg-butter"
-                        : "bg-flame",
+                        : "bg-flame-2",
                   )}
                 />
                 {saveState === "saved"
@@ -2122,7 +2177,7 @@ export function Workspace() {
                     : "Save failed"}
               </span>
 
-              <IconButton
+              <IconButton tone="dark"
                 label="Undo"
                 title="Undo (Ctrl/⌘ + Z)"
                 onClick={undo}
@@ -2130,7 +2185,7 @@ export function Workspace() {
               >
                 <Icon name="undo.webp" size={20} />
               </IconButton>
-              <IconButton
+              <IconButton tone="dark"
                 label="Redo"
                 title="Redo (Ctrl/⌘ + Shift + Z)"
                 onClick={redo}
@@ -2148,7 +2203,7 @@ export function Workspace() {
                 disabled={exportBusy !== null}
                 aria-label="Share"
                 title="Share"
-                className="inline-flex h-9 min-w-9 flex-none items-center justify-center gap-1.5 rounded-full border border-ink/12 bg-paper-3/70 text-ink transition-colors hover:border-ink/35 hover:bg-paper-3 disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px] sm:font-semibold"
+                className="inline-flex h-9 min-w-9 flex-none items-center justify-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] text-paper transition-colors hover:border-white/40 hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px] sm:font-semibold"
               >
                 <Icon name="share.webp" size={20} />
                 <span className="hidden sm:inline">Share</span>
@@ -2169,7 +2224,7 @@ export function Workspace() {
                   aria-expanded={exportOpen}
                   aria-haspopup="menu"
                   disabled={exportBusy !== null}
-                  className="relative z-50 inline-flex h-9 items-center gap-1.5 rounded-full bg-ink px-3.5 text-xs font-semibold text-paper transition-colors hover:bg-flame disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px]"
+                  className="relative z-50 inline-flex h-9 items-center gap-1.5 rounded-full bg-flame px-3.5 text-xs font-semibold text-white transition-colors hover:bg-butter hover:text-ink disabled:cursor-not-allowed disabled:opacity-55 sm:px-4 sm:text-[13px]"
                 >
                   {exportBusy ? (
                     <span className="spinner" aria-hidden="true" />
@@ -2239,7 +2294,7 @@ export function Workspace() {
         </div>
       ) : hasDocument && activePage ? (
         <div className="flex min-h-0 flex-1 flex-col lg:grid lg:h-[calc(100dvh-4rem)] lg:grid-cols-[264px_minmax(0,1fr)_376px] lg:overflow-hidden">
-          <aside className="hidden min-h-0 border-r border-ink/10 bg-paper-3/60 lg:block">
+          <aside className="hidden min-h-0 border-r border-white/10 bg-night-2 text-paper lg:block">
             <ProjectSidebar
               inBrowser={inBrowser}
               projects={projects}
@@ -2261,19 +2316,19 @@ export function Workspace() {
           </aside>
 
           <main className="flex min-h-[70dvh] min-w-0 flex-col lg:min-h-0 lg:overflow-hidden">
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-ink/10 bg-paper-3/70 px-3 py-2 sm:px-4">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/10 bg-night-2 px-3 py-2 text-paper sm:px-4">
               <div className="mr-1 flex items-center gap-1.5">
-                <IconButton
+                <IconButton tone="dark"
                   label="Previous page"
                   onClick={() => stepPage(-1)}
                   disabled={activePageIndex <= 0}
                 >
                   <Icon name="prev.webp" size={20} />
                 </IconButton>
-                <span className="min-w-[86px] text-center font-mono text-[10.5px] uppercase tracking-[0.14em] text-soft">
+                <span className="min-w-[86px] text-center font-mono text-[10.5px] uppercase tracking-[0.14em] text-paper/50">
                   Page {activePageIndex + 1} / {pages.length}
                 </span>
-                <IconButton
+                <IconButton tone="dark"
                   label="Next page"
                   onClick={() => stepPage(1)}
                   disabled={activePageIndex >= pages.length - 1}
@@ -2284,28 +2339,28 @@ export function Workspace() {
 
               <span
                 aria-hidden="true"
-                className="hidden h-6 w-px bg-ink/10 sm:block"
+                className="hidden h-6 w-px bg-white/10 sm:block"
               />
 
               <div className="flex items-center gap-1.5">
-                <IconButton
+                <IconButton tone="dark"
                   label="Zoom out"
                   onClick={() => setZoom((value) => clamp(value - 0.1, 0.5, 2))}
                   disabled={zoom <= 0.5}
                 >
                   <Icon name="zoom-out.webp" size={22} />
                 </IconButton>
-                <span className="w-11 text-center font-mono text-[10.5px] text-soft">
+                <span className="w-11 text-center font-mono text-[10.5px] text-paper/50">
                   {Math.round(zoom * 100)}%
                 </span>
-                <IconButton
+                <IconButton tone="dark"
                   label="Zoom in"
                   onClick={() => setZoom((value) => clamp(value + 0.1, 0.5, 2))}
                   disabled={zoom >= 2}
                 >
                   <Icon name="zoom-in.webp" size={22} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Fit page to width"
                   onClick={() => setZoom(1)}
                   disabled={zoom === 1}
@@ -2316,11 +2371,11 @@ export function Workspace() {
 
               <span
                 aria-hidden="true"
-                className="hidden h-6 w-px bg-ink/10 sm:block"
+                className="hidden h-6 w-px bg-white/10 sm:block"
               />
 
-              <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                <IconButton
+              <div className="ml-auto flex flex-wrap items-center gap-1.5 sm:hidden">
+                <IconButton tone="dark"
                   label={
                     addTextMode ? "Cancel adding text" : "Add a text block"
                   }
@@ -2335,35 +2390,35 @@ export function Workspace() {
                 >
                   <Icon name="text.webp" size={20} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Add a blank page"
                   onClick={addBlankPage}
                   disabled={aiBusy}
                 >
                   <Icon name="page-add.webp" size={22} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Duplicate this page"
                   onClick={duplicatePage}
                   disabled={aiBusy}
                 >
                   <Icon name="duplicate.webp" size={22} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Move this page earlier"
                   onClick={() => movePage(-1)}
                   disabled={activePageIndex <= 0 || aiBusy}
                 >
                   <Icon name="up.webp" size={20} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Move this page later"
                   onClick={() => movePage(1)}
                   disabled={activePageIndex >= pages.length - 1 || aiBusy}
                 >
                   <Icon name="down.webp" size={20} />
                 </IconButton>
-                <IconButton
+                <IconButton tone="dark"
                   label="Delete this page"
                   onClick={deletePage}
                   disabled={pages.length <= 1 || aiBusy}
@@ -2375,14 +2430,14 @@ export function Workspace() {
             </div>
 
             {docNotice ? (
-              <div className="flex shrink-0 items-start gap-2 border-b border-butter/60 bg-butter/25 px-4 py-2 text-[12px] leading-5 text-ink">
+              <div className="flex shrink-0 items-start gap-2 border-b border-butter/25 bg-butter/[0.12] px-4 py-2 text-[12px] leading-5 text-[#f5df9e]">
                 <Icon name="warning.webp" size={16} className="mt-0.5" />
                 <p className="flex-1">{docNotice}</p>
                 <button
                   type="button"
                   onClick={() => setDocNotice(null)}
                   aria-label="Dismiss notice"
-                  className="mt-0.5 text-soft transition-colors hover:text-ink"
+                  className="mt-0.5 text-paper/50 transition-colors hover:text-paper"
                 >
                   <Icon name="close.webp" size={14} />
                 </button>
@@ -2390,16 +2445,17 @@ export function Workspace() {
             ) : null}
 
             {addTextMode ? (
-              <div className="flex shrink-0 items-center gap-2 border-b border-flame/20 bg-flame/[0.06] px-4 py-2 text-[12px] leading-5 text-ink">
+              <div className="flex shrink-0 items-center gap-2 border-b border-flame/30 bg-flame/[0.14] px-4 py-2 text-[12px] leading-5 text-paper">
                 <Icon name="text.webp" size={18} />
                 Click anywhere on the page to place a new text block. Press Esc
                 to cancel.
               </div>
             ) : null}
 
+            <div className="relative flex min-h-0 flex-1">
             <div
               ref={scrollRef}
-              className="dot-grid thin-scrollbar min-h-0 flex-1 overflow-auto bg-paper-2/60 p-4 sm:p-8"
+              className="dot-grid-dark thin-scrollbar min-h-0 flex-1 overflow-auto bg-night-3 p-4 sm:p-8"
             >
               <div className="mx-auto flex flex-col items-center">
                 <div
@@ -2436,12 +2492,49 @@ export function Workspace() {
                     onDisplayed={reportDisplayed}
                   />
                 </div>
-                <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-soft">
+                <p className="mt-4 max-w-md text-center text-[11px] leading-5 text-paper/45">
                   Double-click text on the page to edit it right there;
                   click once to select and drag to move. Only changed blocks
                   are repainted; everything else stays as it was.
                 </p>
               </div>
+            </div>
+
+            <div
+              role="toolbar"
+              aria-label="Page tools"
+              className="absolute left-3 top-1/2 z-20 hidden -translate-y-1/2 flex-col gap-1 rounded-2xl border border-white/12 bg-night-2/90 p-1.5 shadow-2xl backdrop-blur sm:flex"
+            >
+              <StripButton label="Select and move text" active={!addTextMode} onClick={() => setAddTextMode(false)}>
+                <Icon name="cursor.webp" size={19} />
+              </StripButton>
+              <StripButton
+                label={addTextMode ? "Cancel adding text" : "Add a text block"}
+                title={addTextMode ? "Cancel adding text (Esc)" : "Add a text block, then click on the page"}
+                active={addTextMode}
+                disabled={aiBusy}
+                onClick={() => setAddTextMode((value) => !value)}
+              >
+                <Icon name="text.webp" size={19} />
+              </StripButton>
+              <span aria-hidden="true" className="mx-1.5 my-0.5 h-px bg-white/10" />
+              <StripButton label="Add a blank page" disabled={aiBusy} onClick={addBlankPage}>
+                <Icon name="page-add.webp" size={20} />
+              </StripButton>
+              <StripButton label="Duplicate this page" disabled={aiBusy} onClick={duplicatePage}>
+                <Icon name="duplicate.webp" size={20} />
+              </StripButton>
+              <StripButton label="Move this page earlier" disabled={activePageIndex <= 0 || aiBusy} onClick={() => movePage(-1)}>
+                <Icon name="up.webp" size={19} />
+              </StripButton>
+              <StripButton label="Move this page later" disabled={activePageIndex >= pages.length - 1 || aiBusy} onClick={() => movePage(1)}>
+                <Icon name="down.webp" size={19} />
+              </StripButton>
+              <span aria-hidden="true" className="mx-1.5 my-0.5 h-px bg-white/10" />
+              <StripButton label="Delete this page" danger disabled={pages.length <= 1 || aiBusy} onClick={deletePage}>
+                <Icon name="trash.webp" size={19} />
+              </StripButton>
+            </div>
             </div>
           </main>
 
@@ -2510,9 +2603,7 @@ export function Workspace() {
             </h1>
             <p className="mx-auto mt-5 max-w-xl text-[16px] leading-[1.75] text-soft sm:text-[17px]">
               Drop in a PDF, JPEG, or PNG and DocUnfold will turn its text into
-              paragraphs you can edit on the page, in matching fonts. You can
-              also start with a short sample brief if you would rather look
-              around first.
+              paragraphs you can edit on the page, in matching fonts.
             </p>
 
             <div
@@ -2570,14 +2661,6 @@ export function Workspace() {
                   className="inline-flex h-11 items-center justify-center rounded-full bg-ink px-5 text-sm font-semibold text-paper transition-colors hover:bg-flame"
                 >
                   Choose a file
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void createSampleDocument()}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-ink/20 bg-paper-3/60 px-5 text-sm font-medium text-ink transition-colors hover:border-ink/50 hover:bg-paper-3"
-                >
-                  <Icon name="sparkles.webp" size={20} />
-                  Try a sample brief
                 </button>
               </div>
               <p className="mt-5 text-xs leading-5 text-soft">
@@ -2679,7 +2762,7 @@ export function Workspace() {
             onClick={() => setMobileFilesOpen(false)}
             className="absolute inset-0 bg-ink/45"
           />
-          <div className="absolute inset-y-0 left-0 w-[86%] max-w-sm border-r border-ink/10 bg-paper-3 shadow-2xl">
+          <div className="absolute inset-y-0 left-0 w-[86%] max-w-sm border-r border-white/10 bg-night-2 text-paper shadow-2xl">
             <ProjectSidebar
               inBrowser={inBrowser}
               projects={projects}

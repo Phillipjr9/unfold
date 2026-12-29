@@ -37,7 +37,7 @@ const STEPS = [
   {
     number: "01",
     title: "Bring a PDF or picture",
-    body: "Drop it on this page, choose a file, or start with the sample brief. DocUnfold turns the text into paragraphs, reading it from the image when it has to.",
+    body: "Drop it on this page or choose a file. DocUnfold turns the text into paragraphs, reading it from the image when it has to.",
     note: "PDF · JPEG · PNG · up to 12 MB",
   },
   {
@@ -110,12 +110,12 @@ const FAQS = [
   {
     question: "Do I need an AI key?",
     answer:
-      "No. The built-in engine handles polish, tone, tightening, plain language, grammar, bullets, title changes, and find-and-replace. It is the one running in the demo above. Freeform rewrites and translation need a language model, which whoever runs the site connects with an OpenAI, OpenRouter, Groq, Gemini, or Anthropic key.",
+      "No. The included AI tools handle polish, tone, tightening, plain language, grammar, bullets, title changes, and find-and-replace — the demo above runs them. Freeform rewrites and translation need an AI key, connected by whoever runs the site.",
   },
   {
     question: "What happens to my files?",
     answer:
-      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and if a model is connected it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser. Share hands a finished file to the app you pick; this site doesn’t upload it.",
+      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and when AI drafting is available it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser. Share hands a finished file to the app you pick; this site doesn’t upload it.",
   },
 ];
 
@@ -179,13 +179,6 @@ export function FinalCta() {
               PDF, JPEG, or PNG · up to 12 MB
             </span>
           </ChoosePdfButton>
-          <Link
-            href="/workspace?sample=1"
-            className="group mx-auto mt-4 flex w-fit items-center gap-2 text-sm font-medium text-paper underline decoration-paper/30 decoration-2 underline-offset-4 hover:decoration-butter"
-          >
-            Try the sample brief instead
-            <Icon name="arrow-right.webp" size={18} className="transition-transform group-hover:translate-x-0.5" />
-          </Link>
         </div>
       </div>
     </div>
@@ -197,7 +190,6 @@ const FOOTER_COLUMNS = [
     heading: "Editor",
     links: [
       ["Open workspace", "/workspace"],
-      ["Sample brief", "/workspace?sample=1"],
       ["Live demo", "#demo"],
     ],
   },
@@ -215,6 +207,7 @@ const FOOTER_COLUMNS = [
     links: [
       ["Why DocUnfold", "#why"],
       ["How it works", "#how"],
+      ["Pricing", "#pricing"],
       ["Questions", "#faq"],
     ],
   },

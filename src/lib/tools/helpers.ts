@@ -345,18 +345,447 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
       const anyField = field as unknown as {
         setText?: (v: string) => void;
         select?: (v: string) => void;
+        clear?: () => void;
         check?: () => void;
         uncheck?: () => void;
       };
+      // Spreadsheet-shaped truth: yes, x, 1 and true tick; anything else —
+      // including a blank cell — unticks, so a row can say "leave it empty".
+      const truthy = ["true", "yes", "y", "x", "1", "on", "checked"].includes(value.trim().toLowerCase());
       if (typeof anyField.setText === "function") anyField.setText(value);
+      else if (value.trim() === "" && typeof anyField.clear === "function") anyField.clear();
       else if (typeof anyField.select === "function") anyField.select(value);
-      else if (value.toLowerCase() === "true" && typeof anyField.check === "function") anyField.check();
-      else if (value.toLowerCase() === "false" && typeof anyField.uncheck === "function") anyField.uncheck();
+      else if (typeof anyField.check === "function") {
+        if (truthy) anyField.check();
+        else anyField.uncheck?.();
+      }
     } catch {
       // Ignore fields that can’t be set this way.
     }
   }
   form.updateFieldAppearances();
+  return doc.save();
+}
+
+export type FormValue = {
+  name: string;
+  type: "Text" | "Checkbox" | "Dropdown" | "Radio button" | "Field";
+  value: string;
+  options: string[];
+  required: boolean;
+};
+
+/** The answers already in a filled PDF, field by field — for extraction. */
+export async function getFormValues(bytes: ArrayBuffer): Promise<FormValue[]> {
+  const doc = await loadPdf(bytes);
+  let form: ReturnType<PDFDocument["getForm"]>;
+  try {
+    form = doc.getForm();
+  } catch {
+    return [];
+  }
+  return form.getFields().map((field) => {
+    const type: FormValue["type"] =
+      field instanceof PDFTextField
+        ? "Text"
+        : field instanceof PDFCheckBox
+          ? "Checkbox"
+          : field instanceof PDFDropdown
+            ? "Dropdown"
+            : field instanceof PDFRadioGroup
+              ? "Radio button"
+              : "Field";
+    let options: string[] = [];
+    try {
+      if (field instanceof PDFDropdown || field instanceof PDFRadioGroup) options = field.getOptions();
+    } catch {
+      options = [];
+    }
+    let value = "";
+    try {
+      if (field instanceof PDFTextField) value = field.getText() ?? "";
+      else if (field instanceof PDFCheckBox) value = field.isChecked() ? "true" : "false";
+      else if (field instanceof PDFDropdown) value = field.getSelected()[0] ?? "";
+      else if (field instanceof PDFRadioGroup) value = field.getSelected() ?? "";
+    } catch {
+      value = "";
+    }
+    return { name: field.getName(), type, value, options, required: field.isRequired() };
+  });
+}
+
+/**
+ * The same PDF with every field emptied — how a filled form becomes a blank
+ * template again, values and all.
+ */
+export async function clearFormValues(bytes: ArrayBuffer): Promise<Uint8Array> {
+  const doc = await loadPdf(bytes);
+  const form = doc.getForm();
+  for (const field of form.getFields()) {
+    try {
+      const anyField = field as unknown as {
+        setText?: (v: string) => void;
+        clear?: () => void;
+        uncheck?: () => void;
+      };
+      if (typeof anyField.setText === "function") anyField.setText("");
+      else if (typeof anyField.clear === "function") anyField.clear();
+      else anyField.uncheck?.();
+    } catch {
+      // A field that refuses to clear keeps its value; the rest still blank.
+    }
+  }
+  try {
+    form.updateFieldAppearances();
+  } catch {
+    // Appearances follow the (now empty) values in most readers regardless.
+  }
+  return doc.save();
+}
+
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+
+}
+
+/** Filled answers as a spreadsheet-shaped CSV: one row per field. */
+export function formValuesToCsv(values: FormValue[]): string {
+  const lines = ["field,type,required,value"];
+  for (const entry of values) {
+    lines.push([entry.name, entry.type, entry.required ? "yes" : "no", entry.value].map(csvCell).join(","));
+  }
+  return lines.join("\n");
+}
+
+export type ParsedCsv = {
+  headers: string[];
+  rows: Array<Record<string, string>>;
+};
+
+/**
+ * A small CSV reader for bulk filling: quoted cells, escaped quotes and
+ * CRLF endings, a leading byte-order mark. Headers are trimmed; blank
+ * lines are skipped; a repeated header keeps its last column.
+ */
+export function parseCsv(text: string): ParsedCsv {
+  const src = text.replace(/^\uFEFF/, "");
+  const grid: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell === "") {
+      quoted = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && src[i + 1] === "\n") i += 1;
+      row.push(cell);
+      cell = "";
+      grid.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length > 0) {
+    row.push(cell);
+    grid.push(row);
+  }
+  const lines = grid.filter((each) => each.some((value) => value.trim() !== ""));
+  if (lines.length === 0) return { headers: [], rows: [] };
+  const headers = lines[0].map((header, index) => header.trim() || `Column ${index + 1}`);
+  const rows = lines.slice(1).map((values) => {
+    const record: Record<string, string> = {};
+    headers.forEach((header, index) => {
+      record[header] = (values[index] ?? "").trim();
+    });
+    return record;
+  });
+  return { headers, rows };
+}
+
+export type FormFieldDetail = {
+  name: string;
+  type: "Text" | "Checkbox" | "Dropdown" | "Radio button" | "Field";
+  options: string[];
+  required: boolean;
+  /** Zero-based page the field is drawn on, where its widget says so. */
+  page: number | null;
+  /** Where the field is drawn, in PDF points from the page's bottom-left. */
+  rect: { x: number; y: number; width: number; height: number } | null;
+  pageSize: { width: number; height: number } | null;
+};
+
+/**
+ * Every form field in a PDF, with (where the file carries them) the boxes the
+ * fields are drawn in — so a filler can click the field on the page itself
+ * instead of hunting through a list of names.
+ */
+export async function listFormFieldsDetailed(bytes: ArrayBuffer): Promise<FormFieldDetail[]> {
+  const doc = await loadPdf(bytes);
+  let form: ReturnType<PDFDocument["getForm"]>;
+  try {
+    form = doc.getForm();
+  } catch {
+    return [];
+  }
+  const pages = doc.getPages();
+  const typeOf = (field: ReturnType<typeof form.getFields>[number]): FormFieldDetail["type"] =>
+    field instanceof PDFTextField
+      ? "Text"
+      : field instanceof PDFCheckBox
+        ? "Checkbox"
+        : field instanceof PDFDropdown
+          ? "Dropdown"
+          : field instanceof PDFRadioGroup
+            ? "Radio button"
+            : "Field";
+  return form.getFields().map((field) => {
+    let options: string[] = [];
+    try {
+      if (field instanceof PDFDropdown || field instanceof PDFRadioGroup) options = field.getOptions();
+    } catch {
+      options = [];
+    }
+    let page: number | null = null;
+    let rect: FormFieldDetail["rect"] = null;
+    try {
+      const widget = field.acroField.getWidgets()[0];
+      if (widget) {
+        rect = widget.getRectangle();
+        const ref = widget.P();
+        if (ref) {
+          const at = pages.findIndex(
+            (candidate) => candidate.ref.objectNumber === ref.objectNumber && candidate.ref.generationNumber === ref.generationNumber,
+          );
+          if (at >= 0) page = at;
+        }
+      }
+    } catch {
+      page = null;
+      rect = null;
+    }
+    const size = page !== null ? pages[page].getSize() : null;
+    return {
+      name: field.getName(),
+      type: typeOf(field),
+      options,
+      required: field.isRequired(),
+      page,
+      rect,
+      pageSize: size ? { width: size.width, height: size.height } : null,
+    };
+  });
+}
+
+/** Page sizes in PDF points, for placing and locating form fields. */
+export async function pdfPageSizes(bytes: ArrayBuffer): Promise<Array<{ width: number; height: number }>> {
+  const doc = await loadPdf(bytes);
+  return doc.getPages().map((page) => page.getSize());
+}
+
+export type NewFormField = {
+  name: string;
+  type: "text" | "checkbox" | "dropdown" | "date" | "signature";
+  options?: string[];
+  required?: boolean;
+  /** Zero-based page to draw the field on. */
+  page: number;
+  /** The field's box, in PDF points from that page's bottom-left corner. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+/**
+ * Turns a static PDF into a fillable one by drawing real AcroForm fields at
+ * the boxes given. A "signature" field is a text field — it takes a typed
+ * name in any reader, which is the kind of signing a fillable form can do
+ * without a certificate.
+ */
+export async function createFillableForm(bytes: ArrayBuffer, fields: NewFormField[]): Promise<Uint8Array> {
+  if (fields.length === 0) throw new Error("Place at least one field first.");
+  const doc = await loadPdf(bytes);
+  const form = doc.getForm();
+  const pages = doc.getPages();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const used = new Set(form.getFields().map((field) => field.getName()));
+  const uniqueName = (raw: string) => {
+    const base = raw.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "field";
+    let name = base;
+    let suffix = 2;
+    while (used.has(name)) {
+      name = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    used.add(name);
+    return name;
+  };
+  for (const spec of fields) {
+    const page = pages[spec.page];
+    if (!page) throw new Error("A field was placed on a page that doesn’t exist. Place it again.");
+    const box = {
+      x: spec.x,
+      y: spec.y,
+      width: Math.max(12, spec.width),
+      height: Math.max(10, spec.height),
+      borderColor: rgb(0.55, 0.6, 0.55),
+      backgroundColor: rgb(0.98, 0.97, 0.94),
+      textColor: rgb(0.09, 0.13, 0.11),
+      borderWidth: 1,
+      font,
+    };
+    const name = uniqueName(spec.name);
+    if (spec.type === "checkbox") {
+      const field = form.createCheckBox(name);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    } else if (spec.type === "dropdown") {
+      const options = (spec.options ?? []).map((option) => option.trim()).filter(Boolean);
+      const field = form.createDropdown(name);
+      field.addOptions(options.length > 0 ? options : ["Option 1", "Option 2"]);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    } else {
+      const field = form.createTextField(name);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    }
+  }
+  try {
+    form.updateFieldAppearances(font);
+  } catch {
+    // The widgets already carry appearances from addToPage; a refusal here
+    // should not lose the fields that were made.
+  }
+  return doc.save();
+}
+
+export type MarkupColor = [number, number, number];
+
+export type MarkupSpec =
+  | { kind: "highlight"; page: number; x: number; y: number; width: number; height: number }
+  | { kind: "rect"; page: number; x: number; y: number; width: number; height: number; color: MarkupColor }
+  | { kind: "pen"; page: number; points: Array<{ x: number; y: number }>; color: MarkupColor }
+  | { kind: "arrow"; page: number; x1: number; y1: number; x2: number; y2: number; color: MarkupColor }
+  | { kind: "note"; page: number; x: number; top: number; text: string };
+
+/**
+ * Draws markup — highlights, pen strokes, arrows, boxes and sticky notes —
+ * onto the PDF's own pages as vector drawing, so the original text stays
+ * selectable underneath. Coordinates are PDF points; boxes are measured
+ * from the page's bottom-left, a note's `top` from its top edge.
+ */
+export async function markupPdf(bytes: ArrayBuffer, marks: MarkupSpec[]): Promise<Uint8Array> {
+  if (marks.length === 0) throw new Error("Make at least one mark first.");
+  const doc = await loadPdf(bytes);
+  const pages = doc.getPages();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const NL = String.fromCharCode(10);
+  for (const mark of marks) {
+    const page = pages[mark.page];
+    if (!page) throw new Error("A mark was placed on a page that doesn’t exist. Place it again.");
+    const { width: pageW, height: pageH } = page.getSize();
+    if (mark.kind === "highlight") {
+      page.drawRectangle({
+        x: mark.x, y: mark.y, width: mark.width, height: mark.height,
+        color: rgb(1, 0.92, 0.45), opacity: 0.45,
+      });
+    } else if (mark.kind === "rect") {
+      page.drawRectangle({
+        x: mark.x, y: mark.y, width: mark.width, height: mark.height,
+        borderColor: rgb(...mark.color), borderWidth: 2, opacity: 0.9,
+      });
+    } else if (mark.kind === "pen") {
+      const kept: Array<{ x: number; y: number }> = [];
+      for (const point of mark.points) {
+        const last = kept[kept.length - 1];
+        if (!last || Math.hypot(point.x - last.x, point.y - last.y) > 1.5) kept.push(point);
+      }
+      if (kept.length === 1) {
+        page.drawCircle({ x: kept[0].x, y: kept[0].y, size: 1.6, color: rgb(...mark.color), opacity: 0.9 });
+      }
+      for (let i = 1; i < kept.length; i += 1) {
+        page.drawLine({
+          start: kept[i - 1], end: kept[i],
+          color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+        });
+        page.drawCircle({ x: kept[i].x, y: kept[i].y, size: 1.2, color: rgb(...mark.color), opacity: 0.9 });
+      }
+    } else if (mark.kind === "arrow") {
+      page.drawLine({
+        start: { x: mark.x1, y: mark.y1 }, end: { x: mark.x2, y: mark.y2 },
+        color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+      });
+      const angle = Math.atan2(mark.y2 - mark.y1, mark.x2 - mark.x1);
+      const head = 12;
+      for (const spread of [Math.PI - 0.48, Math.PI + 0.48]) {
+        const a = angle + spread;
+        page.drawLine({
+          start: { x: mark.x2, y: mark.y2 },
+          end: { x: mark.x2 + head * Math.cos(a), y: mark.y2 + head * Math.sin(a) },
+          color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+        });
+      }
+    } else {
+      const size = 10.5;
+      const lineHeight = 13.5;
+      const boxWidth = Math.min(230, pageW - 32);
+      const wrap = (raw: string) => {
+        const out: string[] = [];
+        for (const paragraph of encodable(font, raw).split(NL)) {
+          let line = "";
+          for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+            const candidate = line ? `${line} ${word}` : word;
+            if (line && font.widthOfTextAtSize(candidate, size) > boxWidth - 16) {
+              out.push(line);
+              line = word;
+            } else {
+              line = candidate;
+            }
+          }
+          if (line) out.push(line);
+        }
+        return out;
+      };
+      let lines = wrap(mark.text).slice(0, 5);
+      if (wrap(mark.text).length > 5 && lines.length === 5) {
+        let last = lines[4];
+        while (last && font.widthOfTextAtSize(last + "...", size) > boxWidth - 16) last = last.slice(0, -1);
+        lines[4] = last + "...";
+      }
+      if (lines.length === 0) lines = [""];
+      const boxHeight = lines.length * lineHeight + 16;
+      const x = Math.min(Math.max(12, mark.x), Math.max(12, pageW - boxWidth - 12));
+      const y = Math.min(Math.max(12, pageH - mark.top - boxHeight), pageH - boxHeight - 12);
+      page.drawRectangle({
+        x, y, width: boxWidth, height: boxHeight,
+        color: rgb(1, 0.97, 0.78), opacity: 0.96,
+        borderColor: rgb(0.78, 0.62, 0.18), borderWidth: 1,
+      });
+      lines.forEach((line, index) => {
+        page.drawText(line, {
+          x: x + 8, y: y + boxHeight - 8 - (index + 1) * lineHeight + 3,
+          size, font, color: rgb(0.16, 0.2, 0.13),
+        });
+      });
+    }
+  }
   return doc.save();
 }
 

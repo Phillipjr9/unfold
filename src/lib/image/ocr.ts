@@ -120,6 +120,27 @@ function parted(words: Array<OcrWord & { symbols: Symbols }>, line: OcrBox, imag
   });
 }
 
+/**
+ * A recognition line sometimes runs over two printed rows at once (a name
+ * and the address under it, say), which no later stage can unpick: its box
+ * covers both rows and its words match neither. Split it where the words
+ * step down to the next row — side by side on a row, tilt included, their
+ * boxes overlap by more than half the shorter height; the next row's don't.
+ */
+function rowsOf<T extends { box: OcrBox }>(words: T[]): T[][] {
+  const rows: T[][] = [];
+  for (const word of [...words].sort((a, b) => a.box.x0 - b.box.x0)) {
+    const row = rows.find((candidate) => {
+      const last = candidate[candidate.length - 1];
+      const overlap = Math.min(word.box.y1, last.box.y1) - Math.max(word.box.y0, last.box.y0);
+      return overlap > Math.min(word.box.y1 - word.box.y0, last.box.y1 - last.box.y0) * 0.5;
+    });
+    if (row) row.push(word);
+    else rows.push([word]);
+  }
+  return rows;
+}
+
 async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrLine[]> {
   const { data } = await worker.recognize(image, {}, { blocks: true, text: false });
   const lines: OcrLine[] = [];
@@ -138,12 +159,14 @@ async function readLines(worker: Worker, image: HTMLCanvasElement): Promise<OcrL
         if (found.length === 0) continue;
         const { x0, y0, x1, y1 } = line.baseline;
         const slope = x1 > x0 ? (y1 - y0) / (x1 - x0) : 0;
-        for (const words of columns(parted(found, line.bbox, image))) {
-          const text = words.map((word) => word.text).join(" ");
-          const strong = words.filter((word) => word.confidence >= 35);
-          const strongCharacters = strong.reduce((sum, word) => sum + readable(word.text), 0);
-          const confidence = weightedConf(strongCharacters >= readable(text) * 0.5 ? strong : words);
-          lines.push({ text, confidence, slope, words, box: boxOf(words) });
+        for (const row of rowsOf(found)) {
+          for (const words of columns(parted(row, boxOf(row), image))) {
+            const text = words.map((word) => word.text).join(" ");
+            const strong = words.filter((word) => word.confidence >= 35);
+            const strongCharacters = strong.reduce((sum, word) => sum + readable(word.text), 0);
+            const confidence = weightedConf(strongCharacters >= readable(text) * 0.5 ? strong : words);
+            lines.push({ text, confidence, slope, words, box: boxOf(words) });
+          }
         }
       }
     }
@@ -525,7 +548,15 @@ export async function recognizeLines(worker: Worker, image: HTMLCanvasElement): 
   // Reading a whole page can pass over things that stand alone, such as a
   // column of prices or faint timestamps. Cover what was found and read each
   // thing that is left.
-  const rest = covered(clean, map, lines.map((line) => line.box), (box) => Math.max(3, (box.y1 - box.y0) * 0.15));
+  // Cover the words that were read, not their lines' whole boxes: a box
+  // spanning two rows would take the ink of the row under it out with it,
+  // and the sweeps below would find that row's letters broken.
+  const rest = covered(
+    clean,
+    map,
+    lines.flatMap((line) => line.words.map((word) => word.box)),
+    (box) => Math.max(3, (box.y1 - box.y0) * 0.15),
+  );
   const restPixels = pixelsOf(rest);
   const left = inkMap(restPixels);
   const leftover = inkCanvas(left);

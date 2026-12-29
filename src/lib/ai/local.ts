@@ -19,6 +19,14 @@ import {
   latestFullDate,
   parseDateInstruction,
 } from "./dates";
+import {
+  hasScriptFont,
+  hasSignatureCue,
+  isDateLikeText,
+  isNameLikeText,
+  isSignatureLabel,
+  signatureLineValue,
+} from "@/lib/signature";
 
 type LocalResult = { edits: AiEdit[]; message: string };
 type TextMap = [RegExp, string];
@@ -90,6 +98,20 @@ const TYPO_MAP: TextMap[] = [
   [/\byoure\b/gi, "you're"],
   [/\btheyre\b/gi, "they're"],
   [/\bweve\b/gi, "we've"],
+  [/\brecieved\b/gi, "received"],
+  [/\brecieving\b/gi, "receiving"],
+  [/\bseperated\b/gi, "separated"],
+  [/\bseperately\b/gi, "separately"],
+  [/\boccured\b/gi, "occurred"],
+  [/\badresses\b/gi, "addresses"],
+  [/\bgoverments\b/gi, "governments"],
+  [/\btheirselves\b/gi, "themselves"],
+  [/\bdependant\b/gi, "dependent"],
+  [/\bindependant\b/gi, "independent"],
+  [/\bcompletly\b/gi, "completely"],
+  [/\bexistance\b/gi, "existence"],
+  [/\bprefered\b/gi, "preferred"],
+  [/\brefering\b/gi, "referring"],
 ];
 
 const CONTRACTION_EXPANSIONS: TextMap[] = [
@@ -754,6 +776,374 @@ function parseStyleInstruction(
   return Object.keys(style).length > 0 ? style : null;
 }
 
+const SIGNATURE_TITLE =
+  /\b(?:manager|director|president|officer|owner|partner|attorney|lawyer|accountant|engineer|consultant|administrator|executive|chief|lead|senior|associate|assistant|clerk|representative|supervisor|coordinator|specialist|analyst|secretary|treasurer|chair|principal)\b/i;
+
+const SIGNATURE_DATE_TOKEN =
+  /\b(?:\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}|\d{4}-\d{2}-\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})\b/i;
+
+type SignaturePart = "label" | "date" | "title" | "name" | "other";
+
+function signaturePartOf(line: string): SignaturePart {
+  const value = line.trim();
+  if (!value) return "other";
+  if (isSignatureLabel(value)) return "label";
+  if (isDateLikeText(value)) return "date";
+  const words = value.split(/\s+/).filter(Boolean);
+  if (words.length <= 7 && SIGNATURE_TITLE.test(value)) return "title";
+  if (isNameLikeText(value)) return "name";
+  return "other";
+}
+
+function signatureCandidateScore(
+  block: AiBlockInput,
+  index: number,
+  total: number,
+  scope: AiScope,
+): number {
+  let score = 0;
+  if (block.signature) score += 42;
+  else if (hasSignatureCue(block.text)) score += 24;
+  if (hasScriptFont(block)) score += 14;
+  // A bare label (“Signature:”) is not the signer, but a label carrying a
+  // name is.
+  if (isSignatureLabel(block.text) && !isNameLikeText(block.text)) score -= 70;
+  else if (isNameLikeText(block.text)) score += 18;
+  if (isDateLikeText(block.text)) score += 3;
+  if (block.text.trim().length <= 70) score += 6;
+  if (scope === "selection") score += 10;
+  if (total > 1) score += (index / (total - 1)) * 4;
+  return score;
+}
+
+function rankedSignatureCandidates(
+  blocks: AiBlockInput[],
+  scope: AiScope,
+): AiBlockInput[] {
+  return blocks
+    .map((block, index) => ({
+      block,
+      index,
+      score: signatureCandidateScore(block, index, blocks.length, scope),
+    }))
+    .filter(
+      ({ block, score }) =>
+        score >= 16 ||
+        (scope === "selection" && blocks.length === 1 && block.text.trim().length > 0),
+    )
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .map(({ block }) => block);
+}
+
+function replaceSignatureSegment(
+  text: string,
+  value: string,
+  kind: "name" | "title" | "date",
+): string {
+  const lines = text.split("\n");
+  let replaced = false;
+  const next = lines.map((line) => {
+    if (replaced) return line;
+    const labelled = /^(\s*(?:electronically\s+signed|digitally\s+signed|signed\s+by|signature|signer)\s*(?:by\s+)?[:\-]?\s+)(.+)$/i.exec(line);
+    if (labelled) {
+      replaced = true;
+      return `${labelled[1]}${value}`;
+    }
+    const part = signaturePartOf(line);
+    if (kind === "date" && SIGNATURE_DATE_TOKEN.test(line)) {
+      replaced = true;
+      return line.replace(SIGNATURE_DATE_TOKEN, value);
+    }
+    if (part === kind) {
+      replaced = true;
+      return value;
+    }
+    return line;
+  });
+  if (replaced) return next.join("\n");
+
+  // A one-line signature block that is not a label is the signer line itself.
+  if (lines.length === 1 && signaturePartOf(lines[0]) !== "label") {
+    const onlyPart = signaturePartOf(lines[0]);
+    if (kind === "name" && (onlyPart === "title" || onlyPart === "date")) return text;
+    if (kind === "date" && !SIGNATURE_DATE_TOKEN.test(lines[0])) return text;
+    if (kind === "title" && onlyPart === "name" && lines[0].trim().length > 0) {
+      // A lone name has no title line to replace.
+      return text;
+    }
+    return value;
+  }
+
+  // In a stacked name/title/date block, take the matching line even when it
+  // was read imperfectly.
+  const fallbackIndex = lines.findIndex((line) => {
+    const part = signaturePartOf(line);
+    if (part === "label") return false;
+    if (kind === "name") return part !== "date" && part !== "title";
+    if (kind === "title") return part === "title";
+    return part === "date";
+  });
+  if (fallbackIndex < 0) return text;
+  const copy = [...lines];
+  copy[fallbackIndex] = value;
+  return copy.join("\n");
+}
+
+function cleanSignatureValue(raw: string): string {
+  let value = raw.replace(/[“”‘’`]/g, '"').trim();
+  const quotedPair = /^"([^"]+)"\s+(?:with|to|for|into)\s+"([^"]*)"/i.exec(value);
+  if (quotedPair) value = quotedPair[2].trim();
+  else if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1).trim();
+  }
+  value = value.replace(/^[\"']|[\"']$/g, "").replace(/\s+/g, " ").trim();
+  value = value.replace(/[.,;]+$/, "").trim();
+  return value;
+}
+
+
+/**
+ * Reading-error repair for text read from a picture: digits misread as
+ * look-alike letters in number, date and amount tokens ("2O25",
+ * "12-595-1O48O1", "1,5OO"), and look-alike digits hiding inside words
+ * ("Fl0rida", "SM1TH"). Conservative on purpose — a token only changes when
+ * it already contains a real digit and reads as a number, or a digit sits
+ * between letters — and every change lands as a proposal the person ticks.
+ */
+const READING_CUE =
+  /\b(?:misread\w*|reading errors?|read automatically|text recognition|ocr errors?|optical character)\b/i;
+
+const BASE_LOOKALIKE: Record<string, string> = { O: "0", o: "0", l: "1", I: "1" };
+const WIDE_LOOKALIKE: Record<string, string> = { ...BASE_LOOKALIKE, S: "5", B: "8" };
+
+function mapLookalikes(value: string, map: Record<string, string>): string {
+  return value.replace(/[OolISB]/g, (ch) => map[ch] ?? ch);
+}
+
+function fixReadingCore(core: string): string {
+  const digitCount = (core.match(/\d/g) ?? []).length;
+  if (digitCount === 0) return core;
+  // Dates with look-alike digits: O7/24/2025, 07-24-2O25.
+  if (/^[0-9OolI]{1,4}([/-])[0-9OolI]{1,2}\1[0-9OolI]{2,4}$/.test(core)) {
+    return mapLookalikes(core, BASE_LOOKALIKE);
+  }
+  // Amounts: grouped thousands or a decimal part carrying a look-alike.
+  if (
+    /^[0-9OolISB]{1,3}(,[0-9OolISB]{3})+(\.[0-9OolISB]{1,2})?$/.test(core) ||
+    (/^\d{1,3}(,\d{3})*\.[0-9OolISB]+$/.test(core) && /[OolISB]/.test(core))
+  ) {
+    return mapLookalikes(core, WIDE_LOOKALIKE);
+  }
+  // Plain number tokens (separators ignored), half or more real digits.
+  const alnum = core.replace(/[.,/-]/g, "");
+  if (
+    alnum.length >= 2 &&
+    /^[0-9OolI]+$/.test(alnum) &&
+    /[OolI]/.test(alnum) &&
+    digitCount * 2 >= alnum.length
+  ) {
+    return mapLookalikes(core, BASE_LOOKALIKE);
+  }
+  // A year or number ending in a misread 5 or 8: 202S, 19B0 handled above.
+  if (/^\d[0-9SB]{2,}$/.test(core)) return mapLookalikes(core, WIDE_LOOKALIKE);
+  // A look-alike digit hiding inside a word, letters on both sides.
+  if (
+    /^[A-Za-z]+\d[A-Za-z0-9]*$/.test(core) &&
+    (core.match(/[A-Za-z]/g) ?? []).length >= 3
+  ) {
+    return core.replace(/./g, (ch, index) => {
+      const prev = core[index - 1] ?? "";
+      const next = core[index + 1] ?? "";
+      if (!/[A-Za-z]/.test(prev) || !/[A-Za-z]/.test(next)) return ch;
+      if (ch === "0") return /[A-Z]/.test(prev) ? "O" : "o";
+      if (ch === "1") return /[A-Z]/.test(prev) && /[A-Z]/.test(next) ? "I" : "l";
+      if (ch === "5") return /[A-Z]/.test(prev) ? "S" : "s";
+      if (ch === "8") return /[A-Z]/.test(prev) ? "B" : "b";
+      return ch;
+    });
+  }
+  return core;
+}
+
+function fixReadingToken(token: string): string {
+  const lead = /^[^A-Za-z0-9$€£]*/.exec(token)?.[0] ?? "";
+  const rest = token.slice(lead.length);
+  const trail = /[^A-Za-z0-9%]*$/.exec(rest)?.[0] ?? "";
+  let core = rest.slice(0, rest.length - trail.length);
+  let prefix = "";
+  if (/^[$€£]/.test(core)) {
+    prefix = core.charAt(0);
+    core = core.slice(1);
+  }
+  let suffix = "";
+  if (core.endsWith("%")) {
+    suffix = "%";
+    core = core.slice(0, -1);
+  }
+  if (!core) return token;
+  return `${lead}${prefix}${fixReadingCore(core)}${suffix}${trail}`;
+}
+
+function fixReadingText(text: string): string {
+  const untangled = text
+    .replace(/ﬀ/g, "ff")
+    .replace(/ﬁ/g, "fi")
+    .replace(/ﬂ/g, "fl")
+    .replace(/\S+/g, fixReadingToken);
+  return polishText(untangled);
+}
+
+/**
+ * Plain questions about the document ("when does this expire?", "what font
+ * is this set in?") answered by quoting the matching line — never by writing
+ * an answer the text does not contain. Returns null when the instruction is
+ * not a question, so the usual edit dispatch takes it. Because our AI is
+ * proposal-first and deterministic locally, a quoted-line answer is the
+ * honest assistant move: instant, private, and checkable at a glance.
+ */
+export function answerQuestion(
+  instruction: string,
+  blocks: AiBlockInput[],
+  scope: AiScope,
+): LocalResult | null {
+  const text = instruction.trim();
+  if (!text) return null;
+
+  // Asked first, before the edit-verb exclusion below: “what font is this
+  // set in?” contains “set”, but it is a question, not an edit.
+  const usable0 = blocks.filter((block) => block.text.trim().length > 0);
+  if (/\b(?:font|typeface)\b/i.test(text) && /\b(?:what|which|used)\b/i.test(text)) {
+    const counts = new Map<string, number>();
+    for (const block of usable0) {
+      const face = block.font?.trim();
+      if (face) counts.set(face, (counts.get(face) ?? 0) + 1);
+    }
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (top) {
+      return { edits: [], message: `This text is mostly set in ${top[0]}.` };
+    }
+  }
+
+  if (
+    /\b(?:make|change|replace|fix|shorten|shorter|summari[sz]e|polish|proofread|reword|rewrite|turn|convert|add|remove|delete|set|update|merge|split|translate)\b/i.test(
+      text,
+    )
+  ) {
+    return null;
+  }
+  const startsQuestion =
+    /^(?:what|when|who|whom|whose|where|which|how|why)\b/i.test(text);
+  const asksToTell =
+    /^(?:can you tell me|tell me|list|show me|find|search for)\b/i.test(text);
+  if (!startsQuestion && !asksToTell && !/\?$/.test(text)) return null;
+
+  const usable = blocks.filter((block) => block.text.trim().length > 0);
+  if (usable.length === 0) return null;
+  const where = scope === "selection" ? "this selection" : "the document";
+
+  if (/how many words/i.test(text)) {
+    const total = usable.reduce(
+      (sum, block) => sum + block.text.split(/\s+/).filter(Boolean).length,
+      0,
+    );
+    return {
+      edits: [],
+      message: `That is ${total} ${total === 1 ? "word" : "words"} in ${where}.`,
+    };
+  }
+  if (/how many (?:paragraphs|blocks)\b/i.test(text)) {
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection has" : "The document has"} ${usable.length} ${usable.length === 1 ? "paragraph" : "paragraphs"}.`,
+    };
+  }
+  if (/how many lines\b/i.test(text)) {
+    const total = usable.reduce(
+      (sum, block) =>
+        sum + block.text.split("\n").filter((line) => line.trim()).length,
+      0,
+    );
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection has" : "The document has"} ${total} ${total === 1 ? "line" : "lines"} of text.`,
+    };
+  }
+  if (/how many pages\b/i.test(text) && usable.every((block) => typeof block.pageIndex === "number")) {
+    const count = new Set(usable.map((block) => block.pageIndex)).size;
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection comes from" : "The document has"} ${count} ${count === 1 ? "page" : "pages"}.`,
+    };
+  }
+
+  const keywords = wordsIn(text);
+  const numbers = (text.match(/\d[\d,.]*\d|\d/g) ?? []).map((n) =>
+    n.replace(/,/g, ""),
+  );
+  if (keywords.length === 0 && numbers.length === 0) return null;
+
+  const wantsDate = /\b(?:when|deadline|expir\w*|effective|due)\b/i.test(text);
+  const wantsAmount =
+    /\b(?:how much|how many|amount|cost|price|total|fee|salary|rate)\b/i.test(text);
+  const wantsWho = /\bwho\b/i.test(text);
+
+  type Candidate = { sentence: string; block: AiBlockInput; score: number };
+  const candidates: Candidate[] = [];
+  for (const block of usable) {
+    const sentences = splitSentences(block.text);
+    const pool = sentences.length > 0 ? sentences : [block.text.trim()];
+    for (const sentence of pool) {
+      if (sentence.split(/\s+/).filter(Boolean).length < 3) continue;
+      const lower = ` ${sentence
+        .toLowerCase()
+        .replace(/’/g, "'")
+        .replace(/[^a-z0-9\s'-]/g, " ")} `;
+      let score = 0;
+      for (const keyword of [...keywords, ...numbers]) {
+        if (lower.includes(` ${keyword} `) || lower.includes(` ${keyword}'s `)) {
+          score += keyword.length >= 6 ? 2 : 1;
+        } else if (keyword.length >= 5 && lower.includes(` ${keyword.slice(0, -2)}`)) {
+          score += 1;
+        }
+      }
+      if (score === 0) continue;
+      if (wantsDate && findDateTokens(sentence).length > 0) score += 4;
+      if (wantsAmount && /\d/.test(sentence)) score += 3;
+      if (wantsWho && properNamesIn(sentence).length > 0) score += 3;
+      candidates.push({ sentence, block, score });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  const clearWinner =
+    best !== undefined &&
+    (candidates.length === 1 || (candidates[1]?.score ?? 0) < best.score);
+  if (!best || (best.score < 3 && !(clearWinner && best.score >= 2))) {
+    return {
+      edits: [],
+      message:
+        "I couldn't find that in the text here, so I won't guess. Try naming an exact word, a name, or a number from the passage.",
+    };
+  }
+  const quote = (candidate: Candidate): string => {
+    const clipped =
+      candidate.sentence.length > 280
+        ? `${candidate.sentence.slice(0, 280).trimEnd()}…`
+        : candidate.sentence;
+    const page =
+      typeof candidate.block.pageIndex === "number"
+        ? ` (page ${candidate.block.pageIndex + 1})`
+        : "";
+    return `“${clipped}”${page}`;
+  };
+  let message = `${scope === "selection" ? "This selection says" : "The document says"}: ${quote(best)}`;
+  const second = candidates[1];
+  if (second && second.score >= best.score - 1 && second.block.id !== best.block.id) {
+    message += `\nAlso: ${quote(second)}`;
+  }
+  return { edits: [], message };
+}
+
 export function localAsk(
   instruction: string,
   blocks: AiBlockInput[],
@@ -889,6 +1279,290 @@ export function localAsk(
     if ([...perBlockStyle.values()].some((style) => style.fontSize !== undefined)) {
       styleNouns.push(bigger ? "larger type" : "smaller type");
     }
+  }
+
+  // A signature ask names its own block: the signer’s name, title, or date
+  // beside the signature label (flagged at import, and recognised here for
+  // documents saved before that flag existed). Without this, “change the
+  // signature to …” would happily rewrite the word in the label instead.
+  if (/\b(?:signature|signer|signed\s+name)\b/i.test(trimmedInstruction)) {
+    const signatureText = trimmedInstruction.replace(/[“”‘’]/g, '"');
+    const candidates = rankedSignatureCandidates(usable, scope);
+    const best = candidates[0] ?? null;
+
+    const signatureStyle = (
+      extraFont?: string,
+    ): Partial<BlockStyle> | undefined => {
+      const style: Partial<BlockStyle> = { ...(styleInstruction ?? {}) };
+      const fontMatch =
+        /(?:signature|signer)(?:'s)?\s+(?:font|typeface|style)\s+(?:to|as)?\s*"?([^"\n]+?)"?(?:\s+font)?$/i.exec(
+          signatureText,
+        ) ??
+        /(?:font|typeface)\s+(?:of|for)\s+(?:the\s+)?(?:signature|signer)\s+(?:to|as)?\s*"?([^"\n]+?)"?(?:\s+font)?$/i.exec(
+          signatureText,
+        );
+      const requestedFont =
+        extraFont ??
+        fontMatch?.[1]
+          ?.replace(/\s+(?:font|typeface)$/i, "")
+          .replace(/[.,;]+$/, "")
+          .trim();
+      if (requestedFont && !/^(?:size|weight)$/i.test(requestedFont)) {
+        const resolved = resolveFontRequest(requestedFont);
+        style.fontFamily = resolved.fontFamily;
+        style.fontName = resolved.fontName;
+      } else if (/\b(?:script|cursive|handwrit\w*)\b/i.test(signatureText)) {
+        style.fontFamily = "great-vibes";
+        style.fontName = "Great Vibes";
+      }
+      const pointMatch = /(\d+(?:\.\d+)?)\s*(?:pt|points?)\b/i.exec(signatureText);
+      if (pointMatch && /\b(?:size|font|type|pt|points?)\b/i.test(signatureText)) {
+        const size = Number(pointMatch[1]);
+        if (Number.isFinite(size)) {
+          style.fontSize = Math.min(200, Math.max(4, size));
+        }
+      } else if (
+        best &&
+        typeof best.fontSize === "number" &&
+        best.fontSize > 0
+      ) {
+        // The generic bigger/smaller reading needs a font word beside it;
+        // here the signature itself is the thing being sized.
+        const signatureBigger =
+          /\b(?:bigger|larger|increase|enlarge|grow)\b/i.test(signatureText);
+        const signatureSmaller =
+          /\b(?:smaller|decrease|reduce|shrink)\b/i.test(signatureText);
+        if (signatureBigger) style.fontSize = Math.round(best.fontSize * 1.2 * 2) / 2;
+        else if (signatureSmaller) style.fontSize = Math.round(best.fontSize * 0.85 * 2) / 2;
+        else if (atLeastMatch) {
+          const minimum = Number(atLeastMatch[1]);
+          if (Number.isFinite(minimum)) {
+            style.fontSize = Math.max(best.fontSize, minimum);
+          }
+        }
+      }
+      if (/\b(?:unbold|not\s+bold|remove\s+bold|without\s+bold)\b/i.test(signatureText)) {
+        style.bold = false;
+      } else if (
+        /\bbold\b/i.test(signatureText) &&
+        !/\b(?:tone|voice|words|phrasing)\b/i.test(signatureText)
+      ) {
+        style.bold = true;
+      }
+      if (/\b(?:unitalic|upright|not\s+italic|remove\s+italic)\b/i.test(signatureText)) {
+        style.italic = false;
+      } else if (/\bitalic\b/i.test(signatureText)) {
+        style.italic = true;
+      }
+      return Object.keys(style).length > 0 ? style : undefined;
+    };
+
+    const noSignatureBlock = (action: string): LocalResult => {
+      const labelOnly = usable.some((block) => isSignatureLabel(block.text));
+      const hasSignerText = candidates.some(
+        (block) => !isSignatureLabel(block.text),
+      );
+      return {
+        edits: [],
+        message:
+          labelOnly && !hasSignerText
+            ? "I found the signature label, but no signer name or signature text to change. Select the signer’s name or signature line, or ask for the whole document."
+            : `I couldn’t find a signature block to ${action} in that scope. Select the signature or signer name, or switch to the whole document.`,
+      };
+    };
+
+    if (
+      /\b(?:remove|delete|clear|erase|drop)\s+(?:the\s+)?signature\b/i.test(
+        signatureText,
+      )
+    ) {
+      const plural = /\bsignatures\b/i.test(signatureText);
+      const targets = plural
+        ? candidates.filter((block) => !isSignatureLabel(block.text))
+        : [best ?? candidates.find((block) => !isSignatureLabel(block.text))].filter(
+            (block): block is AiBlockInput =>
+              Boolean(block) && !isSignatureLabel(block!.text),
+          );
+      if (targets.length === 0) return noSignatureBlock("remove");
+      return {
+        edits: targets.map((block) => ({ blockId: block.id, text: "" })),
+        message: `Removed the signature from ${countLabel(targets.length)}.`,
+      };
+    }
+
+    const quotedSignature = parseQuoted(signatureText);
+    if (quotedSignature.replace) {
+      const from = quotedSignature.replace.from.toLowerCase();
+      const pool = [
+        ...candidates.filter((block) =>
+          block.text.toLowerCase().includes(from),
+        ),
+        ...candidates,
+      ].filter((block, index, all) => all.indexOf(block) === index);
+      const edits = applyReplacement(pool, {
+        kind: "replace",
+        ...quotedSignature.replace,
+      });
+      if (edits.length > 0) {
+        return {
+          edits,
+          message: `Replaced “${quotedSignature.replace.from}” with “${quotedSignature.replace.to}” in the signature in ${countLabel(edits.length)}.`,
+        };
+      }
+    }
+    if (quotedSignature.remove) {
+      const phrase = quotedSignature.remove.toLowerCase();
+      const pool = candidates.filter((block) =>
+        block.text.toLowerCase().includes(phrase),
+      );
+      const edits = applyReplacement(pool, {
+        kind: "remove",
+        phrase: quotedSignature.remove,
+      });
+      if (edits.length > 0) {
+        return {
+          edits,
+          message: `Removed “${quotedSignature.remove}” from the signature in ${countLabel(edits.length)}.`,
+        };
+      }
+    }
+
+    const titleMatch =
+      /\b(?:change|set|replace|update|rename)\s+(?:the\s+)?(?:signer\s+title|signature\s+title|title\s+(?:under|below|on)\s+(?:the\s+)?signature)\s*(?:to|with|as|:)\s*(.+)$/i.exec(
+        signatureText,
+      );
+    if (titleMatch) {
+      const value = cleanSignatureValue(titleMatch[1]);
+      if (!value) return { edits: [], message: "Tell me the new signer title." };
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "title") !== block.text,
+      );
+      if (!target) return noSignatureBlock("retitle");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "title"),
+      };
+      const style = signatureStyle();
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signer title to “${value}”.`,
+      };
+    }
+
+    const dateMatch =
+      /\b(?:change|set|replace|update)\s+(?:the\s+)?(?:signature\s+date|date\s+(?:under|below|on)\s+(?:the\s+)?signature)\s*(?:to|with|as|:)\s*(.+)$/i.exec(
+        signatureText,
+      );
+    if (dateMatch) {
+      const value = cleanSignatureValue(dateMatch[1]);
+      if (!value) return { edits: [], message: "Tell me the new signature date." };
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "date") !== block.text,
+      );
+      if (!target) return noSignatureBlock("change");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "date"),
+      };
+      const style = signatureStyle();
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signature date to “${value}”.`,
+      };
+    }
+
+    const namePatterns: RegExp[] = [
+      /(?:change|set|replace|rename|update)\s+(?:the\s+)?(?:signature\s+name|signer\s+name|signed\s+name|signature|signer)\s*(?:to|with|as|:)\s*(.+)$/i,
+      /(?:replace|change)\s+(?:the\s+)?name\s+(?:on|under|below)\s+(?:the\s+)?(?:signature|signer)\s*(?:to|with|as|:)?\s*(.+)$/i,
+      /^signature\s*[:\-]\s*(.+)$/i,
+      /\bsign\s+(?:it\s+)?as\s+(.+)$/i,
+    ];
+    let rawName: string | undefined;
+    for (const pattern of namePatterns) {
+      const match = pattern.exec(signatureText);
+      if (match?.[1]) {
+        rawName = match[1];
+        break;
+      }
+    }
+    if (rawName !== undefined) {
+      let extraFont: string | undefined;
+      const inFont = /^(.+?)\s+in\s+(.+?)\s+font$/i.exec(rawName.trim());
+      if (inFont) {
+        rawName = inFont[1];
+        extraFont = inFont[2];
+      }
+      const value = cleanSignatureValue(rawName);
+      if (!value) {
+        return { edits: [], message: "Tell me the new signature name." };
+      }
+      const target = candidates.find(
+        (block) => replaceSignatureSegment(block.text, value, "name") !== block.text,
+      );
+      if (!target) return noSignatureBlock("change");
+      const edit: AiEdit = {
+        blockId: target.id,
+        text: replaceSignatureSegment(target.text, value, "name"),
+      };
+      const style = signatureStyle(extraFont);
+      if (style) edit.style = style;
+      return {
+        edits: [edit],
+        message: `Changed the signature to “${value}”.`,
+      };
+    }
+
+    const styleCue =
+      /\b(?:font|typeface|script|cursive|handwrit\w*|bold|italic|bigger|smaller|larger|enlarge|shrink|cent(?:er|re)|left|right|align\w*|colou?r|size)\b|\d+(?:\.\d+)?\s*(?:pt|points?)\b/i.test(
+        signatureText,
+      );
+    if (styleCue) {
+      if (!best) return noSignatureBlock("restyle");
+      const style = signatureStyle();
+      if (!style) return noSignatureBlock("restyle");
+      return {
+        edits: [{ blockId: best.id, style }],
+        message: "Applied the requested styling to the signature.",
+      };
+    }
+
+    if (
+      best &&
+      /\b(?:polish|grammar|proofread|fix|correct|clean\s*up|tidy|formal|friendly|simplif\w*|shorten|shorter|concise|confident)\b/i.test(
+        signatureText,
+      )
+    ) {
+      let next = best.text;
+      if (/\bform(?:al|ally)\b/i.test(signatureText)) next = formalText(next);
+      else if (/\bfriendly|warm\w*|casual\b/i.test(signatureText)) next = friendlyText(next);
+      else if (/\bsimplif\w*|plain\s+(?:english|language)\b/i.test(signatureText)) {
+        next = simplifyText(next);
+      } else if (/\bconfident|assertive|direct\b/i.test(signatureText)) {
+        next = confidentText(next);
+      }
+      if (/\b(?:shorten|shorter|concise|cut)\b/i.test(signatureText)) {
+        next = tightenText(next, scope === "selection" ? 0.6 : 0.68, preserve);
+      }
+      next = polishText(next);
+      if (next !== best.text) {
+        return {
+          edits: [{ blockId: best.id, text: next }],
+          message: `Updated the signature in ${countLabel(1)}.`,
+        };
+      }
+      return {
+        edits: [],
+        message: `The signature “${signatureLineValue(best.text)}” already matches that request, so nothing changed.`,
+      };
+    }
+
+    return {
+      edits: [],
+      message:
+        "Tell me how to change the signature — for example, “change the signature to a new name”, “make the signature cursive”, or “remove the signature”.",
+    };
   }
 
   const hasAnyStyle =
@@ -1145,16 +1819,39 @@ export function localAsk(
     };
   }
 
+  // Reading-error repair: text read from a picture, checked for digits and
+  // letters swapped by the reader. Runs locally, so a scanned file gets the
+  // same check with or without a connected model.
+  if (READING_CUE.test(trimmedInstruction)) {
+    const found = collectEdits(usable, (block) => {
+      const next = fixReadingText(block.text);
+      return next !== block.text ? next : null;
+    });
+    const edits = styleInstruction
+      ? found.map((edit) => ({
+          ...edit,
+          style: { ...(edit.style ?? {}), ...styleInstruction },
+        }))
+      : found;
+    return {
+      edits,
+      message:
+        edits.length > 0
+          ? `I found likely reading errors in ${countLabel(edits.length)} — tick the highlighted changes you agree with before applying any of them.`
+          : "I checked this reading for likely misreadings (digits read as letters and the like) and found none I could safely propose, so nothing changed.",
+    };
+  }
+
   if (/\btranslate\b|\btranslation\b/i.test(trimmedInstruction)) {
     if (hasAnyStyle) {
       return styleOnlyResult(
-        "Translation itself needs a language model; connect one on the server and ask again.",
+        "Translation itself needs AI drafting; connect an AI key on the server and ask again.",
       );
     }
     return {
       edits: [],
       message:
-        "Translation needs a language model. Connect an AI provider key on the server and ask again — until then I can polish, shorten, simplify, and restructure the text here.",
+        "Translation needs AI drafting. Connect an AI key on the server and ask again — until then I can polish, shorten, simplify, and restructure the text here.",
     };
   }
 
@@ -1215,13 +1912,13 @@ export function localAsk(
   if (wants.expand && !wants.concise && !wants.formal && !wants.friendly) {
     if (hasAnyStyle) {
       return styleOnlyResult(
-        "Adding new detail needs a language model; connect one on the server and ask again.",
+        "Adding new detail needs AI drafting; connect an AI key on the server and ask again.",
       );
     }
     return {
       edits: [],
       message:
-        "Adding new detail needs a language model. Connect an AI provider key and ask again, or use Shorten, Simplify, or Polish here in local mode.",
+        "Adding new detail needs AI drafting. Connect an AI key and ask again, or use Shorten, Simplify, or Polish here in local mode.",
     };
   }
 
@@ -1247,7 +1944,7 @@ export function localAsk(
     return {
       edits: [],
       message:
-        "I can handle that in local mode when it maps to a clear edit. Try: “make it concise and formal”, “keep every number, just fix grammar”, “turn this into a numbered list”, “join the bullets into a paragraph”, “change the font to Georgia”, “make the font bigger”, “centre it”, “replace Friday with Monday”, or “change the title to …”. For freeform rewrites and translation, connect an AI provider key on the server.",
+        "I can handle that in local mode when it maps to a clear edit. Try: “make it concise and formal”, “keep every number, just fix grammar”, “turn this into a numbered list”, “join the bullets into a paragraph”, “change the font to Georgia”, “make the font bigger”, “centre it”, “replace Friday with Monday”, or “change the title to …”. For freeform rewrites and translation, connect an AI key on the server.",
     };
   }
 

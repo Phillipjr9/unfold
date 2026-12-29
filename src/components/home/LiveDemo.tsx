@@ -6,7 +6,6 @@ import {
   type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import { AiAvatar } from "@/components/AiAvatar";
 import { Icon } from "@/components/Icon";
@@ -25,13 +24,12 @@ type Version = { id: number; label: string; text: string; style: DemoStyle };
 const ORIGINAL: Version = {
   id: 0,
   label: "Original",
-  text: "We think the new onboarding is able to ship on Friday. It's important to note that we've all been really looking forward to this one for quite a while now. Due to the fact that real feedback beats private polish, we would like to release it to approximately 240 teams so they recieve it prior to October.",
+  text: "We think this draft is ready to share. It's important to note that we've spent a lot of time making the wording clear and concise. due to the fact that first impressions matter, we would like to send it to everyone on the team prior to Friday.",
   style: {},
 };
 
 const ACTIONS = [
   ...QUICK_ACTIONS,
-  { label: "Move to Monday", instruction: "Replace “Friday” with “Monday”" },
   { label: "Set in Georgia", instruction: "Use Georgia font" },
 ];
 
@@ -85,22 +83,6 @@ function stepsFor(before: Version, after: Version): Array<[string, string]> {
       ? ["Left the words alone", "Only the style changed"]
       : [after.text.startsWith("•") ? "Made a bullet list" : "Rewrote it in place", length],
   ];
-}
-
-/** Underline the planted typo so it reads as part of the demo. */
-function withSpellcheck(value: string): ReactNode {
-  return value.split(/(recieve)/).map((piece, index) =>
-    piece === "recieve" ? (
-      <span
-        key={index}
-        className="underline decoration-flame/80 decoration-wavy decoration-1 underline-offset-4"
-      >
-        {piece}
-      </span>
-    ) : (
-      piece
-    ),
-  );
 }
 
 export function LiveDemo() {
@@ -158,7 +140,7 @@ export function LiveDemo() {
         text:
           edit || result.message.startsWith("No changes")
             ? "The paragraph already looks like that."
-            : "This demo runs a small built-in engine that can’t do that one. Try a button below, or open your own file.",
+            : "This demo can’t do that one. Try a button below, or open your own file.",
         quiet: false,
       });
     }
@@ -229,7 +211,7 @@ export function LiveDemo() {
             <span className="h-2.5 w-2.5 rounded-full bg-sage" />
           </span>
           <span className="truncate font-mono text-[11px] text-paper/60">
-            northwind-q3-brief.pdf
+            your-document.pdf
           </span>
         </div>
         <div className="flex items-center gap-0.5">
@@ -294,18 +276,18 @@ export function LiveDemo() {
             style={{ fontFamily: '"Times New Roman", Times, serif' }}
           >
             <div className="flex justify-between gap-3 font-sans text-[8.5px] font-semibold uppercase tracking-[0.16em] text-soft">
-              <span>Northwind Studio / Internal note</span>
-              <span>1 / 2</span>
+              <span>Live example</span>
+              <span>Try an edit</span>
             </div>
             <p className="mt-5 text-[26px] font-bold leading-[1.08] sm:text-[31px]">
-              A calmer way to ship
-              <span className="block text-flame">the Atlas update</span>
+              Edit the words,
+              <span className="block text-flame">keep the page</span>
             </p>
             <p className="mt-3 font-sans text-[11px] leading-[1.6] text-ink/60">
-              A short brief on what changes, what stays the same, and what we
-              need from each other before launch.
+              A short paragraph you can polish, shorten, or rewrite right
+              here — no file needed.
             </p>
-            <p className="mt-6 text-[15px] font-bold">Where we are</p>
+            <p className="mt-6 text-[15px] font-bold">The paragraph</p>
 
             <div
               ref={selectionRef}
@@ -346,7 +328,7 @@ export function LiveDemo() {
                   ) : showChanges && pending ? (
                     diffWords(previous.text, current.text).map((part, i) => {
                       if (part.type === "same") {
-                        return <span key={i}>{withSpellcheck(part.value)}</span>;
+                        return <span key={i}>{part.value}</span>;
                       }
                       if (part.type === "removed") {
                         return (
@@ -361,14 +343,14 @@ export function LiveDemo() {
                       return (
                         <ins key={i} className="no-underline">
                           <span className="hp-added">
-                            {withSpellcheck(part.value.trimEnd())}
+                            {part.value.trimEnd()}
                           </span>
                           {part.value.slice(part.value.trimEnd().length)}
                         </ins>
                       );
                     })
                   ) : (
-                    withSpellcheck(current.text)
+                    current.text
                   )}
                 </p>
               ) : (
@@ -392,15 +374,14 @@ export function LiveDemo() {
 
             {/* Left out on stacked layouts to keep the buttons close. */}
             <div className="hidden lg:block">
-              <p className="mt-6 text-[15px] font-bold">What changes now</p>
+              <p className="mt-6 text-[15px] font-bold">How it works</p>
               <ul className="mt-2 space-y-1.5 text-[12.5px] leading-[1.55] text-ink/55">
                 <li>
-                  • New accounts will start with a guided three-step setup
-                  instead of an empty dashboard.
+                  • Ask for a polish, a shorter version, or a new font.
                 </li>
                 <li>
-                  • The weekly summary will arrive on Monday morning, using the
-                  same plain layout as this note.
+                  • Type directly on the paragraph, then keep or reject the
+                  change.
                 </li>
               </ul>
             </div>

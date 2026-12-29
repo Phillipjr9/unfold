@@ -31,6 +31,7 @@ export const textBlockSchema = blockStyleSchema.extend({
   edited: z.boolean(),
   original: blockStyleSchema.nullable(),
   ocr: z.boolean().optional(),
+  signature: z.boolean().optional(),
   printed: z.array(z.object({ text: z.string().max(20000), x: z.number().min(-2000).max(20000), baseline: z.number().min(-2000).max(20000), width: z.number().min(0).max(20000) }).passthrough()).max(2000).optional(),
   autoSize: z.number().min(4).max(300).optional(),
   angle: z.number().min(-15).max(15).optional(),
@@ -134,6 +135,7 @@ export const askRequestSchema = z.object({
               italic: z.boolean().optional(),
               color: rgbColor.optional(),
               align: z.enum(["left", "center", "right"]).optional(),
+              signature: z.boolean().optional(),
             }),
           )
           .max(500),

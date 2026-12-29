@@ -1,7 +1,6 @@
 import type { Viewport } from "next";
 import Link from "next/link";
 import { CommandBar } from "@/components/home/CommandBar";
-import { CompareSlider } from "@/components/home/CompareSlider";
 import { Icon } from "@/components/Icon";
 import { displayFont, monoFont, uiFont } from "@/components/home/fonts";
 import { LiveDemo } from "@/components/home/LiveDemo";
@@ -31,6 +30,13 @@ const DIFFERENCES = [
   ["Takes instruction.", "“Tighten this paragraph.” “Make it more formal.” It happens in place."],
   ["Remembers the thread.", "Undo, snapshots, and version history are built into the workspace."],
 ];
+
+const TRUST = [
+  ["sparkles.webp", "Only the words go to AI", "Drafting receives the text in scope — never the raw file."],
+  ["folder.webp", "Your browser does the work", "Tools process files on your device, not on a server queue."],
+  ["history.webp", "Nothing is lost quietly", "Undo, snapshots and version history keep every pass recoverable."],
+  ["files.webp", "No account needed", "Open a file and work. There is nothing to sign up for."],
+] as const;
 
 /** Wraps one headline word so it rises into place on load. */
 function Rise({ delay, children }: { delay: number; children: string }) {
@@ -135,11 +141,8 @@ export default function HomePage() {
                 treats the page as the workspace.
               </SectionHeading>
 
-              <div className="mt-14 grid items-center gap-10 lg:grid-cols-[1.25fr_0.75fr] lg:gap-16">
-                <div className="hp-reveal">
-                  <CompareSlider />
-                </div>
-                <ul className="space-y-8">
+              <div className="mt-14">
+                <ul className="grid gap-8 sm:grid-cols-2 sm:gap-x-10">
                   {DIFFERENCES.map(([name, text]) => (
                     <li key={name} className="hp-reveal flex gap-4">
                       <Icon name="check.webp" size={28} className="mt-0.5" />
@@ -190,6 +193,25 @@ export default function HomePage() {
                 Open the tools page
                 <Icon name="arrow-out.webp" size={18} className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
               </Link>
+              <div className="mt-7 flex flex-wrap items-center gap-2">
+                <span className="text-sm text-paper/55">Popular jobs:</span>
+                {[
+                  ["Fill out a PDF form", "/fill-pdf-form"],
+                  ["Create a fillable form", "/create-fillable-form"],
+                  ["Sign a PDF", "/sign-pdf"],
+                  ["Edit a scanned PDF", "/edit-scanned-pdf"],
+                  ["PDF to Word", "/pdf-to-word"],
+                  ["Compress a PDF", "/compress-pdf"],
+                ].map(([label, href]) => (
+                  <Link
+                    key={href}
+                    href={href}
+                    className="rounded-full border border-white/15 bg-white/[0.04] px-3 py-1.5 text-[13px] text-paper/80 transition-colors hover:border-butter hover:text-butter"
+                  >
+                    {label}
+                  </Link>
+                ))}
+              </div>
             </div>
           </section>
 
@@ -201,6 +223,76 @@ export default function HomePage() {
                 title={<>From flat file to finished thought in <em className="hp-gradient">three</em> moves.</>}
               />
               <HowItWorks />
+            </div>
+          </section>
+
+          {/* Pricing */}
+          <section id="pricing" className="scroll-mt-20 border-t border-white/10">
+            <div className="mx-auto max-w-7xl px-5 py-24 sm:px-8 sm:py-32">
+              <SectionHeading
+                eyebrow="Pricing"
+                title={<>Free in your browser. <em className="hp-gradient">Really.</em></>}
+              >
+                Fillable forms, snapshots, undo and every tool on this page are
+                included — the features other PDF sites keep behind a
+                subscription. No account, no card, nothing to install.
+              </SectionHeading>
+
+              <div className="mt-14 grid gap-4 lg:grid-cols-2">
+                <article className="hp-reveal rounded-[28px] border border-butter/40 bg-night-2 p-6 sm:p-8">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="font-mono text-[10.5px] uppercase tracking-[0.22em] text-paper/55">DocUnfold</p>
+                    <span className="rounded-full bg-butter px-3 py-1 text-xs font-semibold text-ink">Free</span>
+                  </div>
+                  <p className="mt-5 flex items-baseline gap-3">
+                    <span className="hp-display text-[3.4rem] leading-none text-paper">$0</span>
+                    <span className="text-sm text-paper/60">forever, in your browser</span>
+                  </p>
+                  <ul className="mt-6 space-y-3 text-[14.5px] leading-[1.65] text-paper/70">
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />{TOOLS.length} tools — merge, split, convert, sign, compress and more</li>
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Workspace editor with 60 steps of undo and snapshots</li>
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Create, fill and bulk-fill PDF forms — with reusable templates</li>
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Included AI tools — polish, tone, shorten, replace</li>
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Your files are processed in your browser, where the tool allows</li>
+                  </ul>
+                  <Link
+                    href="/workspace"
+                    className="group mt-8 inline-flex h-11 items-center gap-2 rounded-full bg-butter px-5 text-sm font-semibold text-ink transition-[filter] hover:brightness-110"
+                  >
+                    Open the workspace
+                    <Icon name="arrow-out.webp" size={16} className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+                  </Link>
+                </article>
+
+                <article className="hp-reveal rounded-[28px] border border-white/10 bg-white/[0.02] p-6 sm:p-8">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="font-mono text-[10.5px] uppercase tracking-[0.22em] text-paper/55">On the roadmap</p>
+                    <span className="rounded-full border border-white/20 px-3 py-1 text-xs font-medium text-paper/75">In development</span>
+                  </div>
+                  <p className="mt-5 flex items-baseline gap-3">
+                    <span className="hp-display text-[3.4rem] leading-none text-paper">Next</span>
+                    <span className="text-sm text-paper/60">for teams that send paperwork out</span>
+                  </p>
+                  <ul className="mt-6 space-y-3 text-[14.5px] leading-[1.65] text-paper/70">
+                    <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Send a document for signature — recipients, signing order and an audit trail</li>
+                    <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Hosted form links that collect answers into a spreadsheet</li>
+                    <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Cloud sync across your devices, with an optional account</li>
+                  </ul>
+                  <p className="mt-8 text-sm leading-6 text-paper/55">
+                    When these land, the editor will say so. Everything that exists today is free above.
+                  </p>
+                </article>
+              </div>
+
+              <ul className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {TRUST.map(([icon, name, text]) => (
+                  <li key={name} className="hp-reveal rounded-[28px] border border-white/10 bg-night-2 p-6">
+                    <Icon name={icon} size={26} className="text-butter" />
+                    <h3 className="mt-4 text-[15px] font-semibold tracking-tight text-paper">{name}</h3>
+                    <p className="mt-1.5 text-[13.5px] leading-[1.65] text-paper/60">{text}</p>
+                  </li>
+                ))}
+              </ul>
             </div>
           </section>
 

@@ -20,7 +20,7 @@ import {
   type AiConstraints,
 } from "./constraints";
 import { stripDates } from "./dates";
-import { localAsk } from "./local";
+import { answerQuestion, localAsk } from "./local";
 import { callModel, getProvider, type ModelProvider } from "./provider";
 
 const MODEL_MAX_BATCHES = 8;
@@ -72,6 +72,7 @@ Rules:
 - Keep one voice throughout: match the tone, terminology, and formatting of the supplied blocks (and the voice reference, when given) consistently, using the same term for the same thing in every block.
 - "font" says what each block is set in. Leave fonts alone unless the instruction asks for a change. To match another block, put that block's family name in style.fontName.
 - Some documents are pictures read by text recognition, so a word may be misread. Correct obvious misreadings inside blocks you are changing anyway.
+- A block flagged "signature": true sits in a signature area: its label, the signer's printed name, and the short title, company, or date lines with it. When the instruction talks about the signature or the signer, edit that block (the name, title, or date it asks about) and leave the label alone unless asked. A flagged block whose text is the signer's name is the signature to replace when asked to change it. Never invent a handwritten signature or an attestation that was not supplied.
 - Match the language of the original unless asked to translate.
 - Turn line breaks into spaces inside a paragraph. Bullet lists use "• " at the start of each line; numbered lists use "1. ", "2. ", and so on.
 - Never return empty text unless the instruction asks to delete or clear that text.
@@ -234,6 +235,7 @@ async function askModelForBatch(
       italic: block.italic,
       color: block.color,
       align: block.align,
+      ...(block.signature ? { signature: true } : {}),
     })),
   });
 
@@ -326,6 +328,47 @@ function mergeEdits(edits: AiEdit[]): AiEdit[] {
   );
 }
 
+const READING_FIX_CUE = /\b(?:misread\w*|reading errors?|ocr|text recognition)\b/i;
+
+/**
+ * “Keep every number exactly as it is” is a promise, whichever engine made
+ * the edit: a text change that would drop one of those numbers loses its
+ * text (styling may still apply). Repairing misread digits is exempt —
+ * there, changing the digits back is the whole point of the ask.
+ */
+function guardKeptNumbers(
+  edits: AiEdit[],
+  blocks: AiBlockInput[],
+  instruction: string,
+): { edits: AiEdit[]; dropped: number } {
+  if (
+    !parseAiConstraints(instruction).preserveNumbers ||
+    READING_FIX_CUE.test(instruction)
+  ) {
+    return { edits, dropped: 0 };
+  }
+  const originals = new Map(blocks.map((block) => [block.id, block.text] as const));
+  let dropped = 0;
+  const guarded: AiEdit[] = [];
+  for (const edit of edits) {
+    if (edit.text === undefined) {
+      guarded.push(edit);
+      continue;
+    }
+    const original = originals.get(edit.blockId);
+    if (
+      original !== undefined &&
+      missingNumbers(stripDates(original), stripDates(edit.text)).length > 0
+    ) {
+      dropped += 1;
+      if (edit.style) guarded.push({ blockId: edit.blockId, style: edit.style });
+      continue;
+    }
+    guarded.push(edit);
+  }
+  return { edits: guarded, dropped };
+}
+
 /**
  * Turn a natural-language instruction into block edits. A connected model is
  * used when available; otherwise (and whenever a call fails) the local engine
@@ -346,17 +389,37 @@ export async function askDocUnfold(input: {
     return {
       edits: [],
       message: "There is no editable text in that selection.",
-      engine: "local",
-      engineLabel: "Local engine",
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
     };
   }
 
-  const builtIn = (fallbackReason: string | null): AskResponse => ({
-    ...localAsk(instruction, blocks, scope),
-    engine: "local",
-    engineLabel: "Local engine",
-    fallbackReason,
-  });
+  // A plain question about the document is answered by quoting the matching
+  // line — instant and checkable, whichever engine would otherwise run.
+  const answer = answerQuestion(instruction, blocks, scope);
+  if (answer) {
+    return {
+      ...answer,
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
+      fallbackReason: null,
+    };
+  }
+
+  const builtIn = (fallbackReason: string | null): AskResponse => {
+    const local = localAsk(instruction, blocks, scope);
+    const { edits, dropped } = guardKeptNumbers(local.edits, blocks, instruction);
+    return {
+      edits,
+      message:
+        dropped > 0 && edits.length === 0
+          ? "Nothing changed — that edit would have altered numbers you asked to keep exactly as they are."
+          : local.message,
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
+      fallbackReason,
+    };
+  };
 
   const provider = getProvider();
   if (!provider) return builtIn(null);
@@ -373,7 +436,7 @@ export async function askDocUnfold(input: {
   const modelBatches = batches.slice(0, MODEL_MAX_BATCHES);
   if (input.mayCallModel && !input.mayCallModel(modelBatches.length)) {
     return builtIn(
-      "The AI model has had a lot of requests, so the built-in engine handled this one. Try again in a few minutes.",
+      "AI drafting is busy right now, so the included tools handled this one. Try again in a few minutes.",
     );
   }
   const overflowBlocks = batches
@@ -414,12 +477,17 @@ export async function askDocUnfold(input: {
 
   if (succeeded === 0) {
     const local = localAsk(instruction, blocks, scope);
+    const { edits, dropped } = guardKeptNumbers(local.edits, blocks, instruction);
     return {
-      ...local,
-      engine: "local",
-      engineLabel: "Local engine",
+      edits,
+      message:
+        dropped > 0 && edits.length === 0
+          ? "Nothing changed — that edit would have altered numbers you asked to keep exactly as they are."
+          : local.message,
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
       fallbackReason:
-        "The connected model didn’t return usable edits, so the built-in engine handled this request.",
+        "AI drafting didn’t return usable edits for that, so the included tools handled it instead.",
     };
   }
 
@@ -428,8 +496,9 @@ export async function askDocUnfold(input: {
   // with the built-in engine, which checks the same constraints itself.
   if (rejectedBlocks.length > 0) {
     const local = localAsk(instruction, rejectedBlocks, scope);
-    if (local.edits.length > 0) {
-      allEdits.push(...local.edits);
+    const { edits } = guardKeptNumbers(local.edits, rejectedBlocks, instruction);
+    if (edits.length > 0) {
+      allEdits.push(...edits);
       usedLocal = true;
       summaries.push("");
     }
@@ -437,8 +506,9 @@ export async function askDocUnfold(input: {
   const fallbackBlocks = [...failedBatches.flat(), ...overflowBlocks];
   if (fallbackBlocks.length > 0) {
     const local = localAsk(instruction, fallbackBlocks, scope);
-    if (local.edits.length > 0) {
-      allEdits.push(...local.edits);
+    const { edits } = guardKeptNumbers(local.edits, fallbackBlocks, instruction);
+    if (edits.length > 0) {
+      allEdits.push(...edits);
       usedLocal = true;
       summaries.push("");
     }
@@ -459,28 +529,28 @@ export async function askDocUnfold(input: {
   const notes: string[] = [];
   if (rejectedBlocks.length > 0) {
     notes.push(
-      `${countLabel(rejectedBlocks.length)} were set aside because the model’s wording didn’t honour your constraints (such as keeping numbers unchanged)${
+      `${countLabel(rejectedBlocks.length)} were set aside because the AI’s wording didn’t honour your constraints (such as keeping numbers unchanged)${
         usedLocal
-          ? " and were retried with the built-in engine"
+          ? " and were retried with the included tools"
           : " and left as they were"
       }.`,
     );
   } else if (usedLocal || failedBatches.length > 0) {
     notes.push(
-      "Some sections were handled by the built-in engine because the connected model didn’t return usable edits for them.",
+      "Some sections were handled by the included tools because AI drafting didn’t return usable edits for them.",
     );
   }
   if (overflowBlocks.length > 0) {
     notes.push(
-      "This is a very long file, so the tail was edited by the built-in engine. For a consistent voice on long documents, edit one section at a time.",
+      "This is a very long file, so the tail was edited separately. For a consistent voice on long documents, edit one section at a time.",
     );
   }
 
   return {
     edits,
     message: notes.length > 0 ? `${message} ${notes.join(" ")}` : message,
-    engine: provider.kind,
-    engineLabel: provider.engineLabel,
+    engine: "ai",
+    engineLabel: "DocUnfold AI",
     fallbackReason: notes.length > 0 ? notes.join(" ") : null,
   };
 }

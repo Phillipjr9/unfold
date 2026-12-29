@@ -858,14 +858,24 @@ export function layoutChanged(
 function roomToStand(block: TextBlock, page: PageState, text: string, measure: (value: string) => number): boolean {
   const printed = block.lines ?? [];
   if (!printed.length) return false;
-  const longest = Math.max(0, ...text.split(/\s+/).map(measure));
   const words = printed.flatMap((line) => line.words ?? []);
+  // A word that was printed is measured by the room it was printed in, not
+  // by a look-alike face's advances: the matched face is often wider than
+  // condensed print, and judging by it alone sends words that stand fine
+  // where they were printed off to be set afresh in the wrong place.
+  const printedWidths = new Map(words.map((word) => [word.text, word.width] as const));
+  const widthOf = (value: string) =>
+    value
+      .split(/(\s+)/)
+      .map((part) => (/^\s+$/.test(part) ? measure(part) : (printedWidths.get(part) ?? measure(part))))
+      .reduce((sum, part) => sum + part, 0);
+  const longest = Math.max(0, ...text.split(/\s+/).map((word) => printedWidths.get(word) ?? measure(word)));
   const left = words.length ? Math.min(...words.map((word) => word.x)) : block.x;
   const right = words.length ? Math.max(...words.map((word) => word.x + word.width)) : block.x + block.width;
   const alone = standsAlone(block);
   if (longest > (alone ? keptRoom(block, page).width : right - left + block.fontSize * 0.35) * 1.02) return false;
   const pitch = printed.length > 1 ? (printed[printed.length - 1].baseline - printed[0].baseline) / (printed.length - 1) : block.fontSize * block.lineHeight;
-  const lines = text.split("\n").reduce((sum, paragraph) => sum + Math.max(1, wrapText(paragraph, right - left + block.fontSize * 0.35, measure).length), 0);
+  const lines = text.split("\n").reduce((sum, paragraph) => sum + Math.max(1, wrapText(paragraph, right - left + block.fontSize * 0.35, widthOf).length), 0);
   // A line of its own may take one more line under it, where nothing is printed there.
   if (alone && lines > printed.length + 1) return false;
   if (alone && lines > printed.length) {

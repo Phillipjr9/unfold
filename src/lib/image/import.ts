@@ -6,6 +6,7 @@
  */
 import type { Worker } from "tesseract.js";
 import { settleColumns } from "@/lib/fonts/layout";
+import { markSignatureBlocks } from "@/lib/signature";
 import { clamp, newId } from "@/lib/format";
 import {
   canJoinParagraph,
@@ -482,7 +483,9 @@ function alignmentOf(own: ReadLine[], others: ReadLine[], pixels: Pixels): Block
   if (column && votes.left === 0 && box.x0 > pixels.width * 0.45) return "right";
   const most = Math.max(votes.left, votes.center, votes.right);
   if (most > 0) return votes.left === most ? "left" : votes.center === most ? "center" : "right";
-  if (balanced) return "center";
+  // Balanced clearances alone say nothing about alignment: a line on a
+  // card with pictures either side of it is as likely left-set as centred,
+  // and left keeps its words on the edge they were printed at.
   return after < before * 0.5 && after < height * 2 ? "right" : "left";
 }
 
@@ -545,6 +548,33 @@ export async function readPicture(
       ({ lines: found, leaders } = await recognizeLines(worker, level.image));
       if (found.length === 0) return [];
       surest(found, before, level.onto);
+      // Lines the levelled reading lost are mapped back and kept: a worse
+      // angle can lose a whole line to segmentation, and losing printed
+      // words to a second opinion is worse than keeping the first reading.
+      const mapped = (box: OcrBox): OcrBox => {
+        const corners = [
+          [box.x0, box.y0],
+          [box.x1, box.y0],
+          [box.x0, box.y1],
+          [box.x1, box.y1],
+        ].map(([x, y]) => level.onto(x, y));
+        return {
+          x0: Math.min(...corners.map(([x]) => x)),
+          x1: Math.max(...corners.map(([x]) => x)),
+          y0: Math.min(...corners.map(([, y]) => y)),
+          y1: Math.max(...corners.map(([, y]) => y)),
+        };
+      };
+      for (const line of before) {
+        const box = mapped(line.box);
+        const overlaps = found.some(
+          (other) => other.box.x0 < box.x1 && box.x0 < other.box.x1 && other.box.y0 < box.y1 && box.y0 < other.box.y1,
+        );
+        if (overlaps) continue;
+        const carried = { ...line, slope: 0, box, words: line.words.map((word) => ({ ...word, box: mapped(word.box) })) };
+        const at = found.findIndex((other) => other.box.y0 > box.y0);
+        found.splice(at < 0 ? found.length : at, 0, carried);
+      }
     }
   }
   const context = level.image.getContext("2d", { willReadFrequently: true })!;
@@ -931,6 +961,7 @@ export async function analyzeImage(
       blocks: blocks.slice(0, 400),
     };
     settleColumns(page);
+    markSignatureBlocks([page]);
     return { pages: [page], images: { 0: image } };
   } finally {
     bitmap.close();

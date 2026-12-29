@@ -9,6 +9,7 @@ const LINKS = [
   { href: "#demo", label: "Live demo" },
   { href: "#why", label: "Why DocUnfold" },
   { href: "/tools", label: "Tools" },
+  { href: "#pricing", label: "Pricing" },
   { href: "#faq", label: "FAQ" },
 ];
 

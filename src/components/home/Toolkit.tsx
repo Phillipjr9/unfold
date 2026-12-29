@@ -142,7 +142,7 @@ export function Toolkit() {
       <article
         className={`${card} border-flame-2/40 bg-gradient-to-br from-flame/25 via-night-2 to-night-2 [--spot:rgb(241_216_121/0.16)] lg:col-span-2`}
       >
-        <h3 className={title}>Bring a model, or don’t.</h3>
+        <h3 className={title}>Bring your own AI, or don’t.</h3>
         <p className={`${body} text-paper/70`}>
           Tone, tightening, plain language, bullets and find-and-replace work
           with no key. Add one on the server for freeform rewrites and
@@ -150,19 +150,14 @@ export function Toolkit() {
         </p>
         <ul className="mt-auto flex flex-wrap gap-1.5 pt-7">
           <li className="rounded-full bg-butter px-3 py-1.5 text-xs font-semibold text-ink">
-            Built-in engine
+            No key needed
           </li>
-          {["OpenAI", "Anthropic", "Gemini", "Groq", "OpenRouter"].map((provider) => (
-            <li
-              key={provider}
-              className="rounded-full border border-white/15 px-3 py-1.5 text-xs text-paper/75"
-            >
-              {provider}
-            </li>
-          ))}
+          <li className="rounded-full border border-white/15 px-3 py-1.5 text-xs text-paper/75">
+            Add one for drafting
+          </li>
         </ul>
         <p className="mt-4 border-t border-white/10 pt-4 text-xs leading-5 text-paper/50">
-          Only the text in scope is sent to a connected model. Never the raw PDF.
+          Only the text in scope is sent for drafting. Never the raw PDF.
         </p>
       </article>
     </Spotlight>

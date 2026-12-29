@@ -5,8 +5,6 @@
  */
 export type Handoff = {
   file?: File;
-  /** Open the sample brief instead of a file. */
-  sample?: boolean;
   /** An edit to run once the document is open. */
   instruction?: string;
 };

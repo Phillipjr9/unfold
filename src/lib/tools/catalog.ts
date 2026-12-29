@@ -5,7 +5,8 @@
 export type ToolId =
   | "editimage" | "merge" | "split" | "extract" | "remove" | "rearrange" | "rotate"
   | "resize" | "compress" | "pagenumbers" | "watermark" | "removewatermark"
-  | "flatten" | "annotate" | "addimage" | "table" | "esign" | "fillform"
+  | "flatten" | "annotate" | "addimage" | "table" | "esign" | "fillform" | "createform"
+  | "templates" | "bulkfill" | "extractdata" | "markup" | "redact" | "protect"
   | "ocr" | "pdf2word" | "pdf2txt" | "pdf2md" | "pdf2csv" | "pdf2ppt"
   | "pdf2jpg" | "pdf2png" | "word2pdf" | "ppt2pdf" | "excel2pdf"
   | "jpg2pdf" | "png2pdf" | "share";
@@ -17,7 +18,8 @@ export type ToolCategory =
   | "Annotate"
   | "Sign"
   | "Convert"
-  | "Share";
+  | "Share"
+  | "Protect";
 
 export type ToolDef = {
   id: ToolId;
@@ -47,6 +49,13 @@ export const TOOLS: ToolDef[] = [
   { id: "table", title: "Insert Table", blurb: "Add a simple table to the PDF.", category: "Annotate", icon: "table.svg" },
   { id: "esign", title: "eSign PDF", blurb: "Sign a PDF, JPG, or PNG.", category: "Sign", icon: "sign.webp" },
   { id: "fillform", title: "Fill Out PDF Form", blurb: "Fill AcroForm fields.", category: "Sign", icon: "clipboard.webp" },
+  { id: "createform", title: "Create Fillable Form", blurb: "Add fields to any PDF.", category: "Sign", icon: "pencil.webp" },
+  { id: "templates", title: "Form Templates", blurb: "Save and reuse blank forms.", category: "Sign", icon: "bookmark-tabs.webp" },
+  { id: "bulkfill", title: "Bulk Fill Forms", blurb: "One filled PDF per spreadsheet row.", category: "Sign", icon: "table.svg" },
+  { id: "extractdata", title: "Extract Form Data", blurb: "Read a filled form’s answers back out.", category: "Sign", icon: "files.webp" },
+  { id: "markup", title: "Markup PDF", blurb: "Highlight, draw, arrow, box and note.", category: "Annotate", icon: "pencil.webp" },
+  { id: "redact", title: "Redact PDF", blurb: "Burn black boxes over sensitive words.", category: "Protect", icon: "picture.webp" },
+  { id: "protect", title: "Protect PDF", blurb: "Add or remove a password.", category: "Protect", icon: "lock.webp" },
   { id: "ocr", title: "OCR PDF", blurb: "Recognize text in scanned pages.", category: "Convert", icon: "ocr.webp" },
   { id: "pdf2word", title: "PDF to Word", blurb: "Export a clean DOCX.", category: "Convert", icon: "convert-pdf-word.svg" },
   { id: "pdf2txt", title: "PDF to TXT", blurb: "Export plain text.", category: "Convert", icon: "convert-pdf-txt.svg" },
