@@ -123,8 +123,12 @@ const fontOf = (type: Type, size: number) =>
   `${type.italic ? "italic " : ""}${type.weight} ${size}px "${libraryCssName(type.family)}"`;
 
 function typeOf(block: TextBlock): Type | null {
-  const face = resolveFont(block, block.text, []).faces[0];
-  if (face.type !== "library") return null;
+  // A built-in font's first face is the device name it was rendered in; the
+  // library twin behind it is the model the letters the page lacks are
+  // fitted to, so it is the type here whatever stands first.
+  const faces = resolveFont(block, block.text, []).faces;
+  const face = faces.find((each) => each.type === "library") ?? faces[0];
+  if (!face || face.type !== "library") return null;
   return { family: face.family, weight: face.weight, italic: face.italic, spacing: block.letterSpacing ?? 0 };
 }
 

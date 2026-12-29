@@ -392,6 +392,12 @@ async function styledForExport(page: PageState, imageUrl: string | undefined, fo
       block.italic === block.original.italic &&
       block.fontFamily === block.original.fontFamily,
   );
+  // A built-in font's substitute is never the face the page was rendered
+  // in, however the flags read: setting its changed words as visible text
+  // would show a different weight from the lines around them. Those pages
+  // keep the drawn path, whose new words are the page's own letters cut
+  // from its rendering (with the new words still laid over unseen).
+  if (checks.some((block) => resolveFont(block, block.text, fonts).origin === "standard")) return null;
   const measured = checks.filter((block) => {
     const font = fonts.find((each) => each.key === block.docFont);
     return font !== undefined && !font.embedded;

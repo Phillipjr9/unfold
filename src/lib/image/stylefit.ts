@@ -271,7 +271,7 @@ export async function readBlockStyle(
     const boldStem = medianOf(bold);
     if (stem !== undefined && regularStem !== undefined && regularStem > 0) {
       if (boldStem !== undefined && boldStem > regularStem * 1.18) {
-        if (stem >= regularStem * 1.22 && stem >= boldStem * 0.72) reading.bold = true;
+        if (stem >= regularStem * 1.27 && stem >= boldStem * 0.78) reading.bold = true;
         else if (stem <= regularStem * 1.12 && stem <= boldStem * 0.82) reading.bold = false;
       } else if (stem >= regularStem * 1.3) reading.bold = true;
       else if (stem <= regularStem * 0.9) reading.bold = false;
