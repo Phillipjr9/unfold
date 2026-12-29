@@ -296,12 +296,10 @@ export function Inspector({
     proposalPending ||
     aiInstruction.trim().length === 0;
   const prompts = aiScope === "selection" ? SELECTION_PROMPTS : DOCUMENT_PROMPTS;
-  const engineBadge = `${aiStatus?.label ?? "Local engine"}${
-    aiStatus?.generative && aiStatus.model ? ` · ${aiStatus.model}` : ""
-  }`;
+  const engineBadge = aiStatus?.label ?? "DocUnfold AI";
   const engineHelp = aiStatus?.generative
     ? aiStatus.hint
-    : "Built-in engine · polish, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
+    : "Included AI tools · polish, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
   const historyBusy = snapshotBusy || restoringRevisionId !== null;
   const badge = selectedBlock
     ? selectedBlock.isNew
@@ -892,7 +890,7 @@ export function Inspector({
                 <span>
                   {aiMessage.role === "error"
                     ? "Couldn’t apply that"
-                    : `DocUnfold AI${aiMessage.engine ? ` · ${aiMessage.engine}` : ""}`}
+                    : "DocUnfold AI"}
                 </span>
                 {typeof aiMessage.count === "number" && aiMessage.count > 0 ? (
                   <span>{aiMessage.count} changed</span>

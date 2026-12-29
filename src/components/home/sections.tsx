@@ -110,12 +110,12 @@ const FAQS = [
   {
     question: "Do I need an AI key?",
     answer:
-      "No. The built-in engine handles polish, tone, tightening, plain language, grammar, bullets, title changes, and find-and-replace. It is the one running in the demo above. Freeform rewrites and translation need a language model, which whoever runs the site connects with an OpenAI, OpenRouter, Groq, Gemini, or Anthropic key.",
+      "No. The included AI tools handle polish, tone, tightening, plain language, grammar, bullets, title changes, and find-and-replace — the demo above runs them. Freeform rewrites and translation need an AI key, connected by whoever runs the site.",
   },
   {
     question: "What happens to my files?",
     answer:
-      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and if a model is connected it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser. Share hands a finished file to the app you pick; this site doesn’t upload it.",
+      "Documents you open in the editor are kept with their version history in a workspace tied to this browser: on the server if this site has a database, otherwise in the browser itself. There is no account. Previews, text recognition, and exports run in your browser, and when AI drafting is available it receives only the text blocks in scope and their styles, never the file. The tools process files in your browser. Share hands a finished file to the app you pick; this site doesn’t upload it.",
   },
 ];
 

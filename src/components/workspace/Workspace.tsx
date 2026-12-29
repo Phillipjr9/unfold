@@ -64,11 +64,10 @@ type NoticeKind = "success" | "error" | "info";
 type Notice = { kind: NoticeKind; text: string; file?: { url: string; name: string } };
 
 const FALLBACK_AI_STATUS: AiStatus = {
-  engine: "local",
-  label: "Local engine",
+  engine: "ai",
+  label: "DocUnfold AI",
   generative: false,
-  model: null,
-  hint: "The built-in engine handles polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect a model key on the server for freeform rewrites, drafting, and translation.",
+  hint: "The included AI tools handle polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect an AI key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {
@@ -807,7 +806,7 @@ export function Workspace() {
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
       // A picture's words were read by OCR, which misreads look-alike
-      // characters. When a model is connected it checks the reading straight
+      // characters. When AI drafting is available it checks the reading straight
       // away and offers corrections preview-first, like any other AI edit —
       // the scan's text is never silently overwritten.
       const checkReading = picture && hasText && aiStatus?.generative === true;
@@ -1634,7 +1633,7 @@ export function Workspace() {
         body: JSON.stringify(payload),
       });
 
-      // If the person switched documents while the model was thinking, do not
+      // If the person switched documents while the AI was drafting, do not
       // apply the edits to whatever happens to be open now.
       if (projectIdRef.current !== activeProjectId) return;
 

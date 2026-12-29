@@ -158,7 +158,7 @@ export function LiveDemo() {
         text:
           edit || result.message.startsWith("No changes")
             ? "The paragraph already looks like that."
-            : "This demo runs a small built-in engine that can’t do that one. Try a button below, or open your own file.",
+            : "This demo can’t do that one. Try a button below, or open your own file.",
         quiet: false,
       });
     }

@@ -24,8 +24,8 @@ const BUILT_IN_IDEAS = [
   "Shift every date by 30 days",
 ];
 
-/** Shown instead once a model is connected, which takes free-form requests. */
-const MODEL_IDEAS = [
+/** Shown instead once AI drafting is available, which takes free-form requests. */
+const FREEFORM_IDEAS = [
   "Make the opening paragraph shorter",
   "Translate this into French",
   "Rewrite the summary for a client, keeping every number",
@@ -73,7 +73,7 @@ export function CommandBar() {
   const [focused, setFocused] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const idea = useTypedIdea(
-    status?.generative ? MODEL_IDEAS : BUILT_IN_IDEAS,
+    status?.generative ? FREEFORM_IDEAS : BUILT_IN_IDEAS,
     focused || instruction !== "",
   );
 
@@ -158,11 +158,8 @@ export function CommandBar() {
                   title={status.hint}
                   className="hidden items-center gap-1.5 text-[11.5px] text-paper/55 sm:flex"
                 >
-                  <span
-                    aria-hidden="true"
-                    className={cn("h-1.5 w-1.5 rounded-full", status.generative ? "bg-[#7fd99a]" : "bg-butter")}
-                  />
-                  {status.generative ? "AI model connected" : "Built-in engine"}
+                  <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-butter" />
+                  AI ready
                 </span>
               ) : null}
               <button

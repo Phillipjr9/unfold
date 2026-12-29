@@ -196,6 +196,5 @@ export type AiStatus = {
   engine: string;
   label: string;
   generative: boolean;
-  model: string | null;
   hint: string;
 };

@@ -346,15 +346,15 @@ export async function askDocUnfold(input: {
     return {
       edits: [],
       message: "There is no editable text in that selection.",
-      engine: "local",
-      engineLabel: "Local engine",
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
     };
   }
 
   const builtIn = (fallbackReason: string | null): AskResponse => ({
     ...localAsk(instruction, blocks, scope),
-    engine: "local",
-    engineLabel: "Local engine",
+    engine: "ai",
+    engineLabel: "DocUnfold AI",
     fallbackReason,
   });
 
@@ -373,7 +373,7 @@ export async function askDocUnfold(input: {
   const modelBatches = batches.slice(0, MODEL_MAX_BATCHES);
   if (input.mayCallModel && !input.mayCallModel(modelBatches.length)) {
     return builtIn(
-      "The AI model has had a lot of requests, so the built-in engine handled this one. Try again in a few minutes.",
+      "AI drafting is busy right now, so the included tools handled this one. Try again in a few minutes.",
     );
   }
   const overflowBlocks = batches
@@ -416,10 +416,10 @@ export async function askDocUnfold(input: {
     const local = localAsk(instruction, blocks, scope);
     return {
       ...local,
-      engine: "local",
-      engineLabel: "Local engine",
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
       fallbackReason:
-        "The connected model didn’t return usable edits, so the built-in engine handled this request.",
+        "AI drafting didn’t return usable edits for that, so the included tools handled it instead.",
     };
   }
 
@@ -459,28 +459,28 @@ export async function askDocUnfold(input: {
   const notes: string[] = [];
   if (rejectedBlocks.length > 0) {
     notes.push(
-      `${countLabel(rejectedBlocks.length)} were set aside because the model’s wording didn’t honour your constraints (such as keeping numbers unchanged)${
+      `${countLabel(rejectedBlocks.length)} were set aside because the AI’s wording didn’t honour your constraints (such as keeping numbers unchanged)${
         usedLocal
-          ? " and were retried with the built-in engine"
+          ? " and were retried with the included tools"
           : " and left as they were"
       }.`,
     );
   } else if (usedLocal || failedBatches.length > 0) {
     notes.push(
-      "Some sections were handled by the built-in engine because the connected model didn’t return usable edits for them.",
+      "Some sections were handled by the included tools because AI drafting didn’t return usable edits for them.",
     );
   }
   if (overflowBlocks.length > 0) {
     notes.push(
-      "This is a very long file, so the tail was edited by the built-in engine. For a consistent voice on long documents, edit one section at a time.",
+      "This is a very long file, so the tail was edited separately. For a consistent voice on long documents, edit one section at a time.",
     );
   }
 
   return {
     edits,
     message: notes.length > 0 ? `${message} ${notes.join(" ")}` : message,
-    engine: provider.kind,
-    engineLabel: provider.engineLabel,
+    engine: "ai",
+    engineLabel: "DocUnfold AI",
     fallbackReason: notes.length > 0 ? notes.join(" ") : null,
   };
 }
