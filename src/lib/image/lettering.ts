@@ -663,8 +663,12 @@ export async function letteringFor(
   picture: object,
   page: PageState,
   block: TextBlock,
+  /** A PDF block whose font the page was rendered in without carrying it
+   * (a built-in font): its own printed letters are the exact face, weight
+   * and slant, where a substitute's are only metrically alike. */
+  allowDocument = false,
 ): Promise<Lettering | null> {
-  if (block.docFont) return null;
+  if (block.docFont && !allowDocument) return null;
   let type = typeOf(block);
   if (!type) return null;
   const canvas = context.canvas;
