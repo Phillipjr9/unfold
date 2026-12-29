@@ -1,5 +1,5 @@
 /**
- * The fonts Unfold ships with. They are real files served by the app, so text
+ * The fonts DocUnfold ships with. They are real files served by the app, so text
  * looks the same on screen, in an exported PDF, and in an exported image.
  * `scripts/vendor-assets.mjs` copies the files listed in library.json into
  * public/vendor/fonts. Fonts the user adds (user.ts) join the same list.

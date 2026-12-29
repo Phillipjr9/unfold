@@ -445,7 +445,7 @@ export function ToolsHub() {
     offer(null);
     try {
       const first = files[0];
-      const name = first ? fileStem(first.name) : "unfold-tool";
+      const name = first ? fileStem(first.name) : "docunfold-tool";
       const buffer = first ? await readFileBuffer(first) : null;
       const type = first ? sourceTypeOf(first) : null;
 
@@ -900,7 +900,7 @@ export function ToolsHub() {
       </header>
 
       <main className="mx-auto max-w-7xl px-5 py-12 sm:px-8">
-        <p className="font-mono text-[10.5px] uppercase tracking-[0.22em] text-soft">Unfold tools</p>
+        <p className="font-mono text-[10.5px] uppercase tracking-[0.22em] text-soft">DocUnfold tools</p>
         <h1 className="mt-4 max-w-3xl font-serif text-[clamp(2.4rem,5vw,4rem)] leading-[0.98] tracking-[-0.035em] text-ink">
           Every PDF job, one quiet place.
         </h1>

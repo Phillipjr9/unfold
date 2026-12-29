@@ -6,7 +6,7 @@ import { Icon } from "@/components/Icon";
 import { clamp } from "@/lib/format";
 
 // Both images are page one of the sample brief: as imported, and as exported by
-// Unfold after its "Where we are" paragraph was rewritten. The crop is 540 by
+// DocUnfold after its "Where we are" paragraph was rewritten. The crop is 540 by
 // 520 PDF points from (36, 36), which the outline below is measured against.
 const EDITED_BOX = { left: "2.8%", top: "45.3%", width: "94%", height: "14.4%" };
 
@@ -81,7 +81,7 @@ export function CompareSlider() {
           <div className="absolute inset-0">
             <PageImage
               src="/images/compare-edited.webp"
-              alt="The same page after one paragraph was rewritten in Unfold"
+              alt="The same page after one paragraph was rewritten in DocUnfold"
             />
             <div
               aria-hidden="true"
@@ -104,7 +104,7 @@ export function CompareSlider() {
             Original PDF
           </span>
           <span className="pointer-events-none absolute bottom-2 right-2 rounded-full bg-flame px-2 py-0.5 font-mono text-[8px] uppercase tracking-[0.14em] text-white sm:bottom-3 sm:right-3 sm:px-2.5 sm:py-1 sm:text-[9px] sm:tracking-[0.16em]">
-            Edited in Unfold
+            Edited in DocUnfold
           </span>
 
           <input
@@ -113,7 +113,7 @@ export function CompareSlider() {
             max={100}
             value={position}
             onChange={(event) => setPosition(Number(event.target.value))}
-            aria-label="Compare the original page with the one edited in Unfold"
+            aria-label="Compare the original page with the one edited in DocUnfold"
             className="peer sr-only"
           />
           <div
@@ -129,7 +129,7 @@ export function CompareSlider() {
         </div>
       </div>
       <figcaption className="mt-3 text-center text-xs text-paper/55">
-        The sample brief before and after one rewrite, exported from Unfold. Drag to compare.
+        The sample brief before and after one rewrite, exported from DocUnfold. Drag to compare.
       </figcaption>
     </figure>
   );

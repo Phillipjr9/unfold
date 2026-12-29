@@ -74,7 +74,7 @@ function weightedBodySize(pages: PageState[]): number {
 }
 
 function exportFilename(title: string, extension: string, suffix = ""): string {
-  return `${fileStem(title) || "unfold-document"}${suffix}.${extension}`;
+  return `${fileStem(title) || "docunfold-document"}${suffix}.${extension}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -677,9 +677,9 @@ async function exportDocx(input: ExportInput): Promise<NamedFile> {
   }
 
   const doc = new Document({
-    creator: "Unfold PDF",
+    creator: "DocUnfold PDF",
     title: input.title,
-    description: "Exported from Unfold",
+    description: "Exported from DocUnfold",
     sections: [
       {
         properties: {

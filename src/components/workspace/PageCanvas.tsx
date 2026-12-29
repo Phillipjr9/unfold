@@ -793,7 +793,7 @@ export function PageCanvas({
               lineHeight: block.lineHeight,
               letterSpacing: block.letterSpacing ? `${block.letterSpacing}em` : undefined,
               // Blocks are set without ligatures, as the export sets them. Where the PDF's
-              // own text joins its letters and Unfold's copy of its font is used, join them.
+              // own text joins its letters and DocUnfold's copy of its font is used, join them.
               fontVariantLigatures: here.font.ligatures && !joinsOf(here.font) ? "common-ligatures" : undefined,
               fontFamily: here.font.css,
               fontWeight: block.id === editingId && liveReading?.bold !== undefined ? (liveReading.bold ? 700 : 400) : here.font.weight,

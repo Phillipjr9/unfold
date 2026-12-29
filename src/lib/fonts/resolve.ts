@@ -145,7 +145,7 @@ function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, 
     const fallback: Face = { type: "library", family: stand, ...availableStyle(stand, weight, choice.italic), scale };
     const capScale = embedded[0].capScale;
     const capitals: Face[] = capScale === undefined ? [] : [{ ...fallback, scale: capScale, capitals: true }];
-    const source = stand.files ? "your font file" : twin?.name === font.family ? "Unfold's copy of it" : stand.name;
+    const source = stand.files ? "your font file" : twin?.name === font.family ? "DocUnfold's copy of it" : stand.name;
     const spare = spareFor(stand, weight, choice.italic);
     return {
       faces: [...embedded.map((other): Face => ({ type: "document", font: other })), ...capitals, fallback, ...spare],
@@ -185,7 +185,7 @@ function faceFromDocument(choice: FontChoice, text: string, font: DocumentFont, 
     faces.length === 0
       ? `This PDF has no ${suffix(weight, choice.italic).trim().toLowerCase() || "regular"} ${font.family}`
       : `${font.family} isn't stored inside this PDF`;
-  const substitute = stand.files ? "your font file" : stand.name === font.family ? "Unfold's copy" : stand.name;
+  const substitute = stand.files ? "your font file" : stand.name === font.family ? "DocUnfold's copy" : stand.name;
   return libraryResult(stand, choice.bold, choice.italic, `${reason}, so it uses ${substitute}.`);
 }
 
@@ -211,7 +211,7 @@ function chooseFont(choice: FontChoice, text: string, fonts: DocumentFont[]): Re
     const own = fonts.filter(
       (font) => font.embedded && font.family === documentFont.family && font.bold === choice.bold && font.italic === choice.italic,
     );
-    const note = "The font in your PDF, set from Unfold's copy of it so its letters stay kerned.";
+    const note = "The font in your PDF, set from DocUnfold's copy of it so its letters stay kerned.";
     const kept = libraryResult(twin, choice.bold, choice.italic, note, own.map((font): Face => ({ type: "document", font })));
     return { ...kept, ligatures: documentFont.ligatures };
   }
@@ -235,7 +235,7 @@ function chooseFont(choice: FontChoice, text: string, fonts: DocumentFont[]): Re
       : family.files
         ? own
         : family.id === choice.fontFamily || wanted === family.name
-        ? "Included with Unfold, so exports match."
+        ? "Included with DocUnfold, so exports match."
         : `Uses ${family.name}, which has the same letter widths as ${wanted}.`;
     const resolved = libraryResult(family, choice.bold, choice.italic, note);
     // A block the PDF named in a built-in font (its own copy not among the

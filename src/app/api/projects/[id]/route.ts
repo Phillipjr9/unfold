@@ -33,7 +33,7 @@ export async function GET(request: Request, { params }: RouteContext) {
       project: { ...toProjectSummary(row), pages: row.pages },
     });
   } catch (error) {
-    console.error("[unfold] loading project failed", error);
+    console.error("[docunfold] loading project failed", error);
     return jsonError("That document couldn’t be opened right now.", 500);
   }
 }
@@ -76,8 +76,8 @@ export async function PATCH(request: Request, { params }: RouteContext) {
     if (!row) return jsonError("Document not found.", 404);
     return Response.json({ project: toProjectSummary(row) });
   } catch (error) {
-    console.error("[unfold] saving project failed", error);
-    return jsonError("Unfold couldn’t save that change.", 500);
+    console.error("[docunfold] saving project failed", error);
+    return jsonError("DocUnfold couldn’t save that change.", 500);
   }
 }
 
@@ -95,7 +95,7 @@ export async function DELETE(request: Request, { params }: RouteContext) {
     if (deleted.length === 0) return jsonError("Document not found.", 404);
     return Response.json({ ok: true });
   } catch (error) {
-    console.error("[unfold] deleting project failed", error);
+    console.error("[docunfold] deleting project failed", error);
     return jsonError("That document couldn’t be deleted right now.", 500);
   }
 }

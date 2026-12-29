@@ -184,7 +184,7 @@ export async function localFetch(path: string, init: RequestInit = {}): Promise<
     const mode = !init.method || init.method === "GET" ? "readonly" : "readwrite";
     return await transact(mode, (stores) => answer(stores, path, init));
   } catch (error) {
-    console.error("[unfold] browser storage failed", error);
+    console.error("[docunfold] browser storage failed", error);
     return Response.json(
       { error: "Your browser couldn’t store that. Free up some space and try again." },
       { status: 500 },

@@ -2,7 +2,7 @@ import Image from "next/image";
 import { cn } from "@/lib/format";
 
 /**
- * The reference-inspired robot identity used beside Unfold AI. Keeping this in
+ * The reference-inspired robot identity used beside DocUnfold AI. Keeping this in
  * one component makes the workspace and landing page use the same artwork.
  */
 export function AiAvatar({
@@ -17,7 +17,7 @@ export function AiAvatar({
   return (
     <span
       aria-hidden="true"
-      title="Unfold AI assistant"
+      title="DocUnfold AI assistant"
       data-ai-avatar="true"
       data-busy={busy}
       className={cn(

@@ -33,7 +33,7 @@ export function Toolkit() {
       <article className={`${panel} lg:col-span-4`}>
         <h3 className={title}>Click a line. Type.</h3>
         <p className={`${body} max-w-md text-paper/60`}>
-          Unfold reads your PDF or picture into editable paragraphs that sit
+          DocUnfold reads your PDF or picture into editable paragraphs that sit
           where they did on the page, in matching fonts. Type over them, or add
           new text anywhere.
         </p>

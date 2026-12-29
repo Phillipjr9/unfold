@@ -1218,7 +1218,7 @@ export async function analyzePdf(
     if (total < 1) throw new Error("This PDF doesn’t contain any pages.");
     if (total > MAX_PAGES) {
       throw new Error(
-        `This PDF has ${total} pages. Unfold handles up to ${MAX_PAGES} pages per file.`,
+        `This PDF has ${total} pages. DocUnfold handles up to ${MAX_PAGES} pages per file.`,
       );
     }
 
@@ -1266,7 +1266,7 @@ export async function analyzePdf(
         if (pages[index].blocks.length > 0) scannedPages += 1;
         page.cleanup();
       } catch (error) {
-        console.error("[unfold] reading a scanned page failed", error);
+        console.error("[docunfold] reading a scanned page failed", error);
         unreadScans += wanted.length - position;
         break; // the document still opens; its scans just aren't editable
       }

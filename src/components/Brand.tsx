@@ -33,7 +33,7 @@ export function Brand({
   return (
     <Link
       href={href}
-      aria-label="Unfold home"
+      aria-label="DocUnfold home"
       className={cn("group inline-flex items-center gap-2.5", className)}
     >
       <LogoMark className="transition-transform duration-300 group-hover:-rotate-3" />
@@ -45,7 +45,7 @@ export function Brand({
           responsive && "hidden sm:inline",
         )}
       >
-        Unfold
+        DocUnfold
       </span>
     </Link>
   );

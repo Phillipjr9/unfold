@@ -1,4 +1,4 @@
-import { askUnfold } from "@/lib/ai/ask";
+import { askDocUnfold } from "@/lib/ai/ask";
 import { askRequestSchema } from "@/lib/schemas";
 import {
   jsonError,
@@ -19,7 +19,7 @@ export async function POST(request: Request) {
   const from = request.headers.get("sec-fetch-site");
   const json = request.headers.get("content-type")?.startsWith("application/json");
   if (!json || (from && from !== "same-origin" && from !== "none")) {
-    return jsonError("Unfold only takes AI requests from its own pages.", 403);
+    return jsonError("DocUnfold only takes AI requests from its own pages.", 403);
   }
 
   const parsed = askRequestSchema.safeParse(await readJson(request));
@@ -50,7 +50,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await askUnfold({
+    const result = await askDocUnfold({
       instruction,
       scope,
       blocks,
@@ -58,7 +58,7 @@ export async function POST(request: Request) {
     });
     return Response.json(result);
   } catch (error) {
-    console.error("[unfold] AI edit failed", error);
-    return jsonError("Unfold couldn’t finish that edit. Please try again.", 500);
+    console.error("[docunfold] AI edit failed", error);
+    return jsonError("DocUnfold couldn’t finish that edit. Please try again.", 500);
   }
 }

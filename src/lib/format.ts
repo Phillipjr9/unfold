@@ -69,13 +69,13 @@ export function newId(prefix: string): string {
 }
 
 export function fileStem(name: string): string {
-  return name.replace(/\.(pdf|jpe?g|png|docx|pptx|xlsx?)$/i, "").trim() || "unfold-document";
+  return name.replace(/\.(pdf|jpe?g|png|docx|pptx|xlsx?)$/i, "").trim() || "docunfold-document";
 }
 
 // ---------------------------------------------------------------------------
 // Font catalog
 //
-// Unfold keeps the original PDF font whenever it can. Known fonts resolve to
+// DocUnfold keeps the original PDF font whenever it can. Known fonts resolve to
 // a catalog entry; unknown fonts are stored as a custom key with the original
 // name preserved, so editing never silently flattens a document to Helvetica,
 // Times, or Courier. The catalog covers the fonts people actually meet in
