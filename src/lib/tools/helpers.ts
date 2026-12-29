@@ -1,6 +1,17 @@
 "use client";
 
-import { PDFDocument, degrees, rgb, StandardFonts } from "pdf-lib";
+import {
+  PDFCheckBox,
+  PDFDocument,
+  PDFDropdown,
+  PDFRadioGroup,
+  PDFTextField,
+  degrees,
+  rgb,
+  StandardFonts,
+  type PDFFont,
+  type PDFImage,
+} from "pdf-lib";
 import type { NamedFile } from "@/lib/files";
 
 export function bytesFile(bytes: Uint8Array | ArrayBuffer, name: string, type = "application/pdf"): NamedFile {
@@ -39,7 +50,29 @@ export async function readFileBuffer(file: File): Promise<ArrayBuffer> {
 }
 
 export async function loadPdf(bytes: ArrayBuffer): Promise<ReturnType<typeof PDFDocument.load>> {
-  return PDFDocument.load(bytes, { ignoreEncryption: true });
+  try {
+    return await PDFDocument.load(bytes, { ignoreEncryption: true });
+  } catch {
+    // The parser's own words ("Failed to parse PDF document (line:14 col:…)") mean nothing
+    // to the person who picked the wrong file; say so plainly instead.
+    throw new Error("That file doesn’t look like a PDF DocUnfold can open. It may be damaged, encrypted in a way DocUnfold can’t read, or in another format.");
+  }
+}
+
+/** Text the standard fonts can write, with anything else shown as "?" rather than failing the page. */
+function encodable(font: PDFFont, text: string): string {
+  const known = new Set(font.getCharacterSet());
+  return [...text].map((c) => (known.has(c.codePointAt(0)!) ? c : "?")).join("");
+}
+
+/** A JPG or PNG by its first bytes, whatever name or type the file arrived with. */
+async function embedImage(doc: Awaited<ReturnType<typeof PDFDocument.create>>, bytes: ArrayBuffer): Promise<PDFImage> {
+  const head = new Uint8Array(bytes.slice(0, 4));
+  const isPng = head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+  const isJpeg = head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  if (isPng) return doc.embedPng(bytes);
+  if (isJpeg) return doc.embedJpg(bytes);
+  throw new Error("Add a JPG or PNG image.");
 }
 
 export async function savePdf(doc: Awaited<ReturnType<typeof PDFDocument.create>>): Promise<Uint8Array> {
@@ -69,18 +102,27 @@ export function parsePageNumbers(input: string, max: number): number[] {
 
 export async function mergePdfs(files: File[]): Promise<Uint8Array> {
   const out = await PDFDocument.create();
+  let added = 0;
   for (const file of files) {
     const bytes = await readFileBuffer(file);
-    const src = await loadPdf(bytes);
+    let src: Awaited<ReturnType<typeof loadPdf>>;
+    try {
+      src = await loadPdf(bytes);
+    } catch {
+      throw new Error(`“${file.name}” doesn’t look like a PDF.`);
+    }
     const copied = await out.copyPages(src, src.getPageIndices());
     for (const page of copied) out.addPage(page);
+    added += copied.length;
   }
+  if (added === 0) throw new Error("None of those files had any pages to merge.");
   return out.save();
 }
 
 export async function splitPdf(bytes: ArrayBuffer): Promise<Array<{ name: string; bytes: Uint8Array }>> {
   const src = await loadPdf(bytes);
   const indices = src.getPageIndices();
+  if (indices.length === 0) throw new Error("That PDF has no pages.");
   const results: Array<{ name: string; bytes: Uint8Array }> = [];
   for (const index of indices) {
     const doc = await PDFDocument.create();
@@ -92,6 +134,7 @@ export async function splitPdf(bytes: ArrayBuffer): Promise<Array<{ name: string
 }
 
 export async function extractPages(bytes: ArrayBuffer, keep: number[]): Promise<Uint8Array> {
+  if (keep.length === 0) throw new Error("No pages were selected.");
   const src = await loadPdf(bytes);
   const doc = await PDFDocument.create();
   const copied = await doc.copyPages(src, keep);
@@ -132,9 +175,20 @@ export async function resizePdf(
   const src = await loadPdf(bytes);
   const out = await PDFDocument.create();
   for (const page of src.getPages()) {
+    // Fitted inside the new size, centred — never stretched to fill it, which
+    // would pull every letter wider or taller than it was printed.
+    const { width: sourceWidth, height: sourceHeight } = page.getSize();
+    const fit = Math.min(width / sourceWidth, height / sourceHeight);
+    const drawnWidth = sourceWidth * fit;
+    const drawnHeight = sourceHeight * fit;
     const embedded = await out.embedPage(page);
     const newPage = out.addPage([width, height]);
-    newPage.drawPage(embedded, { x: 0, y: 0, width, height });
+    newPage.drawPage(embedded, {
+      x: (width - drawnWidth) / 2,
+      y: (height - drawnHeight) / 2,
+      width: drawnWidth,
+      height: drawnHeight,
+    });
   }
   return out.save();
 }
@@ -156,11 +210,15 @@ export async function addPageNumbers(bytes: ArrayBuffer, position = "bottom-cent
 export async function addWatermark(bytes: ArrayBuffer, text: string): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);
   const font = await doc.embedFont(StandardFonts.HelveticaBold);
+  const words = encodable(font, text);
   for (const page of doc.getPages()) {
     const { width, height } = page.getSize();
-    const size = Math.min(64, Math.max(28, width / 10));
-    const textWidth = font.widthOfTextAtSize(text, size);
-    page.drawText(text, {
+    // Shrunk until the words fit the page: a long watermark at full size ran
+    // off the edges and was never fully seen.
+    let size = Math.min(64, Math.max(28, width / 10));
+    while (size > 12 && font.widthOfTextAtSize(words, size) > width - 96) size -= 2;
+    const textWidth = font.widthOfTextAtSize(words, size);
+    page.drawText(words, {
       x: (width - textWidth) / 2,
       y: height / 2,
       size,
@@ -186,11 +244,43 @@ export async function coverWatermark(bytes: ArrayBuffer): Promise<Uint8Array> {
 
 export async function annotatePdf(bytes: ArrayBuffer, text: string): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);
+  if (doc.getPageCount() === 0) throw new Error("That PDF has no pages.");
   const font = await doc.embedFont(StandardFonts.Helvetica);
+  const size = 11;
+  const lineHeight = 14;
+  // Wrapped to the note's width, word by word; the note's own newlines start
+  // new lines. At most four lines are kept, the last thinning out with "…"
+  // (the standard font writes "…" as three dots of its own).
+  const wrap = (raw: string, innerWidth: number): string[] => {
+    const lines: string[] = [];
+    for (const paragraph of encodable(font, raw).split("\n")) {
+      let line = "";
+      for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+        const candidate = line ? `${line} ${word}` : word;
+        if (line && font.widthOfTextAtSize(candidate, size) > innerWidth) {
+          lines.push(line);
+          line = word;
+        } else line = candidate;
+      }
+      lines.push(line);
+    }
+    const kept = lines.slice(0, 4);
+    if (lines.length > 4) {
+      let last = kept[3];
+      while (last && font.widthOfTextAtSize(`${last}...`, size) > innerWidth) last = last.slice(0, -1);
+      kept[3] = `${last}...`;
+    }
+    return kept.length ? kept : [""];
+  };
   for (const page of doc.getPages()) {
     const { width, height } = page.getSize();
-    page.drawRectangle({ x: 24, y: height - 64, width: Math.min(320, width - 48), height: 40, color: rgb(1, 0.95, 0.6), opacity: 0.9, borderColor: rgb(0.8, 0.6, 0.1), borderWidth: 1 });
-    page.drawText(text.slice(0, 80), { x: 32, y: height - 50, size: 11, font, color: rgb(0.1, 0.1, 0.1) });
+    const boxWidth = Math.min(320, width - 48);
+    const lines = wrap(text, boxWidth - 16);
+    const boxHeight = lines.length * lineHeight + 14;
+    page.drawRectangle({ x: 24, y: height - 24 - boxHeight, width: boxWidth, height: boxHeight, color: rgb(1, 0.95, 0.6), opacity: 0.9, borderColor: rgb(0.8, 0.6, 0.1), borderWidth: 1 });
+    lines.forEach((line, index) => {
+      page.drawText(line, { x: 32, y: height - 24 - 14 - index * lineHeight - size + 2, size, font, color: rgb(0.1, 0.1, 0.1) });
+    });
   }
   return doc.save();
 }
@@ -198,8 +288,9 @@ export async function annotatePdf(bytes: ArrayBuffer, text: string): Promise<Uin
 export async function addImageToPdf(bytes: ArrayBuffer, image: File): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);
   const imageBytes = await readFileBuffer(image);
-  const embedded = image.type === "image/png" ? await doc.embedPng(imageBytes) : await doc.embedJpg(imageBytes);
+  const embedded = await embedImage(doc, imageBytes);
   const page = doc.getPages()[0];
+  if (!page) throw new Error("That PDF has no pages.");
   const { width, height } = page.getSize();
   const scale = Math.min(1, (width - 96) / embedded.width);
   const w = embedded.width * scale;
@@ -212,6 +303,7 @@ export async function signPdf(bytes: ArrayBuffer, signaturePng: ArrayBuffer): Pr
   const doc = await loadPdf(bytes);
   const embedded = await doc.embedPng(signaturePng);
   const page = doc.getPages()[0];
+  if (!page) throw new Error("That PDF has no pages.");
   const { width } = page.getSize();
   const scale = Math.min(1, 220 / embedded.width);
   page.drawImage(embedded, { x: width - 220 - 48, y: 48, width: embedded.width * scale, height: embedded.height * scale });
@@ -224,7 +316,20 @@ export async function listFormFields(bytes: ArrayBuffer): Promise<FormFieldInfo[
   const doc = await loadPdf(bytes);
   try {
     const form = doc.getForm();
-    return form.getFields().map((field) => ({ name: field.getName(), type: field.constructor.name }));
+    // By class, not by name: the names a minified bundle gives pdf-lib's
+    // classes are not the ones it was written with, so `constructor.name`
+    // would show the person gibberish in a production build.
+    const typeOf = (field: ReturnType<typeof form.getFields>[number]): string =>
+      field instanceof PDFTextField
+        ? "Text"
+        : field instanceof PDFCheckBox
+          ? "Checkbox"
+          : field instanceof PDFDropdown
+            ? "Dropdown"
+            : field instanceof PDFRadioGroup
+              ? "Radio button"
+              : "Field";
+    return form.getFields().map((field) => ({ name: field.getName(), type: typeOf(field) }));
   } catch {
     return [];
   }
@@ -237,8 +342,14 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
     const value = values[field.getName()];
     if (value === undefined) continue;
     try {
-      const anyField = field as unknown as { setText?: (v: string) => void; check?: () => void; uncheck?: () => void };
+      const anyField = field as unknown as {
+        setText?: (v: string) => void;
+        select?: (v: string) => void;
+        check?: () => void;
+        uncheck?: () => void;
+      };
       if (typeof anyField.setText === "function") anyField.setText(value);
+      else if (typeof anyField.select === "function") anyField.select(value);
       else if (value.toLowerCase() === "true" && typeof anyField.check === "function") anyField.check();
       else if (value.toLowerCase() === "false" && typeof anyField.uncheck === "function") anyField.uncheck();
     } catch {
@@ -252,10 +363,11 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
 /** Adds the table on new pages at the end, so it never covers what's there. */
 export async function insertTablePdf(bytes: ArrayBuffer, rows: string[][]): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);
-  const { width, height } = doc.getPages()[0].getSize();
+  const first = doc.getPages()[0];
+  if (!first) throw new Error("That PDF has no pages.");
+  const { width, height } = first.getSize();
   const plain = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const known = new Set(plain.getCharacterSet());
   const columns = Math.max(...rows.map((row) => row.length), 1);
   const columnWidth = (width - 96) / columns;
   let page = doc.addPage([width, height]);
@@ -278,7 +390,7 @@ export async function insertTablePdf(bytes: ArrayBuffer, rows: string[][]): Prom
         borderWidth: 0.75,
       });
       // The standard fonts only write Western European characters.
-      let text = [...(row[column] ?? "")].map((c) => (known.has(c.codePointAt(0)!) ? c : "?")).join("");
+      let text = encodable(font, row[column] ?? "");
       while (text && font.widthOfTextAtSize(text, 11) > columnWidth - 8) text = text.slice(0, -1);
       page.drawText(text, { x: x + 4, y, size: 11, font, color: rgb(0.09, 0.13, 0.11) });
     }

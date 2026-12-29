@@ -56,8 +56,28 @@ const TAKES: Partial<Record<ToolId, [accept: string, label: string]>> = {
 const LOST_CHARACTERS = "Characters this tool can’t write, such as Chinese or Ł, appear as “?”.";
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : "Something went wrong. Please try again.";
+  const message = error instanceof Error && error.message ? error.message : "";
+  // Parser and image-decoder complaints name offsets and byte signatures,
+  // which tell the person nothing; the file was the wrong kind, or damaged.
+  if (
+    /Failed to parse PDF|No PDF header|Invalid PDF|Failed to read|SOI not found|not a PNG|Invalid image|unidentified image/i.test(
+      message,
+    )
+  )
+    return "That file doesn’t look like what this tool takes, or it may be damaged.";
+  return message || "Something went wrong. Please try again.";
 }
+
+/** Whether a picked file is of a kind an `accept` list names, by ending or type. */
+function matchesAccept(file: File, accept: string): boolean {
+  return accept
+    .split(",")
+    .map((token) => token.trim().toLowerCase())
+    .some((token) => (token.startsWith(".") ? file.name.toLowerCase().endsWith(token) : file.type === token));
+}
+
+/** Past this, a tool run can exhaust the tab trying; say so instead of dying silently. */
+const MAX_TOOL_BYTES = 25 * 1024 * 1024;
 
 function ToolButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
@@ -426,14 +446,32 @@ export function ToolsHub() {
     signedRef.current = false;
   };
 
-  const pickFiles = (list: FileList | null, setter: (f: File[]) => void) => {
+  const pickFiles = (list: FileList | null, setter: (f: File[]) => void, accept?: string) => {
     if (!list) return;
     runRef.current += 1;
     setProgress("");
-    setter([...list]);
+    // The picker’s `accept` is a hint people can switch off (“All files”);
+    // anything of the wrong kind, or too large to work on safely in a tab,
+    // is turned away here with a reason, not left to fail inside a tool.
+    const picked = [...list];
+    const kept = picked.filter(
+      (file) => (!accept || matchesAccept(file, accept)) && file.size <= MAX_TOOL_BYTES,
+    );
+    setter(kept);
     // The last result belongs to the last file.
     offer(null);
-    setMessage(null);
+    setMessage(
+      kept.length < picked.length
+        ? {
+            kind: "warning",
+            text: `Skipped ${picked.length - kept.length} file${picked.length - kept.length === 1 ? "" : "s"} — ${
+              kept.length === 0
+                ? "this tool doesn’t take those, or they’re over 25 MB."
+                : "wrong kind for this tool, or over 25 MB."
+            }`,
+          }
+        : null,
+    );
     setFormFields([]);
     setFormValues({});
   };
@@ -557,8 +595,22 @@ export function ToolsHub() {
           }
           const rendered = await renderPdfPages(buffer, analyzed.pages.map((p) => p.sourcePageIndex).filter((i): i is number => i !== null));
           Object.assign(images, rendered.images);
-          offer((await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" })).file);
-          setMessage({ kind: "success", text: activeTool === "flatten" ? "Flattened PDF ready — text is no longer selectable." : "Compressed PDF ready." });
+          const made = (await exportDocument({ pages: analyzed.pages, images, title: name, format: "pdf" })).file;
+          // Re-rendering a small text PDF as pictures makes it bigger, not
+          // smaller. A “compressed” file that grew is a broken promise, so
+          // fall back to trimming the original’s insides and say so.
+          if (activeTool === "compress" && made.blob.size >= buffer.byteLength) {
+            const { PDFDocument } = await import("pdf-lib");
+            const trimmed = await (await PDFDocument.load(buffer, { ignoreEncryption: true })).save({ useObjectStreams: true });
+            offer(bytesFile(trimmed, `${name}-compressed.pdf`));
+            setMessage({
+              kind: "info",
+              text: "This PDF was already too small to shrink by re-rendering its pages, so its insides were trimmed instead — nothing was rasterized.",
+            });
+          } else {
+            offer(made);
+            setMessage({ kind: "success", text: activeTool === "flatten" ? "Flattened PDF ready — text is no longer selectable." : "Compressed PDF ready." });
+          }
           break;
         }
         case "pagenumbers": {
@@ -746,6 +798,7 @@ export function ToolsHub() {
             .filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
             // By number, so that slide 2 doesn't come after slide 10.
             .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+          if (slideFiles.length === 0) throw new Error("No slides were found in that file — is it a PowerPoint (.pptx) file?");
           const texts: string[] = [];
           for (const file of slideFiles) {
             const xml = new DOMParser().parseFromString((await zip.file(file)?.async("string")) ?? "", "application/xml");
@@ -954,7 +1007,7 @@ export function ToolsHub() {
                 multiple={multiFile}
                 accept={accept}
                 className="mt-3 block w-full text-xs text-soft"
-                onChange={(event) => pickFiles(event.target.files, setFiles)}
+                onChange={(event) => pickFiles(event.target.files, setFiles, accept)}
               />
             </label>
 
@@ -963,7 +1016,7 @@ export function ToolsHub() {
                 <Icon name="folder.webp" size={40} />
                 <span className="mt-2 block text-sm font-medium text-ink">Choose image</span>
                 <span className="mt-1 block text-xs text-soft">{secondFiles.length > 0 ? secondFiles[0].name : "JPG or PNG"}</span>
-                <input key={activeTool} type="file" accept="image/png,image/jpeg" className="mt-3 block w-full text-xs text-soft" onChange={(event) => pickFiles(event.target.files, setSecondFiles)} />
+                <input key={activeTool} type="file" accept="image/png,image/jpeg" className="mt-3 block w-full text-xs text-soft" onChange={(event) => pickFiles(event.target.files, setSecondFiles, "image/png,image/jpeg")} />
               </label>
             ) : (
               <div className="rounded-2xl border border-ink/10 bg-paper/60 p-5">
