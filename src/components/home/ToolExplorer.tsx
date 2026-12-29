@@ -70,8 +70,7 @@ export function ToolExplorer() {
               className="hp-spot group flex h-full flex-col rounded-2xl border border-white/10 bg-white/[0.04] p-4 transition-[border-color,transform] duration-200 hover:-translate-y-0.5 hover:border-white/30 sm:p-5"
             >
               <span className="flex items-center justify-between">
-                {/* A thin light edge keeps the darker icons readable. */}
-                <Icon name={tool.icon} size={44} className="drop-shadow-[0_0_1.5px_rgb(244_239_229/0.75)] transition-transform duration-200 group-hover:-rotate-6 group-hover:scale-110" />
+                <Icon name={tool.icon} size={44} className="transition-transform duration-200 group-hover:-rotate-6 group-hover:scale-110" />
                 <Icon name="arrow-out.webp" size={18} className="opacity-0 transition-opacity group-hover:opacity-100" />
               </span>
               <span className="mt-4 text-[14px] font-semibold tracking-tight text-paper sm:text-[15px]">
