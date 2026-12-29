@@ -30,7 +30,7 @@ import { clampCover, sampleInkPaper } from "@/lib/image/cleanup";
 import { eraseRegions } from "@/lib/image/erase";
 import { decodePicture } from "@/lib/image/import";
 import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
-import { roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
+import { movedOf, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import type { SourceType } from "@/lib/types";
 import type { PageState, TextBlock } from "@/lib/types";
 
@@ -80,8 +80,17 @@ const coverKey = (blockId: string, cover: Rect) =>
  * replaced must not show beside or behind it, above all where the new words
  * are shorter than the old ones they stand in for.
  */
-const liveCovers = (block: TextBlock, laid: Rect[] | undefined, editing = false): Rect[] =>
-  laid ?? ((block.edited || editing) && !block.isNew ? (block.lines ?? []).map(printedLineCover(block)) : []);
+const liveCovers = (block: TextBlock, laid: Rect[] | undefined, editing = false): Rect[] => {
+  const base =
+    laid ?? ((block.edited || editing) && !block.isNew ? (block.lines ?? []).map(printedLineCover(block)) : []);
+  // A dragged block's old words are still printed where they were: cover
+  // them there as well, or they show behind the moved ones — doubled and
+  // heavier wherever the two overlap.
+  if (!block.isNew && (block.edited || editing) && block.printed?.length && movedOf(block)) {
+    return [...base, ...block.printed.map(printedLineCover(block))];
+  }
+  return base;
+};
 
 type Source = { sourceType?: SourceType; source?: ArrayBuffer | null; bitmap?: Picture };
 
@@ -360,7 +369,14 @@ function useRetyped(page: PageState, fonts: DocumentFont[], loads: number) {
 
 /** The box around a retyped block's lines, wherever they now are. */
 function reachOf(block: TextBlock, { layout }: Retyped) {
-  const lines = setLinesOf(layout);
+  // A dragged block's kept lines stand with it at its new place, below the
+  // lines that were retyped, and are part of its box there.
+  const lines = [
+    ...setLinesOf(layout),
+    ...(movedOf(block)
+      ? layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width, size: undefined }))
+      : []),
+  ];
   // With all its text deleted, the block stays where it was, to be clicked.
   if (lines.length === 0) return block;
   const x = Math.min(...lines.map((line) => line.x));
@@ -894,7 +910,14 @@ export function PageCanvas({
               }}
             >
               {here ? (
-                setLinesOf(here.layout).map((line, position) => {
+                // A dragged block's kept lines are shown at its new place too:
+                // their printed pixels stay behind at the old one (covered).
+                [
+                  ...setLinesOf(here.layout),
+                  ...(movedOf(stored)
+                    ? here.layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width, size: undefined }))
+                    : []),
+                ].map((line, position) => {
                   const area = reachOf(block, here);
                   const lineSize = line.size ?? here.layout.size ?? fitted.get(block.id) ?? (here.layout.reset ? (block.original?.fontSize ?? block.fontSize) : block.fontSize);
                   const size = Math.max(3, lineSize * scale);

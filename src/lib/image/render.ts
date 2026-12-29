@@ -30,7 +30,7 @@ import { canvasFont, composePicture, displayPage, drawPlaced, loadFonts, type Co
 import { drawText, metricsOf, setText } from "./export";
 import { decodePicture, drawBitmap } from "./import";
 import { letteringFor } from "./lettering";
-import { printedBlock, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
+import { movedOf, printedBlock, printedLinesOf, roomForWide, shiftAt, shiftOf, shiftedBlock, shiftedLayout, slopeOf, type Shift } from "./reflow";
 
 export type PictureSource = {
   sourceType?: string;
@@ -320,9 +320,11 @@ export async function drawPicture(
         // address line must not survive as halos around its old glyphs.
         const keptOf = (block: TextBlock) => typed.get(block.id)?.layout.kept ?? [];
         const gone = page.blocks.flatMap((block) => {
-          if (block.isNew || !typed.has(block.id) || !block.lines?.length) return [];
-          const kept = keptOf(block);
-          return block.lines
+          if (block.isNew || !typed.has(block.id) || !printedLinesOf(block).length) return [];
+          // Painted out where the words were printed, not where a dragged
+          // block now stands: its lines were carried with it, its print wasn't.
+          const kept = movedOf(block) ? [] : keptOf(block);
+          return printedLinesOf(block)
             .filter(
               (line) =>
                 !kept.some(
@@ -340,14 +342,17 @@ export async function drawPicture(
       context.save();
       context.setTransform(canvas.width / page.width, 0, 0, canvas.height / page.height, 0, 0);
       for (const block of retypedBlocks(page)) {
-        if (block.isNew || !block.lines?.length) continue;
+        if (block.isNew || !printedLinesOf(block).length) continue;
         const set = typed.get(block.id);
         if (!set) continue;
         // Lines whose words never changed keep their printed pixels: painting
         // them out here in another face's glyphs, and never setting them
         // again, is what left their halos standing around the new words.
-        const kept = set.layout.kept;
-        const lines = block.lines.filter(
+        // A dragged block is the exception: its printed pixels stay where
+        // they were printed while the block stands elsewhere, so every
+        // printed line is painted out there and set again at the new place.
+        const kept = movedOf(block) ? [] : set.layout.kept;
+        const lines = printedLinesOf(block).filter(
           (line) =>
             !kept.some(
               (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
@@ -532,7 +537,22 @@ export async function drawPicture(
       continue;
     }
     const size = Math.min(block.fontSize, displaySizeOf(block), block.fittedSize ?? Infinity);
-    const drawnSet = set ?? (await setOn(size === block.fontSize ? block : { ...block, fontSize: size }, printed));
+    let drawnSet = set ?? (await setOn(size === block.fontSize ? block : { ...block, fontSize: size }, printed));
+    // A dragged block's kept lines are set again at their new place with the
+    // rest: left as printed pixels they would stand at the old place, where
+    // they were painted out above.
+    if (movedOf(block) && drawnSet.layout.kept.length) {
+      drawnSet = {
+        ...drawnSet,
+        layout: {
+          ...drawnSet.layout,
+          lines: [
+            ...drawnSet.layout.lines,
+            ...drawnSet.layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width })),
+          ],
+        },
+      };
+    }
     // A PDF block whose font the page was rendered in without carrying it
     // (a built-in font, or one not stored in the file): a substitute face is
     // only metrically alike — lighter where the print was bold, upright
@@ -602,10 +622,14 @@ async function drawOwnLetters(
     });
     return words;
   };
+  // Cut from where the words were printed, however far the block was
+  // dragged from there: the letters are on the pristine page at their
+  // printed places, and the layout lines they are painted into stand where
+  // the block stands now.
   const clone: TextBlock = {
     ...block,
     fontSize: size,
-    lines: block.lines!.map((line) => ({ ...line, words: wordsOf(line) })),
+    lines: printedLinesOf(block).map((line) => ({ ...line, words: wordsOf(line) })),
   };
   let lettering: Awaited<ReturnType<typeof letteringFor>>;
   try {

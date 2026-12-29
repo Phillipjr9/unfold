@@ -3,7 +3,7 @@
 import type { Paragraph as DocxParagraph } from "docx";
 import type { PDFDocument, PDFPage } from "pdf-lib";
 import type { DocumentFont } from "@/lib/fonts/document";
-import { barsOf, blockAtSize, displaySizeOf, fittedResets, fittedSizes, layoutChanged, layoutRetyped, movedBlock, piecesOf, placeLines, printedBounds, retypedBlocks, setLinesOf, type Layout, type Rect, type SetLine, type Setting } from "@/lib/fonts/layout";
+import { barsOf, blockAtSize, displaySizeOf, fittedResets, fittedSizes, layoutChanged, layoutRetyped, movedBlock, piecesOf, placeLines, printedBounds, printedLineCover, retypedBlocks, setLinesOf, type Layout, type Rect, type SetLine, type Setting } from "@/lib/fonts/layout";
 import { resolveFont, type ResolvedFont } from "@/lib/fonts/resolve";
 import { clamp, fileStem, getDocxFontName, normalizeHexColor } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
@@ -12,7 +12,7 @@ import { canvasFrom, erasePrinted, jpegQuality, loadImage, paintCovers } from "@
 import { drawPicture } from "@/lib/image/render";
 import type { Composed } from "@/lib/image/compose";
 import { renderPicture } from "@/lib/image/export";
-import { printedBlock, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
+import { movedOf, printedBlock, printedLinesOf, roomForWide, shiftedBlock, shiftedLayout, type Shift } from "@/lib/image/reflow";
 import { renderScanPage } from "@/lib/pdf/import";
 import { readBlockStyle, type StyleReading } from "@/lib/image/stylefit";
 import { openOriginal, type OriginalPdf } from "@/lib/pdf/original";
@@ -276,6 +276,21 @@ async function setOriginal(
     const block = page.blocks.find((each) => each.id === id);
     if (block && !afresh.has(id) && !(block.ocr && typed.get(id)?.layout.size !== undefined)) typed.set(id, await setText(writer, block, page, fonts, size));
   }
+  // A dragged block's kept lines are set again at its new place: their
+  // printed pixels are painted out where they were printed (below), so
+  // left as kept they would stand at the old place beside the moved ones.
+  for (const [id, set] of typed) {
+    const block = page.blocks.find((each) => each.id === id);
+    if (!block || !movedOf(block) || !set.layout.kept.length) continue;
+    set.layout = {
+      ...set.layout,
+      lines: [
+        ...set.layout.lines,
+        ...set.layout.kept.map((line) => ({ text: line.text, x: line.x, baseline: line.baseline, width: line.width })),
+      ],
+      kept: [],
+    };
+  }
   const coversOf = () =>
     page.blocks.flatMap((block) => (typed.get(block.id)?.layout.covers ?? []).map((cover) => ({ ...cover, color: block.background })));
   // New lines set past a column move what is printed below them.
@@ -299,7 +314,21 @@ async function setOriginal(
     for (const block of moved) again.set(block.id, await setText(writer, block, page, fonts));
     for (const [id, layout] of await layoutRetyped(page, (block) => again.get(block.id)?.setting() ?? typed.get(block.id)!.setting(), room.shifts)) typed.get(id)!.layout = layout;
   }
-  const covers = [...coversOf(), ...(room?.covers ?? [])];
+  // Where the words were printed is painted out as well as where the new
+  // words now go — for a dragged block the two are different places, and
+  // the old ones must not survive beside the moved ones.
+  const printedCovers = page.blocks.flatMap((block) => {
+    const layout = typed.get(block.id)?.layout;
+    if (!layout || block.isNew) return [];
+    const kept = movedOf(block) ? [] : layout.kept;
+    return printedLinesOf(block)
+      .filter(
+        (line) =>
+          !kept.some((each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text)),
+      )
+      .map((line) => ({ ...printedLineCover(block)(line), color: block.background }));
+  });
+  const covers = [...coversOf(), ...(room?.covers ?? []), ...printedCovers];
   // The page as its saved PDF draws it, finely enough to print, wherever something on it changed.
   const changed = page.blocks.some((block) => block.edited || block.isNew);
   const rendered = input.images[page.sourcePageIndex as number];
