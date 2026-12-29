@@ -38,6 +38,7 @@ const DOCUMENT_PROMPTS = [
   "Use a professional tone throughout.",
   "Fix grammar and polish — don't change the meaning.",
   "Use a confident, direct tone.",
+  "When does this agreement take effect?",
 ];
 
 const SELECTION_PROMPTS = [
@@ -299,7 +300,7 @@ export function Inspector({
   const engineBadge = aiStatus?.label ?? "DocUnfold AI";
   const engineHelp = aiStatus?.generative
     ? aiStatus.hint
-    : "Included AI tools · polish, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Proposals are reviewed before anything changes.";
+    : "Included AI tools · polish, proofread, tone, shorten, summarize, plain language, lists, casing, styling, dates, and replace — keeping numbers and names when you ask. Plain questions (“when does this expire?”) are answered by quoting the matching line. Proposals are reviewed before anything changes.";
   const historyBusy = snapshotBusy || restoringRevisionId !== null;
   const badge = selectedBlock
     ? selectedBlock.isNew

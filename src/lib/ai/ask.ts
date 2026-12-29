@@ -20,7 +20,7 @@ import {
   type AiConstraints,
 } from "./constraints";
 import { stripDates } from "./dates";
-import { localAsk } from "./local";
+import { answerQuestion, localAsk } from "./local";
 import { callModel, getProvider, type ModelProvider } from "./provider";
 
 const MODEL_MAX_BATCHES = 8;
@@ -328,6 +328,47 @@ function mergeEdits(edits: AiEdit[]): AiEdit[] {
   );
 }
 
+const READING_FIX_CUE = /\b(?:misread\w*|reading errors?|ocr|text recognition)\b/i;
+
+/**
+ * “Keep every number exactly as it is” is a promise, whichever engine made
+ * the edit: a text change that would drop one of those numbers loses its
+ * text (styling may still apply). Repairing misread digits is exempt —
+ * there, changing the digits back is the whole point of the ask.
+ */
+function guardKeptNumbers(
+  edits: AiEdit[],
+  blocks: AiBlockInput[],
+  instruction: string,
+): { edits: AiEdit[]; dropped: number } {
+  if (
+    !parseAiConstraints(instruction).preserveNumbers ||
+    READING_FIX_CUE.test(instruction)
+  ) {
+    return { edits, dropped: 0 };
+  }
+  const originals = new Map(blocks.map((block) => [block.id, block.text] as const));
+  let dropped = 0;
+  const guarded: AiEdit[] = [];
+  for (const edit of edits) {
+    if (edit.text === undefined) {
+      guarded.push(edit);
+      continue;
+    }
+    const original = originals.get(edit.blockId);
+    if (
+      original !== undefined &&
+      missingNumbers(stripDates(original), stripDates(edit.text)).length > 0
+    ) {
+      dropped += 1;
+      if (edit.style) guarded.push({ blockId: edit.blockId, style: edit.style });
+      continue;
+    }
+    guarded.push(edit);
+  }
+  return { edits: guarded, dropped };
+}
+
 /**
  * Turn a natural-language instruction into block edits. A connected model is
  * used when available; otherwise (and whenever a call fails) the local engine
@@ -353,12 +394,32 @@ export async function askDocUnfold(input: {
     };
   }
 
-  const builtIn = (fallbackReason: string | null): AskResponse => ({
-    ...localAsk(instruction, blocks, scope),
-    engine: "ai",
-    engineLabel: "DocUnfold AI",
-    fallbackReason,
-  });
+  // A plain question about the document is answered by quoting the matching
+  // line — instant and checkable, whichever engine would otherwise run.
+  const answer = answerQuestion(instruction, blocks, scope);
+  if (answer) {
+    return {
+      ...answer,
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
+      fallbackReason: null,
+    };
+  }
+
+  const builtIn = (fallbackReason: string | null): AskResponse => {
+    const local = localAsk(instruction, blocks, scope);
+    const { edits, dropped } = guardKeptNumbers(local.edits, blocks, instruction);
+    return {
+      edits,
+      message:
+        dropped > 0 && edits.length === 0
+          ? "Nothing changed — that edit would have altered numbers you asked to keep exactly as they are."
+          : local.message,
+      engine: "ai",
+      engineLabel: "DocUnfold AI",
+      fallbackReason,
+    };
+  };
 
   const provider = getProvider();
   if (!provider) return builtIn(null);
@@ -416,8 +477,13 @@ export async function askDocUnfold(input: {
 
   if (succeeded === 0) {
     const local = localAsk(instruction, blocks, scope);
+    const { edits, dropped } = guardKeptNumbers(local.edits, blocks, instruction);
     return {
-      ...local,
+      edits,
+      message:
+        dropped > 0 && edits.length === 0
+          ? "Nothing changed — that edit would have altered numbers you asked to keep exactly as they are."
+          : local.message,
       engine: "ai",
       engineLabel: "DocUnfold AI",
       fallbackReason:
@@ -430,8 +496,9 @@ export async function askDocUnfold(input: {
   // with the built-in engine, which checks the same constraints itself.
   if (rejectedBlocks.length > 0) {
     const local = localAsk(instruction, rejectedBlocks, scope);
-    if (local.edits.length > 0) {
-      allEdits.push(...local.edits);
+    const { edits } = guardKeptNumbers(local.edits, rejectedBlocks, instruction);
+    if (edits.length > 0) {
+      allEdits.push(...edits);
       usedLocal = true;
       summaries.push("");
     }
@@ -439,8 +506,9 @@ export async function askDocUnfold(input: {
   const fallbackBlocks = [...failedBatches.flat(), ...overflowBlocks];
   if (fallbackBlocks.length > 0) {
     const local = localAsk(instruction, fallbackBlocks, scope);
-    if (local.edits.length > 0) {
-      allEdits.push(...local.edits);
+    const { edits } = guardKeptNumbers(local.edits, fallbackBlocks, instruction);
+    if (edits.length > 0) {
+      allEdits.push(...edits);
       usedLocal = true;
       summaries.push("");
     }

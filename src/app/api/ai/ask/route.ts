@@ -35,7 +35,9 @@ export async function POST(request: Request) {
   }
 
   const blocks = pages
-    .flatMap((page) => page.blocks)
+    .flatMap((page) =>
+      page.blocks.map((block) => ({ ...block, pageIndex: page.pageIndex })),
+    )
     .filter((block) => block.text.trim().length > 0)
     .filter((block) => scope === "document" || selected.has(block.id));
 

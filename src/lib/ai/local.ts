@@ -98,6 +98,20 @@ const TYPO_MAP: TextMap[] = [
   [/\byoure\b/gi, "you're"],
   [/\btheyre\b/gi, "they're"],
   [/\bweve\b/gi, "we've"],
+  [/\brecieved\b/gi, "received"],
+  [/\brecieving\b/gi, "receiving"],
+  [/\bseperated\b/gi, "separated"],
+  [/\bseperately\b/gi, "separately"],
+  [/\boccured\b/gi, "occurred"],
+  [/\badresses\b/gi, "addresses"],
+  [/\bgoverments\b/gi, "governments"],
+  [/\btheirselves\b/gi, "themselves"],
+  [/\bdependant\b/gi, "dependent"],
+  [/\bindependant\b/gi, "independent"],
+  [/\bcompletly\b/gi, "completely"],
+  [/\bexistance\b/gi, "existence"],
+  [/\bprefered\b/gi, "preferred"],
+  [/\brefering\b/gi, "referring"],
 ];
 
 const CONTRACTION_EXPANSIONS: TextMap[] = [
@@ -888,6 +902,248 @@ function cleanSignatureValue(raw: string): string {
 }
 
 
+/**
+ * Reading-error repair for text read from a picture: digits misread as
+ * look-alike letters in number, date and amount tokens ("2O25",
+ * "12-595-1O48O1", "1,5OO"), and look-alike digits hiding inside words
+ * ("Fl0rida", "SM1TH"). Conservative on purpose — a token only changes when
+ * it already contains a real digit and reads as a number, or a digit sits
+ * between letters — and every change lands as a proposal the person ticks.
+ */
+const READING_CUE =
+  /\b(?:misread\w*|reading errors?|read automatically|text recognition|ocr errors?|optical character)\b/i;
+
+const BASE_LOOKALIKE: Record<string, string> = { O: "0", o: "0", l: "1", I: "1" };
+const WIDE_LOOKALIKE: Record<string, string> = { ...BASE_LOOKALIKE, S: "5", B: "8" };
+
+function mapLookalikes(value: string, map: Record<string, string>): string {
+  return value.replace(/[OolISB]/g, (ch) => map[ch] ?? ch);
+}
+
+function fixReadingCore(core: string): string {
+  const digitCount = (core.match(/\d/g) ?? []).length;
+  if (digitCount === 0) return core;
+  // Dates with look-alike digits: O7/24/2025, 07-24-2O25.
+  if (/^[0-9OolI]{1,4}([/-])[0-9OolI]{1,2}\1[0-9OolI]{2,4}$/.test(core)) {
+    return mapLookalikes(core, BASE_LOOKALIKE);
+  }
+  // Amounts: grouped thousands or a decimal part carrying a look-alike.
+  if (
+    /^[0-9OolISB]{1,3}(,[0-9OolISB]{3})+(\.[0-9OolISB]{1,2})?$/.test(core) ||
+    (/^\d{1,3}(,\d{3})*\.[0-9OolISB]+$/.test(core) && /[OolISB]/.test(core))
+  ) {
+    return mapLookalikes(core, WIDE_LOOKALIKE);
+  }
+  // Plain number tokens (separators ignored), half or more real digits.
+  const alnum = core.replace(/[.,/-]/g, "");
+  if (
+    alnum.length >= 2 &&
+    /^[0-9OolI]+$/.test(alnum) &&
+    /[OolI]/.test(alnum) &&
+    digitCount * 2 >= alnum.length
+  ) {
+    return mapLookalikes(core, BASE_LOOKALIKE);
+  }
+  // A year or number ending in a misread 5 or 8: 202S, 19B0 handled above.
+  if (/^\d[0-9SB]{2,}$/.test(core)) return mapLookalikes(core, WIDE_LOOKALIKE);
+  // A look-alike digit hiding inside a word, letters on both sides.
+  if (
+    /^[A-Za-z]+\d[A-Za-z0-9]*$/.test(core) &&
+    (core.match(/[A-Za-z]/g) ?? []).length >= 3
+  ) {
+    return core.replace(/./g, (ch, index) => {
+      const prev = core[index - 1] ?? "";
+      const next = core[index + 1] ?? "";
+      if (!/[A-Za-z]/.test(prev) || !/[A-Za-z]/.test(next)) return ch;
+      if (ch === "0") return /[A-Z]/.test(prev) ? "O" : "o";
+      if (ch === "1") return /[A-Z]/.test(prev) && /[A-Z]/.test(next) ? "I" : "l";
+      if (ch === "5") return /[A-Z]/.test(prev) ? "S" : "s";
+      if (ch === "8") return /[A-Z]/.test(prev) ? "B" : "b";
+      return ch;
+    });
+  }
+  return core;
+}
+
+function fixReadingToken(token: string): string {
+  const lead = /^[^A-Za-z0-9$€£]*/.exec(token)?.[0] ?? "";
+  const rest = token.slice(lead.length);
+  const trail = /[^A-Za-z0-9%]*$/.exec(rest)?.[0] ?? "";
+  let core = rest.slice(0, rest.length - trail.length);
+  let prefix = "";
+  if (/^[$€£]/.test(core)) {
+    prefix = core.charAt(0);
+    core = core.slice(1);
+  }
+  let suffix = "";
+  if (core.endsWith("%")) {
+    suffix = "%";
+    core = core.slice(0, -1);
+  }
+  if (!core) return token;
+  return `${lead}${prefix}${fixReadingCore(core)}${suffix}${trail}`;
+}
+
+function fixReadingText(text: string): string {
+  const untangled = text
+    .replace(/ﬀ/g, "ff")
+    .replace(/ﬁ/g, "fi")
+    .replace(/ﬂ/g, "fl")
+    .replace(/\S+/g, fixReadingToken);
+  return polishText(untangled);
+}
+
+/**
+ * Plain questions about the document ("when does this expire?", "what font
+ * is this set in?") answered by quoting the matching line — never by writing
+ * an answer the text does not contain. Returns null when the instruction is
+ * not a question, so the usual edit dispatch takes it. Because our AI is
+ * proposal-first and deterministic locally, a quoted-line answer is the
+ * honest assistant move: instant, private, and checkable at a glance.
+ */
+export function answerQuestion(
+  instruction: string,
+  blocks: AiBlockInput[],
+  scope: AiScope,
+): LocalResult | null {
+  const text = instruction.trim();
+  if (!text) return null;
+
+  // Asked first, before the edit-verb exclusion below: “what font is this
+  // set in?” contains “set”, but it is a question, not an edit.
+  const usable0 = blocks.filter((block) => block.text.trim().length > 0);
+  if (/\b(?:font|typeface)\b/i.test(text) && /\b(?:what|which|used)\b/i.test(text)) {
+    const counts = new Map<string, number>();
+    for (const block of usable0) {
+      const face = block.font?.trim();
+      if (face) counts.set(face, (counts.get(face) ?? 0) + 1);
+    }
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (top) {
+      return { edits: [], message: `This text is mostly set in ${top[0]}.` };
+    }
+  }
+
+  if (
+    /\b(?:make|change|replace|fix|shorten|shorter|summari[sz]e|polish|proofread|reword|rewrite|turn|convert|add|remove|delete|set|update|merge|split|translate)\b/i.test(
+      text,
+    )
+  ) {
+    return null;
+  }
+  const startsQuestion =
+    /^(?:what|when|who|whom|whose|where|which|how|why)\b/i.test(text);
+  const asksToTell =
+    /^(?:can you tell me|tell me|list|show me|find|search for)\b/i.test(text);
+  if (!startsQuestion && !asksToTell && !/\?$/.test(text)) return null;
+
+  const usable = blocks.filter((block) => block.text.trim().length > 0);
+  if (usable.length === 0) return null;
+  const where = scope === "selection" ? "this selection" : "the document";
+
+  if (/how many words/i.test(text)) {
+    const total = usable.reduce(
+      (sum, block) => sum + block.text.split(/\s+/).filter(Boolean).length,
+      0,
+    );
+    return {
+      edits: [],
+      message: `That is ${total} ${total === 1 ? "word" : "words"} in ${where}.`,
+    };
+  }
+  if (/how many (?:paragraphs|blocks)\b/i.test(text)) {
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection has" : "The document has"} ${usable.length} ${usable.length === 1 ? "paragraph" : "paragraphs"}.`,
+    };
+  }
+  if (/how many lines\b/i.test(text)) {
+    const total = usable.reduce(
+      (sum, block) =>
+        sum + block.text.split("\n").filter((line) => line.trim()).length,
+      0,
+    );
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection has" : "The document has"} ${total} ${total === 1 ? "line" : "lines"} of text.`,
+    };
+  }
+  if (/how many pages\b/i.test(text) && usable.every((block) => typeof block.pageIndex === "number")) {
+    const count = new Set(usable.map((block) => block.pageIndex)).size;
+    return {
+      edits: [],
+      message: `${where === "this selection" ? "This selection comes from" : "The document has"} ${count} ${count === 1 ? "page" : "pages"}.`,
+    };
+  }
+
+  const keywords = wordsIn(text);
+  const numbers = (text.match(/\d[\d,.]*\d|\d/g) ?? []).map((n) =>
+    n.replace(/,/g, ""),
+  );
+  if (keywords.length === 0 && numbers.length === 0) return null;
+
+  const wantsDate = /\b(?:when|deadline|expir\w*|effective|due)\b/i.test(text);
+  const wantsAmount =
+    /\b(?:how much|how many|amount|cost|price|total|fee|salary|rate)\b/i.test(text);
+  const wantsWho = /\bwho\b/i.test(text);
+
+  type Candidate = { sentence: string; block: AiBlockInput; score: number };
+  const candidates: Candidate[] = [];
+  for (const block of usable) {
+    const sentences = splitSentences(block.text);
+    const pool = sentences.length > 0 ? sentences : [block.text.trim()];
+    for (const sentence of pool) {
+      if (sentence.split(/\s+/).filter(Boolean).length < 3) continue;
+      const lower = ` ${sentence
+        .toLowerCase()
+        .replace(/’/g, "'")
+        .replace(/[^a-z0-9\s'-]/g, " ")} `;
+      let score = 0;
+      for (const keyword of [...keywords, ...numbers]) {
+        if (lower.includes(` ${keyword} `) || lower.includes(` ${keyword}'s `)) {
+          score += keyword.length >= 6 ? 2 : 1;
+        } else if (keyword.length >= 5 && lower.includes(` ${keyword.slice(0, -2)}`)) {
+          score += 1;
+        }
+      }
+      if (score === 0) continue;
+      if (wantsDate && findDateTokens(sentence).length > 0) score += 4;
+      if (wantsAmount && /\d/.test(sentence)) score += 3;
+      if (wantsWho && properNamesIn(sentence).length > 0) score += 3;
+      candidates.push({ sentence, block, score });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  const clearWinner =
+    best !== undefined &&
+    (candidates.length === 1 || (candidates[1]?.score ?? 0) < best.score);
+  if (!best || (best.score < 3 && !(clearWinner && best.score >= 2))) {
+    return {
+      edits: [],
+      message:
+        "I couldn't find that in the text here, so I won't guess. Try naming an exact word, a name, or a number from the passage.",
+    };
+  }
+  const quote = (candidate: Candidate): string => {
+    const clipped =
+      candidate.sentence.length > 280
+        ? `${candidate.sentence.slice(0, 280).trimEnd()}…`
+        : candidate.sentence;
+    const page =
+      typeof candidate.block.pageIndex === "number"
+        ? ` (page ${candidate.block.pageIndex + 1})`
+        : "";
+    return `“${clipped}”${page}`;
+  };
+  let message = `${scope === "selection" ? "This selection says" : "The document says"}: ${quote(best)}`;
+  const second = candidates[1];
+  if (second && second.score >= best.score - 1 && second.block.id !== best.block.id) {
+    message += `\nAlso: ${quote(second)}`;
+  }
+  return { edits: [], message };
+}
+
 export function localAsk(
   instruction: string,
   blocks: AiBlockInput[],
@@ -1560,6 +1816,29 @@ export function localAsk(
     return {
       edits: [{ blockId: target.id, text: headline }],
       message: `Wrote the headline “${headline}”.`,
+    };
+  }
+
+  // Reading-error repair: text read from a picture, checked for digits and
+  // letters swapped by the reader. Runs locally, so a scanned file gets the
+  // same check with or without a connected model.
+  if (READING_CUE.test(trimmedInstruction)) {
+    const found = collectEdits(usable, (block) => {
+      const next = fixReadingText(block.text);
+      return next !== block.text ? next : null;
+    });
+    const edits = styleInstruction
+      ? found.map((edit) => ({
+          ...edit,
+          style: { ...(edit.style ?? {}), ...styleInstruction },
+        }))
+      : found;
+    return {
+      edits,
+      message:
+        edits.length > 0
+          ? `I found likely reading errors in ${countLabel(edits.length)} — tick the highlighted changes you agree with before applying any of them.`
+          : "I checked this reading for likely misreadings (digits read as letters and the like) and found none I could safely propose, so nothing changed.",
     };
   }
 

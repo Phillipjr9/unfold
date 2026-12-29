@@ -180,6 +180,8 @@ export type AiBlockInput = {
   align?: BlockAlign;
   /** The block belongs to a signature area; see TextBlock.signature. */
   signature?: boolean;
+  /** Zero-based page the block sits on, when the caller knows it (document answers cite it). */
+  pageIndex?: number;
 };
 
 export type AiEdit = {

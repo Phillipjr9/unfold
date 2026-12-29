@@ -68,7 +68,7 @@ const FALLBACK_AI_STATUS: AiStatus = {
   engine: "ai",
   label: "DocUnfold AI",
   generative: false,
-  hint: "The included AI tools handle polish, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Connect an AI key on the server for freeform rewrites, drafting, and translation.",
+  hint: "The included AI tools handle polish, proofreading, tone, shortening, summaries, plain language, lists, casing, styling, find-and-replace, and date changes (shift, set, re-year, or reformat every date) — keeping numbers or names when asked. Plain questions about the document (“when does this expire?”) are answered by quoting the matching line. Connect an AI key on the server for freeform rewrites, drafting, and translation.",
 };
 
 type ExportOption = {
@@ -854,10 +854,11 @@ export function Workspace() {
       adoptProject(detail, analyzed.images, buffer, type, analyzed.fonts);
 
       // A picture's words were read by OCR, which misreads look-alike
-      // characters. When AI drafting is available it checks the reading straight
-      // away and offers corrections preview-first, like any other AI edit —
+      // characters. The reading is checked straight away — by the included
+      // tools when no model is connected — and corrections are offered
+      // preview-first, like any other AI edit —
       // the scan's text is never silently overwritten.
-      const checkReading = picture && hasText && aiStatus?.generative === true;
+      const checkReading = picture && hasText;
       if (checkReading) {
         setQueuedEdit({
           projectId: project.id,
