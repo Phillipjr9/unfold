@@ -24,6 +24,7 @@ const GLYPHS: Record<string, ReactNode> = {
     </>
   ),
   "check.webp": <path d="M5 12.5l4.5 4.5L19 7.5" />,
+  "cursor.webp": <path d="M6 3l13 8.5-6.8.8L9.5 19z" />,
   "lock.webp": (
     <>
       <path d="M5 11h14v9H5z" />

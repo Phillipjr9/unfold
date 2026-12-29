@@ -169,8 +169,8 @@ function ToggleButton({
       className={cn(
         "inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors disabled:cursor-not-allowed disabled:opacity-40",
         pressed
-          ? "border-ink bg-ink text-paper"
-          : "border-ink/10 bg-paper-3 text-ink hover:border-ink/30",
+          ? "border-butter bg-butter text-ink"
+          : "border-white/12 bg-white/[0.04] text-paper hover:border-white/35",
       )}
     >
       {children}
@@ -309,6 +309,8 @@ export function Inspector({
         : "Original"
     : null;
 
+  const lineHeightOptions = [1, 1.15, 1.25, 1.5, 1.75, 2];
+  const letterSpacingOptions = [0, 0.02, 0.04, 0.05, 0.1, 0.2, 0.35];
   const families = documentFamilies(fonts);
   const activeFont = selectedBlock ? resolveFont(selectedBlock, selectedBlock.text, fonts) : null;
   const fontNote = matchedFont
@@ -396,13 +398,13 @@ export function Inspector({
   return (
     <aside
       aria-label="Selected text, AI edits, and version history"
-      className="thin-scrollbar flex min-h-0 flex-col gap-4 border-t border-ink/10 bg-paper-2/50 p-4 lg:h-full lg:overflow-y-auto lg:border-l lg:border-t-0"
+      className="thin-scrollbar flex min-h-0 flex-col gap-4 border-t border-white/10 bg-night-2 p-4 text-paper lg:h-full lg:overflow-y-auto lg:border-l lg:border-t-0"
     >
       {/* Selected text ---------------------------------------------------- */}
-      <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
+      <section className="card-shadow shrink-0 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
-            Selected text
+          <h2 className="text-[10.5px] font-semibold uppercase tracking-[0.2em] text-paper/45">
+            Format text
           </h2>
           {badge ? (
             <span
@@ -411,8 +413,8 @@ export function Inspector({
                 selectedBlock?.isNew
                   ? "bg-butter/70 text-ink"
                   : selectedBlock?.edited
-                    ? "bg-flame/10 text-flame"
-                    : "bg-ink/[0.06] text-soft",
+                    ? "bg-flame/20 text-[#ffa27d]"
+                    : "bg-white/[0.08] text-paper/60",
               )}
             >
               {badge}
@@ -435,7 +437,7 @@ export function Inspector({
               )}
               spellCheck
               placeholder="This block is empty. Type to put words back."
-              className="w-full resize-y rounded-xl border border-ink/10 bg-white/70 px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-ink outline-none transition placeholder:text-soft/55 focus:border-flame/55 focus:ring-2 focus:ring-flame/10"
+              className="w-full resize-y rounded-xl border border-white/12 bg-night px-3 py-2.5 font-serif text-[15px] leading-[1.6] text-paper outline-none transition placeholder:text-paper/30 focus:border-butter/60 focus:ring-2 focus:ring-butter/15"
             />
             <div className="mt-3 grid grid-cols-[minmax(0,1fr)_86px] gap-2">
               <FontSelect
@@ -451,21 +453,21 @@ export function Inspector({
                   key={selectedBlock.id}
                   value={Math.round((drawnSize ?? selectedBlock.fontSize) * 10) / 10}
                   onCommit={(next) => onUpdateStyle({ fontSize: clamp(next, 4, 200) })}
-                  className="h-9 w-full rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
+                  className="h-9 w-full rounded-lg border border-white/12 bg-white/[0.05] px-2 text-xs text-paper outline-none focus:border-butter/60"
                 />
               </label>
             </div>
 
             {fittedFrom !== undefined && drawnSize !== undefined ? (
-              <p data-fit-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
-                <span className="font-semibold text-ink">Set smaller to fit.</span> These words take more room than the{" "}
+              <p data-fit-note="true" className="mt-1.5 text-[11px] leading-4 text-paper/45">
+                <span className="font-semibold text-paper">Set smaller to fit.</span> These words take more room than the{" "}
                 {Math.round(fittedFrom * 10) / 10} pt printed there, so they are set at {Math.round(drawnSize * 10) / 10} pt. A size you type
                 is used as it is.
               </p>
             ) : null}
             {activeFont ? (
-              <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-soft">
-                <span className="font-semibold text-ink">{activeFont.label}</span>
+              <p data-font-note="true" className="mt-1.5 text-[11px] leading-4 text-paper/45">
+                <span className="font-semibold text-paper">{activeFont.label}</span>
                 {". "}
                 {fontNote}
               </p>
@@ -473,7 +475,7 @@ export function Inspector({
             <button
               type="button"
               onClick={onAddFont}
-              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-ink underline underline-offset-2 hover:text-flame"
+              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-paper/70 underline underline-offset-2 hover:text-butter"
             >
               <Icon name="text.webp" size={16} />
               Add a font file
@@ -496,7 +498,7 @@ export function Inspector({
               </ToggleButton>
               <span
                 aria-hidden="true"
-                className="mx-0.5 h-6 w-px bg-ink/10"
+                className="mx-0.5 h-6 w-px bg-white/10"
               />
               {(
                 [
@@ -520,10 +522,10 @@ export function Inspector({
                 title="Text colour"
                 value={selectedBlock.color}
                 onChange={(event) => onUpdateStyle({ color: event.target.value })}
-                className="h-8 w-8 cursor-pointer rounded-lg border border-ink/10 bg-paper-3 p-1"
+                className="h-8 w-8 cursor-pointer rounded-lg border border-white/15 bg-white/[0.06] p-1"
               />
               {selectedBlock.isNew ? (
-                <label className="ml-auto flex items-center gap-1.5 text-[11px] text-soft">
+                <label className="ml-auto flex items-center gap-1.5 text-[11px] text-paper/50">
                   <span>Box</span>
                   <input
                     type="number"
@@ -538,15 +540,62 @@ export function Inspector({
                       if (!Number.isFinite(next)) return;
                       onUpdateStyle({ width: clamp(next, 24, 4000) });
                     }}
-                    className="h-8 w-[62px] rounded-lg border border-ink/10 bg-paper-3 px-2 text-xs text-ink outline-none focus:border-flame/55"
+                    className="h-8 w-[62px] rounded-lg border border-white/12 bg-white/[0.05] px-2 text-xs text-paper outline-none focus:border-butter/60"
                   />
                   <span>pt</span>
                 </label>
               ) : null}
             </div>
 
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-paper/45">
+                  Line spacing
+                </span>
+                <select
+                  aria-label="Line spacing"
+                  value={String(selectedBlock.lineHeight)}
+                  onChange={(event) => onUpdateStyle({ lineHeight: Number(event.target.value) })}
+                  className="mt-1 h-9 w-full rounded-lg border border-white/12 bg-white/[0.05] px-2 text-xs text-paper outline-none focus:border-butter/60 [&>option]:text-ink"
+                >
+                  {!lineHeightOptions.includes(selectedBlock.lineHeight) ? (
+                    <option value={String(selectedBlock.lineHeight)}>
+                      {selectedBlock.lineHeight} (as printed)
+                    </option>
+                  ) : null}
+                  {lineHeightOptions.map((value) => (
+                    <option key={value} value={String(value)}>
+                      {value === 1 ? "1.0 · Single" : value === 2 ? "2.0 · Double" : value}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-paper/45">
+                  Character spacing
+                </span>
+                <select
+                  aria-label="Character spacing"
+                  value={String(Math.round((selectedBlock.letterSpacing ?? 0) * 100) / 100)}
+                  onChange={(event) => onUpdateStyle({ letterSpacing: Number(event.target.value) })}
+                  className="mt-1 h-9 w-full rounded-lg border border-white/12 bg-white/[0.05] px-2 text-xs text-paper outline-none focus:border-butter/60 [&>option]:text-ink"
+                >
+                  {!letterSpacingOptions.includes(Math.round((selectedBlock.letterSpacing ?? 0) * 100) / 100) ? (
+                    <option value={String(Math.round((selectedBlock.letterSpacing ?? 0) * 100) / 100)}>
+                      {Math.round((selectedBlock.letterSpacing ?? 0) * 100) / 100} em (as printed)
+                    </option>
+                  ) : null}
+                  {letterSpacingOptions.map((value) => (
+                    <option key={value} value={String(value)}>
+                      {value === 0 ? "Normal" : `${value} em`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
             <div className="mt-3">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-soft">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-paper/45">
                 AI quick edits
               </p>
               <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -557,7 +606,7 @@ export function Inspector({
                     title={action.instruction}
                     disabled={aiBusy || proposalPending}
                     onClick={() => onQuickAi(action.instruction)}
-                    className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/50 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+                    className="rounded-full border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-paper/75 transition-colors hover:border-butter/50 hover:text-butter disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {action.label}
                   </button>
@@ -565,12 +614,12 @@ export function Inspector({
               </div>
             </div>
 
-            <div className="mt-3 flex items-center justify-between gap-2 border-t border-ink/10 pt-3">
+            <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/10 pt-3">
               <button
                 type="button"
                 onClick={onResetBlock}
                 disabled={!selectedBlock.isNew && !selectedBlock.edited}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-paper/55 transition-colors hover:text-paper disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Icon name="reset.webp" size={18} />
                 {selectedBlock.isNew ? "Remove block" : "Reset"}
@@ -580,7 +629,7 @@ export function Inspector({
                   type="button"
                   onClick={onDeleteBlock}
                   disabled={selectedBlock.text.length === 0}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-soft transition-colors hover:text-flame disabled:cursor-not-allowed disabled:opacity-35"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-paper/55 transition-colors hover:text-[#ffa27d] disabled:cursor-not-allowed disabled:opacity-35"
                 >
                   <Icon name="trash.webp" size={18} />
                   Delete text
@@ -589,9 +638,9 @@ export function Inspector({
             </div>
           </div>
         ) : (
-          <div className="mt-3 flex items-start gap-3 rounded-xl border border-dashed border-ink/15 bg-paper/60 p-3">
+          <div className="mt-3 flex items-start gap-3 rounded-xl border border-dashed border-white/12 bg-white/[0.03] p-3">
             <Icon name="pencil.webp" size={22} />
-            <p className="text-[13px] leading-5 text-soft">
+            <p className="text-[13px] leading-5 text-paper/55">
               Click any paragraph or line on the page to edit it. Changed blocks
               are repainted in place; everything else stays exactly as it was.
             </p>
@@ -600,7 +649,7 @@ export function Inspector({
       </section>
 
       {/* AI --------------------------------------------------------------- */}
-      <section className="dark-card-shadow shrink-0 rounded-2xl bg-ink p-4 text-paper">
+      <section className="dark-card-shadow shrink-0 rounded-2xl border border-white/10 bg-white/[0.05] p-4 text-paper">
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <AiAvatar size={34} busy={aiBusy} />
@@ -908,9 +957,9 @@ export function Inspector({
       </section>
 
       {/* Version history -------------------------------------------------- */}
-      <section className="card-shadow shrink-0 rounded-2xl border border-ink/10 bg-paper-3 p-4">
+      <section className="card-shadow shrink-0 rounded-2xl border border-white/10 bg-white/[0.04] p-4">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-soft">
+          <h2 className="flex items-center gap-2 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-paper/45">
             <Icon name="history.webp" size={20} />
             Version history
           </h2>
@@ -918,14 +967,14 @@ export function Inspector({
             type="button"
             onClick={onSnapshot}
             disabled={!projectId || historyBusy}
-            className="rounded-full border border-ink/12 bg-paper-3 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/45 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+            className="rounded-full border border-white/12 px-2.5 py-1 text-[11px] font-medium text-paper/75 transition-colors hover:border-butter/50 hover:text-butter disabled:cursor-not-allowed disabled:opacity-40"
           >
             {snapshotBusy ? "Saving…" : "Snapshot"}
           </button>
         </div>
 
         {revisions.length === 0 ? (
-          <p className="mt-3 text-xs leading-5 text-soft">
+          <p className="mt-3 text-xs leading-5 text-paper/50">
             AI passes and manual snapshots will appear here, ready to restore.
           </p>
         ) : (
@@ -935,13 +984,13 @@ export function Inspector({
               return (
                 <li
                   key={revision.id}
-                  className="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1.5 transition-colors hover:bg-paper-2/70"
+                  className="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1.5 transition-colors hover:bg-white/[0.05]"
                 >
                   <div className="min-w-0">
-                    <p className="truncate text-xs font-medium text-ink">
+                    <p className="truncate text-xs font-medium text-paper">
                       {revision.label}
                     </p>
-                    <p className="mt-0.5 text-[10.5px] text-soft">
+                    <p className="mt-0.5 text-[10.5px] text-paper/45">
                       {timeAgo(revision.createdAt)}
                     </p>
                   </div>
@@ -949,7 +998,7 @@ export function Inspector({
                     type="button"
                     onClick={() => onRestoreRevision(revision.id)}
                     disabled={historyBusy}
-                    className="flex-none rounded-full border border-ink/10 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-flame/45 hover:text-flame disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex-none rounded-full border border-white/12 px-2.5 py-1 text-[11px] font-medium text-paper/70 transition-colors hover:border-butter/50 hover:text-butter disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {restoring ? "Restoring…" : "Restore"}
                   </button>
@@ -959,7 +1008,7 @@ export function Inspector({
           </ol>
         )}
         {revisions.length > 6 ? (
-          <p className="mt-2 text-[10.5px] text-soft">
+          <p className="mt-2 text-[10.5px] text-paper/45">
             + {revisions.length - 6} earlier versions in your workspace
           </p>
         ) : null}

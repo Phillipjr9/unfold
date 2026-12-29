@@ -120,7 +120,7 @@ export function FontSelect({
             toggle();
           }
         }}
-        className="flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-ink/10 bg-paper-3 px-2 text-ink outline-none transition focus:border-flame/55"
+        className="flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-white/12 bg-white/[0.05] px-2 text-paper outline-none transition focus:border-butter/60"
       >
         <span
           className="min-w-0 truncate text-left text-[13px] leading-5"

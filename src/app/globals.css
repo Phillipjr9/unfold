@@ -101,6 +101,13 @@ body::after {
   background-position: center;
 }
 
+/* The editor canvas: pale dots on the night ground the page sits on. */
+.dot-grid-dark {
+  background-image: radial-gradient(rgba(244, 239, 229, 0.09) 1px, transparent 1px);
+  background-size: 18px 18px;
+  background-position: center;
+}
+
 .no-scrollbar {
   scrollbar-width: none;
 }
