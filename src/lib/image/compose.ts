@@ -739,11 +739,82 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
       words.forEach((word) => stays.add({ x: word.x, line: row }));
     }
   }
+  // A picture line set where it was printed is placed word by word at the
+  // printed words' own places. Set as one piece, the line is repainted by
+  // advancing each word by the last word's measured width, so a word the
+  // measure gets wrong lands on its neighbour, and every word on the line
+  // is redrawn whether it changed or not. Here each word goes back where it
+  // was printed, and only a new word takes new room, pushing what follows
+  // by just the difference between it and the word it stands in for.
+  const claimed = new Set<number>();
+  const wordPieces = (line: Layout["lines"][number]): Placed[] | null => {
+    if (!block.ocr || movedOf(block) || line.spread) return null;
+    const tokens = line.text.split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) return null;
+    const row = rows.findIndex(
+      (each, at) => !claimed.has(at) && Math.abs(each.baseline - line.baseline) < 0.6 && Math.abs(each.x - line.x) <= 1,
+    );
+    if (row < 0 || !rows[row].words?.length) return null;
+    claimed.add(row);
+    const printedWords = rows[row].words!;
+    const matched = stillPrinted(
+      printedWords.map((word, i) => ({ ...word, line: row, index: i })),
+      tokens,
+    );
+    const matchedIdx = new Set(matched.flatMap((word) => (word ? [word.index] : [])));
+    const space = wordSpace ?? measure(" ").advance;
+    const pieces: Placed[] = [];
+    let endInk = 0;
+    let lastPrinted = -1;
+    let placedAny = false;
+    const gapTo = (next: number) => {
+      const before = lastPrinted >= 0 ? printedWords[lastPrinted] : undefined;
+      const after = printedWords[next];
+      return before && after && next > lastPrinted ? after.x - (before.x + before.width) : space;
+    };
+    for (const [at, token] of tokens.entries()) {
+      const old = matched[at];
+      const extent = measure(token);
+      let inkX: number;
+      let width: number;
+      if (old) {
+        const printedWord = printedWords[old.index];
+        inkX = placedAny ? endInk + gapTo(old.index) : printedWord.x;
+        width = printedWord.width;
+        endInk = inkX + printedWord.width;
+        lastPrinted = old.index;
+      } else {
+        // The printed word this new one stands in the place of, if any.
+        const found = printedWords.findIndex((_, i) => i > lastPrinted && !matchedIdx.has(i));
+        const slot = found >= 0 ? found : undefined;
+        inkX = placedAny ? endInk + gapTo(slot ?? printedWords.length) : slot !== undefined ? printedWords[slot].x : rows[row].x;
+        width = extent.advance;
+        endInk = inkX + extent.left + extent.right;
+        if (slot !== undefined) lastPrinted = slot;
+      }
+      const x = inkX + extent.left;
+      pieces.push({
+        text: token,
+        x,
+        baseline: line.baseline + slope * (x - origin),
+        width,
+        typeset: true,
+        ...((line.size ?? layout.size) !== undefined && (line.size ?? layout.size) !== block.fontSize
+          ? { style: { size: line.size ?? layout.size } }
+          : {}),
+        ...(printed ? { printed: true } : {}),
+      });
+      placedAny = true;
+    }
+    return pieces.length === tokens.length ? pieces : null;
+  };
   return {
     erase: erasing(block, stays),
     moves: [],
-    placed: lines.flatMap((line): Placed[] =>
-      (line.spread ? piecesOf(line, () => 0) : [{ text: line.text, x: line.x, width: line.width }]).map((piece) => ({
+    placed: lines.flatMap((line): Placed[] => {
+      const words = wordPieces(line);
+      if (words) return words;
+      return (line.spread ? piecesOf(line, () => 0) : [{ text: line.text, x: line.x, width: line.width }]).map((piece) => ({
         text: piece.text,
         x: piece.x,
         baseline: line.baseline + slope * (piece.x - origin),
@@ -754,8 +825,8 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
           ? { style: { size: line.size ?? layout.size } }
           : {}),
         ...(printed ? { printed: true } : {}),
-      })),
-    ),
+      }));
+    }),
     ...(printed ? { kept: block.lines ?? [] } : keptLines.length ? { kept: keptLines } : {}),
   };
 }
