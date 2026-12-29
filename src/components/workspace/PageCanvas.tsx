@@ -581,7 +581,7 @@ export function PageCanvas({
     const py = picture.height / page.height;
     const margin = 30;
     for (const block of page.blocks) {
-      if (!covering && editingId !== block.id) continue;
+      if (!covering && (settled || editingId !== block.id)) continue;
       for (const raw of liveCovers(block, retyped.get(block.id)?.layout.covers, editingId === block.id)) {
         const cover = clampCover(raw, page.blocks);
         if (!cover) continue;
@@ -614,7 +614,7 @@ export function PageCanvas({
       }
     }
     return patches;
-  }, [picture, covering, page, retyped, editingId]);
+  }, [picture, covering, page, retyped, editingId, settled]);
   // Words of a PDF's own text moved down by lines set past a column.
   const at = own ? wideAt(layouts) : NO_SHIFTS;
 
@@ -711,7 +711,7 @@ export function PageCanvas({
           as it does in the exported PDF. */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-0">
         {page.blocks.flatMap((block) => {
-          if (!covering && editingId !== block.id) return [];
+          if (!covering && (settled || editingId !== block.id)) return [];
           return liveCovers(block, retyped.get(block.id)?.layout.covers, editingId === block.id).flatMap((raw) => {
             const cover = clampCover(raw, page.blocks);
             if (!cover) return [];
@@ -756,7 +756,10 @@ export function PageCanvas({
           // places them — and the editor over them only takes the typing
           // and shows the caret, so the letters stand on the words being
           // edited instead of wherever a text box's line layout puts them.
-          const typed = visible && (!imageUrl || (live && !settled) || editingThis);
+          // Once the settled drawing is of this page as it now is, it already
+          // shows the editing block's words in the page's own letters: the
+          // typeset spans step aside for it, at any zoom.
+          const typed = visible && (!imageUrl || (live && !settled) || (editingThis && !settled));
           const here = typed && laid && {
             ...laid,
             layout: laid.layout.moved ? { ...laid.layout, lines: laid.layout.lines, kept: [] } : shiftedLayout(at, stored, laid.layout),
