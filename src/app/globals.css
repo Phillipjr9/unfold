@@ -28,6 +28,11 @@
 
   --animate-float: float 7s ease-in-out infinite;
   --animate-float-slow: float 9.5s ease-in-out infinite;
+
+  /* Shared motion curves: a confident settle for travel and progress,
+     a plain local curve for replacements and feedback. */
+  --ease-settle: cubic-bezier(.22, .8, .2, 1);
+  --ease-local: cubic-bezier(.4, 0, .2, 1);
 }
 
 @keyframes float {
@@ -142,24 +147,18 @@ body::after {
   }
 }
 
-/* The ambient sweep that drifts over a picture while it is being read:
-   progress may stall on a slow step, but the scan never looks frozen. */
-.scan-ambient {
-  animation: scan-sweep 3.2s ease-in-out infinite alternate;
-}
-
-@keyframes scan-sweep {
-  from {
-    top: -12%;
-  }
-  to {
-    top: 102%;
-  }
-}
-
+/* The scan beam rests where the reading actually is: it advances with
+   reported progress and stops on a slow step, label still naming the line
+   and face being matched. Decorative motion that travels independently of
+   the work only pretends to scan, so there is none. */
 @media (prefers-reduced-motion: reduce) {
-  .scan-ambient {
+  .animate-float,
+  .animate-float-slow {
     animation: none;
+  }
+
+  .pdf-block {
+    transition: none;
   }
 }
 
@@ -183,9 +182,9 @@ body::after {
   outline: 1px dashed transparent;
   outline-offset: 2px;
   transition:
-    outline-color 140ms ease,
-    box-shadow 140ms ease,
-    background-color 140ms ease;
+    outline-color 160ms cubic-bezier(.4, 0, .2, 1),
+    box-shadow 160ms cubic-bezier(.4, 0, .2, 1),
+    background-color 160ms cubic-bezier(.4, 0, .2, 1);
 }
 
 /* Buttons centre their content; changed text has to start at the top. */

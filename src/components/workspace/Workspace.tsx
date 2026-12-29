@@ -282,11 +282,11 @@ function BusyOverlay({ busy }: { busy: BusyState }) {
         <div className="mt-2 h-1 overflow-hidden rounded-full bg-ink/10">
           {typeof busy.percent === "number" ? (
             <div
-              className="h-full rounded-full bg-flame transition-[width] duration-300"
+              className="h-full rounded-full bg-flame transition-[width] duration-[240ms] ease-[cubic-bezier(.22,.8,.2,1)] motion-reduce:transition-none"
               style={{ width: `${clamp(busy.percent, 4, 100)}%` }}
             />
           ) : (
-            <div className="h-full w-1/3 animate-pulse rounded-full bg-flame" />
+            <div className="h-full w-1/3 animate-pulse rounded-full bg-flame motion-reduce:animate-none motion-reduce:w-full motion-reduce:opacity-60" />
           )}
         </div>
       </div>
@@ -314,9 +314,8 @@ function ScanSurface({ scan }: { scan: { url: string; percent: number; label: st
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src={scan.url} alt="" className="block max-h-[74vh] w-auto max-w-[92vw] bg-white" />
           <div aria-hidden="true" className="absolute inset-0 overflow-hidden">
-            <div className="scan-ambient absolute inset-x-0 h-28 bg-gradient-to-b from-transparent via-flame/[0.09] to-transparent" />
             <div
-              className="absolute inset-x-0 transition-[top] duration-300 ease-out"
+              className="absolute inset-x-0 transition-[top] duration-[240ms] ease-[cubic-bezier(.22,.8,.2,1)] motion-reduce:transition-none"
               style={{ top: `${percent}%` }}
             >
               <div className="h-[3px] w-full bg-flame shadow-[0_0_16px_3px_rgba(229,84,43,0.55)]" />
@@ -329,7 +328,9 @@ function ScanSurface({ scan }: { scan: { url: string; percent: number; label: st
           </div>
         </div>
         <p className="mt-3 text-center text-[13px] font-medium text-ink">
-          {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+          <span className="inline-block max-w-full rounded-full bg-paper-3/95 px-3.5 py-1.5 shadow-lg ring-1 ring-ink/10">
+            {scan.label} <span className="tabular-nums text-soft">{percent}%</span>
+          </span>
         </p>
       </div>
     </div>
