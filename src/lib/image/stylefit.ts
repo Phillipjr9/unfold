@@ -54,9 +54,15 @@ function medianOf(values: number[]): number | undefined {
 
 /**
  * The middle letter-stem width, in pixels, through the band of rows given:
- * the length of the ink runs across those rows, at their median. Runs
- * longer than a stem could be — a crossbar, a rule — are passed over, and a
- * row inked right across its box (a rule on the page) says nothing.
+ * the ink runs across those rows at their median. A run is measured by its
+ * ink mass — each pixel counted by how far it sits from the paper, toward
+ * black — so a stem's soft edges count in part, and the width read is the
+ * stem's own at any size. Counting whole pixels past a threshold instead
+ * reads a small stem's edges as more of it than they are, heavier and
+ * heavier the smaller the type, until regular print measured against
+ * references set large reads as bold. Runs longer than a stem could be —
+ * a crossbar, a rule — are passed over, and a row inked right across its
+ * box (a rule on the page) says nothing.
  */
 export function medianRun(
   data: Uint8ClampedArray,
@@ -70,22 +76,33 @@ export function medianRun(
   const runs: number[] = [];
   const top = clamp(Math.floor(y0), 0, height);
   const bottom = clamp(Math.ceil(y1), top, height);
+  // How far black sits from this paper: a pixel's share of the way there is
+  // the part of it the ink covers.
+  const furthest =
+    Math.sqrt((255 - paper[0]) ** 2 + (255 - paper[1]) ** 2 + (255 - paper[2]) ** 2) || 1;
   for (let y = top; y < bottom; y += 1) {
-    let run = 0;
+    let stem = 0;
     let first = -1;
     let last = -1;
     const rowRuns: number[] = [];
+    const flush = () => {
+      if (stem >= 0.35 && stem <= sizePx * 0.65) rowRuns.push(stem);
+      stem = 0;
+    };
     for (let x = 0; x < width; x += 1) {
-      if (isInk(data, (y * width + x) * 4, paper)) {
+      const at = (y * width + x) * 4;
+      const dr = data[at] - paper[0];
+      const dg = data[at + 1] - paper[1];
+      const db = data[at + 2] - paper[2];
+      const covered = Math.sqrt(dr * dr + dg * dg + db * db) / furthest;
+      if (covered > 0.18) {
         if (first < 0) first = x;
         last = x;
-        run += 1;
-      } else {
-        if (run >= 1 && run <= sizePx * 0.65) rowRuns.push(run);
-        run = 0;
       }
+      if (covered > 0.015) stem += Math.min(covered, 1);
+      else flush();
     }
-    if (run >= 1 && run <= sizePx * 0.65) rowRuns.push(run);
+    flush();
     if (first >= 0 && last - first + 1 <= width * 0.96) runs.push(...rowRuns);
   }
   return runs.length >= 16 ? medianOf(runs) : undefined;
@@ -270,11 +287,18 @@ export async function readBlockStyle(
     const regularStem = medianOf(regular);
     const boldStem = medianOf(bold);
     if (stem !== undefined && regularStem !== undefined && regularStem > 0) {
-      if (boldStem !== undefined && boldStem > regularStem * 1.18) {
-        if (stem >= regularStem * 1.27 && stem >= boldStem * 0.78) reading.bold = true;
-        else if (stem <= regularStem * 1.12 && stem <= boldStem * 0.82) reading.bold = false;
-      } else if (stem >= regularStem * 1.3) reading.bold = true;
-      else if (stem <= regularStem * 0.9) reading.bold = false;
+      if (boldStem !== undefined && boldStem > regularStem * 1.08) {
+        // Nearer to one face than the other, and clearly near it: print
+        // rendered in a face a little heavier or lighter than the
+        // reference still lands within a tenth of its own weight, and
+        // well away from the other, while print between the faces —
+        // nearer neither — is left to its flags.
+        const toRegular = Math.abs(Math.log(stem / regularStem));
+        const toBold = Math.abs(Math.log(stem / boldStem));
+        if (toBold <= 0.1 && toBold < toRegular) reading.bold = true;
+        else if (toRegular <= 0.1 && toRegular <= toBold) reading.bold = false;
+      } else if (stem >= regularStem * 1.25) reading.bold = true;
+      else if (stem <= regularStem * 0.92) reading.bold = false;
     }
     const lean = medianOf(shears);
     const refLean = medianOf(refShears);
