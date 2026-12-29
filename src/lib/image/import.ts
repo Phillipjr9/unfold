@@ -25,6 +25,7 @@ import { createMatcher, faceKey, weightedMedian, type FaceMatch, type InkWord } 
 import type { LibraryFamily } from "@/lib/fonts/library";
 import { createOcrWorker, recognizeLines, type OcrBox, type OcrLine } from "./ocr";
 import { footing, wordBoxes } from "./words";
+import { readBlockStyle } from "./stylefit";
 
 /** Font matching is the slow part; other lines copy their nearest neighbour. */
 const MAX_MATCHED_LINES = 48;
@@ -589,7 +590,15 @@ export async function readPicture(
   for (const [index, line] of toMatch.entries()) {
     onProgress?.(0.4 + (index / toMatch.length) * 0.6, `Matching fonts, line ${index + 1} of ${toMatch.length}…`);
     line.ranked = await matcher.rank(line.words, [...seen]);
-    if (line.ranked[0] && seen.size < 6) seen.add(line.ranked[0].family);
+    // Say what was found, line by line: the matching is the work, and the
+    // picture shows it happening rather than a beam sweeping for form.
+    const best = line.ranked[0];
+    if (best)
+      onProgress?.(
+        0.4 + (index / toMatch.length) * 0.6,
+        `Matching fonts, line ${index + 1} of ${toMatch.length} — ${best.family.name}${best.italic ? " italic" : ""} ${best.weight === 700 ? "bold" : "regular"}`,
+      );
+    if (best && seen.size < 6) seen.add(best.family);
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   settleFonts(lines);
@@ -607,6 +616,14 @@ export async function readPicture(
     const match = await matcher.score(nearest.match.family, nearest.match.weight, nearest.match.italic, line.words);
     line.match = match;
   }
+
+  // The faces this picture was found to use, said out loud before the beam
+  // goes: a picture holds no font file, so these are the closest in the
+  // library to what is printed.
+  const faceLabel = (match: FaceMatch) => `${match.family.name}${match.italic ? " italic" : ""} ${match.weight === 700 ? "bold" : "regular"}`;
+  const foundFaces = [...new Map(lines.flatMap((line) => (line.match ? [[faceKey(line.match), faceLabel(line.match)] as const] : []))).values()];
+  if (foundFaces.length)
+    onProgress?.(1, `Fonts matched: ${foundFaces.slice(0, 4).join(", ")}${foundFaces.length > 4 ? ` and ${foundFaces.length - 4} more` : ""}`);
 
   const smear = Math.ceil(2 * enlarged);
   for (const line of lines) {
@@ -679,7 +696,7 @@ export async function readPicture(
     return { x, right: x + width };
   };
 
-  return drafts.flatMap((draft): TextBlock[] => {
+  const blocks = drafts.flatMap((draft): TextBlock[] => {
     const text = joinParagraphLines(draft.lines);
     if (!text) return [];
     const read = draft.lines.map((line) => byRaw.get(line)!);
@@ -794,6 +811,29 @@ export async function readPicture(
       },
     ];
   });
+
+  // A second opinion on each block's weight and slant, measured from its
+  // stems against the faces it was matched to (see `readBlockStyle`): where
+  // that reading is clear it overrules the matcher's choice, weight being
+  // the easiest thing for ink-matching to miss on small or soft lettering.
+  // Level pictures only, where the blocks stand where the reading canvas
+  // has them.
+  if (level.angle === 0) {
+    onProgress?.(1, "Checking each line's weight and slant…");
+    const scale = 1 / pointsPerPixel;
+    for (const block of blocks) {
+      if (block.isNew || !block.lines?.length) continue;
+      const reading = await readBlockStyle(context, block, scale, []);
+      if (reading.bold === undefined && reading.italic === undefined) continue;
+      if (reading.bold !== undefined) block.bold = reading.bold;
+      if (reading.italic !== undefined) block.italic = reading.italic;
+      if (block.original) {
+        if (reading.bold !== undefined) block.original.bold = reading.bold;
+        if (reading.italic !== undefined) block.original.italic = reading.italic;
+      }
+    }
+  }
+  return blocks;
 }
 
 /** Decode a picture the way it is meant to be seen (EXIF rotation applied). */

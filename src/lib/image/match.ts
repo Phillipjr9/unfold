@@ -419,10 +419,10 @@ class Matcher {
       }
     }
     first.sort((a, b) => b.score - a.score);
-    const shortlist = new Set([...new Set(first.map((match) => match.family))].slice(0, 16).concat(also));
+    const shortlist = new Set([...new Set(first.map((match) => match.family))].slice(0, 20).concat(also));
 
     const final: FaceMatch[] = [];
-    const more = pick(6);
+    const more = pick(9);
     for (const family of shortlist) {
       for (const style of family.styles) {
         const match = await this.score(family, style.startsWith("7") ? 700 : 400, style.endsWith("i"), more);

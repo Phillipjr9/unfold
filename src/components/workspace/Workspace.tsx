@@ -824,8 +824,15 @@ export function Workspace() {
         );
         showNotice("info", "No text found — you can still add text and download it.");
       } else if (picture || analyzed.scannedPages > 0) {
+        const faces = [
+          ...new Set(
+            analyzed.pages.flatMap((page) =>
+              page.blocks.map((block) => `${block.fontName ?? block.fontFamily}${block.italic ? " italic" : ""} ${block.bold ? "bold" : "regular"}`),
+            ),
+          ),
+        ].slice(0, 4);
         setDocNotice(
-          `${picture ? "This is a picture" : "This file has scanned pages"}, so DocUnfold read the words from the image and matched each font by how it looks. Check the reading before you rely on it.${
+          `${picture ? "This is a picture" : "This file has scanned pages"}, so DocUnfold read the words from the image and matched each font by how it looks${faces.length ? ` — ${faces.join(", ")}` : ""}. A picture holds no font file, so this is the closest face in the library; words already in the picture stay as printed. Check the reading before you rely on it.${
             analyzed.unreadScans > 0 ? ` ${plural(analyzed.unreadScans, "scanned page")} couldn’t be read.` : ""}${checkReading ? " DocUnfold AI is checking this reading for misreadings — any corrections will be offered for you to accept or discard." : ""}
           }`,
         );
