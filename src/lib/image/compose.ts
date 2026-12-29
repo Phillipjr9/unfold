@@ -18,7 +18,7 @@ import { dress, paintBars, undress, type Bar } from "./dress";
 import { eraseRegions, type EraseRegion, type Rgb } from "./erase";
 import { letteringFor, type Lettering } from "./lettering";
 import type { Seated } from "./print";
-import { asItsOwn, growthOf, makeRoom, printedBlock, printedLinesOf, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
+import { asItsOwn, growthOf, makeRoom, movedOf, printedBlock, printedLinesOf, shiftAt, shiftOf, shiftedBlock, type Growth, type Shift } from "./reflow";
 
 /** How far the words of a block read from a picture have been moved from where they were printed, along their line and down. */
 export function movedBy(shifts: Shift[], block: TextBlock): { dx: number; dy: number } {
@@ -720,8 +720,27 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
   const origin = lines[0]?.x ?? block.x;
   // Words set as printed keep their own ink.
   const printed = layout.asPrinted !== undefined;
+  // Lines the layout keeps as printed keep their ink here too: the paint-out
+  // before composing already spares them, and taking them out here instead
+  // left them erased with nothing setting them again, since a kept line is
+  // in no layout line to be placed. A dragged block's kept lines go with
+  // the drag, so there they are set again like the rest.
+  const rows = block.printed?.length ? block.printed : (block.lines ?? []);
+  const stays = new Set<{ x: number; line: number }>();
+  const keptLines: TextLine[] = [];
+  if (!movedOf(block)) {
+    for (const line of layout.kept ?? []) {
+      const row = rows.findIndex(
+        (each) => each === line || (each.baseline === line.baseline && each.x === line.x && each.text === line.text),
+      );
+      if (row < 0) continue;
+      keptLines.push(block.lines?.[row] ?? rows[row]);
+      const words = rows[row].words?.length ? rows[row].words : [{ x: rows[row].x, width: rows[row].width }];
+      words.forEach((word) => stays.add({ x: word.x, line: row }));
+    }
+  }
   return {
-    erase: erasing(block, new Set()),
+    erase: erasing(block, stays),
     moves: [],
     placed: lines.flatMap((line): Placed[] =>
       (line.spread ? piecesOf(line, () => 0) : [{ text: line.text, x: line.x, width: line.width }]).map((piece) => ({
@@ -737,7 +756,7 @@ function laidPlan(block: TextBlock, layout: Layout, measure: Measure, wordSpace?
         ...(printed ? { printed: true } : {}),
       })),
     ),
-    ...(printed ? { kept: block.lines ?? [] } : {}),
+    ...(printed ? { kept: block.lines ?? [] } : keptLines.length ? { kept: keptLines } : {}),
   };
 }
 
