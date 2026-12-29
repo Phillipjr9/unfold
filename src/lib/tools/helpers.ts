@@ -345,19 +345,177 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
       const anyField = field as unknown as {
         setText?: (v: string) => void;
         select?: (v: string) => void;
+        clear?: () => void;
         check?: () => void;
         uncheck?: () => void;
       };
+      // Spreadsheet-shaped truth: yes, x, 1 and true tick; anything else —
+      // including a blank cell — unticks, so a row can say "leave it empty".
+      const truthy = ["true", "yes", "y", "x", "1", "on", "checked"].includes(value.trim().toLowerCase());
       if (typeof anyField.setText === "function") anyField.setText(value);
+      else if (value.trim() === "" && typeof anyField.clear === "function") anyField.clear();
       else if (typeof anyField.select === "function") anyField.select(value);
-      else if (value.toLowerCase() === "true" && typeof anyField.check === "function") anyField.check();
-      else if (value.toLowerCase() === "false" && typeof anyField.uncheck === "function") anyField.uncheck();
+      else if (typeof anyField.check === "function") {
+        if (truthy) anyField.check();
+        else anyField.uncheck?.();
+      }
     } catch {
       // Ignore fields that can’t be set this way.
     }
   }
   form.updateFieldAppearances();
   return doc.save();
+}
+
+export type FormValue = {
+  name: string;
+  type: "Text" | "Checkbox" | "Dropdown" | "Radio button" | "Field";
+  value: string;
+  options: string[];
+  required: boolean;
+};
+
+/** The answers already in a filled PDF, field by field — for extraction. */
+export async function getFormValues(bytes: ArrayBuffer): Promise<FormValue[]> {
+  const doc = await loadPdf(bytes);
+  let form: ReturnType<PDFDocument["getForm"]>;
+  try {
+    form = doc.getForm();
+  } catch {
+    return [];
+  }
+  return form.getFields().map((field) => {
+    const type: FormValue["type"] =
+      field instanceof PDFTextField
+        ? "Text"
+        : field instanceof PDFCheckBox
+          ? "Checkbox"
+          : field instanceof PDFDropdown
+            ? "Dropdown"
+            : field instanceof PDFRadioGroup
+              ? "Radio button"
+              : "Field";
+    let options: string[] = [];
+    try {
+      if (field instanceof PDFDropdown || field instanceof PDFRadioGroup) options = field.getOptions();
+    } catch {
+      options = [];
+    }
+    let value = "";
+    try {
+      if (field instanceof PDFTextField) value = field.getText() ?? "";
+      else if (field instanceof PDFCheckBox) value = field.isChecked() ? "true" : "false";
+      else if (field instanceof PDFDropdown) value = field.getSelected()[0] ?? "";
+      else if (field instanceof PDFRadioGroup) value = field.getSelected() ?? "";
+    } catch {
+      value = "";
+    }
+    return { name: field.getName(), type, value, options, required: field.isRequired() };
+  });
+}
+
+/**
+ * The same PDF with every field emptied — how a filled form becomes a blank
+ * template again, values and all.
+ */
+export async function clearFormValues(bytes: ArrayBuffer): Promise<Uint8Array> {
+  const doc = await loadPdf(bytes);
+  const form = doc.getForm();
+  for (const field of form.getFields()) {
+    try {
+      const anyField = field as unknown as {
+        setText?: (v: string) => void;
+        clear?: () => void;
+        uncheck?: () => void;
+      };
+      if (typeof anyField.setText === "function") anyField.setText("");
+      else if (typeof anyField.clear === "function") anyField.clear();
+      else anyField.uncheck?.();
+    } catch {
+      // A field that refuses to clear keeps its value; the rest still blank.
+    }
+  }
+  try {
+    form.updateFieldAppearances();
+  } catch {
+    // Appearances follow the (now empty) values in most readers regardless.
+  }
+  return doc.save();
+}
+
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+
+}
+
+/** Filled answers as a spreadsheet-shaped CSV: one row per field. */
+export function formValuesToCsv(values: FormValue[]): string {
+  const lines = ["field,type,required,value"];
+  for (const entry of values) {
+    lines.push([entry.name, entry.type, entry.required ? "yes" : "no", entry.value].map(csvCell).join(","));
+  }
+  return lines.join("\n");
+}
+
+export type ParsedCsv = {
+  headers: string[];
+  rows: Array<Record<string, string>>;
+};
+
+/**
+ * A small CSV reader for bulk filling: quoted cells, escaped quotes and
+ * CRLF endings, a leading byte-order mark. Headers are trimmed; blank
+ * lines are skipped; a repeated header keeps its last column.
+ */
+export function parseCsv(text: string): ParsedCsv {
+  const src = text.replace(/^\uFEFF/, "");
+  const grid: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell === "") {
+      quoted = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && src[i + 1] === "\n") i += 1;
+      row.push(cell);
+      cell = "";
+      grid.push(row);
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length > 0) {
+    row.push(cell);
+    grid.push(row);
+  }
+  const lines = grid.filter((each) => each.some((value) => value.trim() !== ""));
+  if (lines.length === 0) return { headers: [], rows: [] };
+  const headers = lines[0].map((header, index) => header.trim() || `Column ${index + 1}`);
+  const rows = lines.slice(1).map((values) => {
+    const record: Record<string, string> = {};
+    headers.forEach((header, index) => {
+      record[header] = (values[index] ?? "").trim();
+    });
+    return record;
+  });
+  return { headers, rows };
 }
 
 export type FormFieldDetail = {

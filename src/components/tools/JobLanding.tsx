@@ -63,7 +63,7 @@ export const JOBS: Record<string, Job> = {
     bullets: [
       { title: "Click to place, drag to move", text: "Text, checkbox, dropdown, date and signature fields land where you click and drag where they belong." },
       { title: "Name them properly", text: "Every field gets a data name and a label, and can be marked required — so collected answers stay organised." },
-      { title: "Real AcroForm fields", text: "The export carries genuine form fields, not pictures of boxes. Readers open it ready to type." },
+      { title: "Real AcroForm fields", text: "The export carries genuine form fields, not pictures of boxes. Readers open it ready to type. Save the result as a template and reuse it — or bulk-fill it from a spreadsheet." },
     ],
     steps: ["Choose a PDF.", "Click the page to place fields; set names, choices and required flags.", "Export the fillable PDF and send it anywhere."],
     faqs: [

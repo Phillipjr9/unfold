@@ -12,6 +12,7 @@ import {
   type NewFormField,
 } from "@/lib/tools/helpers";
 import { renderPdfPages } from "@/lib/pdf/import";
+import { saveTemplate } from "@/lib/templates";
 import { cn, fileStem } from "@/lib/format";
 import type { NamedFile } from "@/lib/files";
 
@@ -100,6 +101,8 @@ export function FormCreator({
   const [nextType, setNextType] = useState<DraftType>("text");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [made, setMade] = useState<{ bytes: Uint8Array; sig: string } | null>(null);
+  const [templateState, setTemplateState] = useState<"idle" | "saving" | "saved">("idle");
   const pageRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ id: string; dx: number; dy: number } | null>(null);
   const counterRef = useRef(0);
@@ -115,6 +118,8 @@ export function FormCreator({
     setSelectedId(null);
     setPageIdx(0);
     setError(null);
+    setMade(null);
+    setTemplateState("idle");
   }
   const image = imageState && doc && imageState.doc === doc && imageState.page === pageIdx ? imageState.src : null;
 
@@ -158,6 +163,7 @@ export function FormCreator({
 
   const pageSize = doc?.sizes[pageIdx];
   const selected = fields.find((field) => field.id === selectedId) ?? null;
+  const madeCurrent = made !== null && made.sig === JSON.stringify(fields);
   const pageFields = fields.filter((field) => field.page === pageIdx);
 
   const placeAt = (clientX: number, clientY: number) => {
@@ -241,6 +247,8 @@ export function FormCreator({
         };
       });
       const bytes = await createFillableForm(doc.buffer, specs);
+      setMade({ bytes, sig: JSON.stringify(fields) });
+      setTemplateState("idle");
       const made = bytesFile(bytes, `${fileStem(doc.file.name)}-fillable.pdf`);
       onExported(made, `Fillable form ready — ${fields.length} field${fields.length === 1 ? "" : "s"} placed. Anyone can open it and type straight in.`);
     } catch (caught) {
@@ -515,6 +523,32 @@ export function FormCreator({
             {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="download.webp" size={17} />}
             {busy ? "Making form…" : `Export fillable PDF (${fields.length} field${fields.length === 1 ? "" : "s"})`}
           </button>
+          {madeCurrent ? (
+            <div>
+              <button
+                type="button"
+                disabled={templateState !== "idle" || !doc}
+                onClick={() => {
+                  if (!doc || !made) return;
+                  setTemplateState("saving");
+                  setError(null);
+                  void saveTemplate(fileStem(doc.file.name), `${fileStem(doc.file.name)}-fillable.pdf`, made.bytes.slice().buffer as ArrayBuffer)
+                    .then(() => setTemplateState("saved"))
+                    .catch((caught: unknown) => {
+                      setTemplateState("idle");
+                      setError(caught instanceof Error && caught.message ? caught.message : "That template couldn’t be saved here.");
+                    });
+                }}
+                className="inline-flex h-10 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-ink/20 bg-white px-4 text-sm font-medium text-ink transition-colors hover:border-flame/60 hover:text-flame disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {templateState === "saving" ? <span className="spinner" aria-hidden="true" /> : <Icon name={templateState === "saved" ? "check.webp" : "bookmark-tabs.webp"} size={16} />}
+                {templateState === "saving" ? "Saving…" : templateState === "saved" ? "Saved as a template" : "Save as template for reuse"}
+              </button>
+              <p className="mt-1.5 text-center text-[11px] leading-4 text-soft">
+                Kept blank in this browser — ready in Form Templates and Bulk Fill.
+              </p>
+            </div>
+          ) : null}
           {error ? (
             <p role="alert" className="rounded-xl border border-flame/30 bg-flame/[0.06] px-3 py-2 text-sm leading-6 text-ink">
               {error}

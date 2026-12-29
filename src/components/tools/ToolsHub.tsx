@@ -40,6 +40,7 @@ import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog";
 import { editPicture } from "@/lib/tools/picture";
 import { FormCreator, FormFillPanel, listFormFieldsDetailed, type FormFieldDetail } from "./FormTools";
+import { BulkFillPanel, ExtractPanel, TemplatesPanel } from "./BulkTools";
 import { MAX_FILE_BYTES } from "@/lib/types";
 
 /** What each tool's file picker takes, where that isn't just a PDF. */
@@ -699,6 +700,12 @@ export function ToolsHub() {
           setMessage({ kind: "info", text: "Place fields on the page below, then export the fillable PDF from there." });
           break;
         }
+        case "templates":
+        case "bulkfill":
+        case "extractdata": {
+          setMessage({ kind: "info", text: "This tool works in its panel below the file picker." });
+          break;
+        }
         case "ocr": {
           if (!buffer) throw new Error("Choose a PDF first.");
           setProgress("Getting ready…");
@@ -951,6 +958,9 @@ export function ToolsHub() {
   }
 
   const needsSecondFile = activeTool === "addimage";
+  // These tools carry their own file pickers (a form plus a CSV, a template
+  // library), so the generic picker and run button would only mislead.
+  const selfContainedTools = ["bulkfill", "extractdata", "templates"].includes(activeTool);
   const [accept, takes] =
     TAKES[activeTool] ?? (PICTURE_TOOLS.includes(activeTool) ? [".pdf,.jpg,.jpeg,.png", "PDF, JPG, or PNG"] : [".pdf", "PDF"]);
   const multiFile = ["merge", "jpg2pdf", "png2pdf"].includes(activeTool);
@@ -1015,9 +1025,12 @@ export function ToolsHub() {
                 <p className="mt-2 text-sm leading-6 text-soft">{activeDef.blurb}</p>
               </div>
             </div>
-            <span className="rounded-full border border-ink/10 bg-paper px-3 py-1 text-xs text-soft">{files.length} file{files.length === 1 ? "" : "s"} selected</span>
+            {selfContainedTools ? null : (
+              <span className="rounded-full border border-ink/10 bg-paper px-3 py-1 text-xs text-soft">{files.length} file{files.length === 1 ? "" : "s"} selected</span>
+            )}
           </div>
 
+          {selfContainedTools ? null : (
           <div className="mt-6 grid gap-4 lg:grid-cols-2">
             <label className="block rounded-2xl border-2 border-dashed border-ink/20 bg-paper/60 p-5 text-center">
               <Icon name={takesIcon} size={40} />
@@ -1075,6 +1088,7 @@ export function ToolsHub() {
             )}
           </div>
 
+          )}
           {activeTool === "esign" ? (
             <div className="mt-4 rounded-2xl border border-ink/10 bg-paper/60 p-4">
               <p className="text-sm font-medium text-ink">Draw your signature</p>
@@ -1129,8 +1143,35 @@ export function ToolsHub() {
             />
           ) : null}
 
+          {activeTool === "templates" ? (
+            <TemplatesPanel
+              onUse={(templateFile) => {
+                openTool("fillform");
+                setFiles([templateFile]);
+              }}
+            />
+          ) : null}
+
+          {activeTool === "bulkfill" ? (
+            <BulkFillPanel
+              onExported={(madeFile, message, parts) => {
+                offer(madeFile, parts);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
+          ) : null}
+
+          {activeTool === "extractdata" ? (
+            <ExtractPanel
+              onExported={(madeFile, message) => {
+                offer(madeFile);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
+          ) : null}
+
           <div className="mt-5 flex flex-wrap items-center gap-3">
-            {activeTool !== "createform" ? (
+            {activeTool !== "createform" && !selfContainedTools ? (
               <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
                 {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="run.webp" size={20} />}
                 {busy ? progress || "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : activeTool === "fillform" ? "Download filled PDF" : "Run tool"}
@@ -1172,7 +1213,7 @@ export function ToolsHub() {
         </section>
 
         <p className="mt-8 max-w-3xl text-xs leading-5 text-soft">
-          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. Text results (TXT, Markdown, CSV, OCR) can be polished with AI before you download them. For precise editing, use the workspace editor.
+          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. Text results (TXT, Markdown, CSV, OCR) can be polished with AI before you download them. For precise editing, use the workspace editor. Form Templates keeps blank forms in this browser, and Bulk Fill packs one filled PDF per spreadsheet row.
         </p>
       </main>
       {sharing ? <ShareDialog prepare={async () => ({ files: sharing })} onClose={() => setSharing(null)} /> : null}

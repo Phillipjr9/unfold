@@ -251,7 +251,7 @@ export default function HomePage() {
                   <ul className="mt-6 space-y-3 text-[14.5px] leading-[1.65] text-paper/70">
                     <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />{TOOLS.length} tools — merge, split, convert, sign, compress and more</li>
                     <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Workspace editor with 60 steps of undo and snapshots</li>
-                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Create and fill PDF forms, right on the page</li>
+                    <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Create, fill and bulk-fill PDF forms — with reusable templates</li>
                     <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Included AI tools — polish, tone, shorten, replace</li>
                     <li className="flex gap-2.5"><Icon name="check.webp" size={18} className="mt-0.5 flex-none text-butter" />Your files are processed in your browser, where the tool allows</li>
                   </ul>
@@ -276,7 +276,6 @@ export default function HomePage() {
                   <ul className="mt-6 space-y-3 text-[14.5px] leading-[1.65] text-paper/70">
                     <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Send a document for signature — recipients, signing order and an audit trail</li>
                     <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Hosted form links that collect answers into a spreadsheet</li>
-                    <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Reusable templates, ready to pre-fill</li>
                     <li className="flex gap-2.5"><Icon name="next.webp" size={18} className="mt-0.5 flex-none text-flame-2" />Cloud sync across your devices, with an optional account</li>
                   </ul>
                   <p className="mt-8 text-sm leading-6 text-paper/55">
