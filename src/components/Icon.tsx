@@ -24,6 +24,13 @@ const GLYPHS: Record<string, ReactNode> = {
     </>
   ),
   "check.webp": <path d="M5 12.5l4.5 4.5L19 7.5" />,
+  "lock.webp": (
+    <>
+      <path d="M5 11h14v9H5z" />
+      <path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3" />
+      <circle cx="12" cy="15.5" r="1" />
+    </>
+  ),
   "plus.webp": (
     <>
       <path d="M12 5v14" />

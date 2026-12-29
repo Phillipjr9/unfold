@@ -41,6 +41,7 @@ import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog
 import { editPicture } from "@/lib/tools/picture";
 import { FormCreator, FormFillPanel, listFormFieldsDetailed, type FormFieldDetail } from "./FormTools";
 import { BulkFillPanel, ExtractPanel, TemplatesPanel } from "./BulkTools";
+import { MarkupPanel, ProtectPanel, RedactPanel } from "./MarkupTools";
 import { MAX_FILE_BYTES } from "@/lib/types";
 
 /** What each tool's file picker takes, where that isn't just a PDF. */
@@ -702,7 +703,10 @@ export function ToolsHub() {
         }
         case "templates":
         case "bulkfill":
-        case "extractdata": {
+        case "extractdata":
+        case "markup":
+        case "redact":
+        case "protect": {
           setMessage({ kind: "info", text: "This tool works in its panel below the file picker." });
           break;
         }
@@ -960,7 +964,7 @@ export function ToolsHub() {
   const needsSecondFile = activeTool === "addimage";
   // These tools carry their own file pickers (a form plus a CSV, a template
   // library), so the generic picker and run button would only mislead.
-  const selfContainedTools = ["bulkfill", "extractdata", "templates"].includes(activeTool);
+  const selfContainedTools = ["bulkfill", "extractdata", "templates", "markup", "redact", "protect"].includes(activeTool);
   const [accept, takes] =
     TAKES[activeTool] ?? (PICTURE_TOOLS.includes(activeTool) ? [".pdf,.jpg,.jpeg,.png", "PDF, JPG, or PNG"] : [".pdf", "PDF"]);
   const multiFile = ["merge", "jpg2pdf", "png2pdf"].includes(activeTool);
@@ -1170,6 +1174,33 @@ export function ToolsHub() {
             />
           ) : null}
 
+          {activeTool === "markup" ? (
+            <MarkupPanel
+              onExported={(madeFile, message) => {
+                offer(madeFile);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
+          ) : null}
+
+          {activeTool === "redact" ? (
+            <RedactPanel
+              onExported={(madeFile, message) => {
+                offer(madeFile);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
+          ) : null}
+
+          {activeTool === "protect" ? (
+            <ProtectPanel
+              onExported={(madeFile, message) => {
+                offer(madeFile);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
+          ) : null}
+
           <div className="mt-5 flex flex-wrap items-center gap-3">
             {activeTool !== "createform" && !selfContainedTools ? (
               <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
@@ -1213,7 +1244,7 @@ export function ToolsHub() {
         </section>
 
         <p className="mt-8 max-w-3xl text-xs leading-5 text-soft">
-          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. It doesn’t set a password. Text results (TXT, Markdown, CSV, OCR) can be polished with AI before you download them. For precise editing, use the workspace editor. Form Templates keeps blank forms in this browser, and Bulk Fill packs one filled PDF per spreadsheet row.
+          Tools run in your browser where possible. OCR, watermark removal, and flattening are intentionally simple: OCR recognizes English text, watermark removal covers common areas, and flattening turns pages into pictures so text can’t be selected. Protect PDF sets one in your browser. Text results (TXT, Markdown, CSV, OCR) can be polished with AI before you download them. For precise editing, use the workspace editor. Form Templates keeps blank forms in this browser, and Bulk Fill packs one filled PDF per spreadsheet row.
         </p>
       </main>
       {sharing ? <ShareDialog prepare={async () => ({ files: sharing })} onClose={() => setSharing(null)} /> : null}

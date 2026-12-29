@@ -676,6 +676,119 @@ export async function createFillableForm(bytes: ArrayBuffer, fields: NewFormFiel
   return doc.save();
 }
 
+export type MarkupColor = [number, number, number];
+
+export type MarkupSpec =
+  | { kind: "highlight"; page: number; x: number; y: number; width: number; height: number }
+  | { kind: "rect"; page: number; x: number; y: number; width: number; height: number; color: MarkupColor }
+  | { kind: "pen"; page: number; points: Array<{ x: number; y: number }>; color: MarkupColor }
+  | { kind: "arrow"; page: number; x1: number; y1: number; x2: number; y2: number; color: MarkupColor }
+  | { kind: "note"; page: number; x: number; top: number; text: string };
+
+/**
+ * Draws markup — highlights, pen strokes, arrows, boxes and sticky notes —
+ * onto the PDF's own pages as vector drawing, so the original text stays
+ * selectable underneath. Coordinates are PDF points; boxes are measured
+ * from the page's bottom-left, a note's `top` from its top edge.
+ */
+export async function markupPdf(bytes: ArrayBuffer, marks: MarkupSpec[]): Promise<Uint8Array> {
+  if (marks.length === 0) throw new Error("Make at least one mark first.");
+  const doc = await loadPdf(bytes);
+  const pages = doc.getPages();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const NL = String.fromCharCode(10);
+  for (const mark of marks) {
+    const page = pages[mark.page];
+    if (!page) throw new Error("A mark was placed on a page that doesn’t exist. Place it again.");
+    const { width: pageW, height: pageH } = page.getSize();
+    if (mark.kind === "highlight") {
+      page.drawRectangle({
+        x: mark.x, y: mark.y, width: mark.width, height: mark.height,
+        color: rgb(1, 0.92, 0.45), opacity: 0.45,
+      });
+    } else if (mark.kind === "rect") {
+      page.drawRectangle({
+        x: mark.x, y: mark.y, width: mark.width, height: mark.height,
+        borderColor: rgb(...mark.color), borderWidth: 2, opacity: 0.9,
+      });
+    } else if (mark.kind === "pen") {
+      const kept: Array<{ x: number; y: number }> = [];
+      for (const point of mark.points) {
+        const last = kept[kept.length - 1];
+        if (!last || Math.hypot(point.x - last.x, point.y - last.y) > 1.5) kept.push(point);
+      }
+      if (kept.length === 1) {
+        page.drawCircle({ x: kept[0].x, y: kept[0].y, size: 1.6, color: rgb(...mark.color), opacity: 0.9 });
+      }
+      for (let i = 1; i < kept.length; i += 1) {
+        page.drawLine({
+          start: kept[i - 1], end: kept[i],
+          color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+        });
+        page.drawCircle({ x: kept[i].x, y: kept[i].y, size: 1.2, color: rgb(...mark.color), opacity: 0.9 });
+      }
+    } else if (mark.kind === "arrow") {
+      page.drawLine({
+        start: { x: mark.x1, y: mark.y1 }, end: { x: mark.x2, y: mark.y2 },
+        color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+      });
+      const angle = Math.atan2(mark.y2 - mark.y1, mark.x2 - mark.x1);
+      const head = 12;
+      for (const spread of [Math.PI - 0.48, Math.PI + 0.48]) {
+        const a = angle + spread;
+        page.drawLine({
+          start: { x: mark.x2, y: mark.y2 },
+          end: { x: mark.x2 + head * Math.cos(a), y: mark.y2 + head * Math.sin(a) },
+          color: rgb(...mark.color), thickness: 2.4, opacity: 0.9,
+        });
+      }
+    } else {
+      const size = 10.5;
+      const lineHeight = 13.5;
+      const boxWidth = Math.min(230, pageW - 32);
+      const wrap = (raw: string) => {
+        const out: string[] = [];
+        for (const paragraph of encodable(font, raw).split(NL)) {
+          let line = "";
+          for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+            const candidate = line ? `${line} ${word}` : word;
+            if (line && font.widthOfTextAtSize(candidate, size) > boxWidth - 16) {
+              out.push(line);
+              line = word;
+            } else {
+              line = candidate;
+            }
+          }
+          if (line) out.push(line);
+        }
+        return out;
+      };
+      let lines = wrap(mark.text).slice(0, 5);
+      if (wrap(mark.text).length > 5 && lines.length === 5) {
+        let last = lines[4];
+        while (last && font.widthOfTextAtSize(last + "...", size) > boxWidth - 16) last = last.slice(0, -1);
+        lines[4] = last + "...";
+      }
+      if (lines.length === 0) lines = [""];
+      const boxHeight = lines.length * lineHeight + 16;
+      const x = Math.min(Math.max(12, mark.x), Math.max(12, pageW - boxWidth - 12));
+      const y = Math.min(Math.max(12, pageH - mark.top - boxHeight), pageH - boxHeight - 12);
+      page.drawRectangle({
+        x, y, width: boxWidth, height: boxHeight,
+        color: rgb(1, 0.97, 0.78), opacity: 0.96,
+        borderColor: rgb(0.78, 0.62, 0.18), borderWidth: 1,
+      });
+      lines.forEach((line, index) => {
+        page.drawText(line, {
+          x: x + 8, y: y + boxHeight - 8 - (index + 1) * lineHeight + 3,
+          size, font, color: rgb(0.16, 0.2, 0.13),
+        });
+      });
+    }
+  }
+  return doc.save();
+}
+
 /** Adds the table on new pages at the end, so it never covers what's there. */
 export async function insertTablePdf(bytes: ArrayBuffer, rows: string[][]): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);
