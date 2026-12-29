@@ -1283,8 +1283,12 @@ export async function composePicture(
     // and dragged in. Leave those to typesetting below, in the face the
     // words were seen in while editing, where every letter is set alike.
     // The block is then reported as set in its matched face, which is true.
+    // The same goes for a letter borrowed from another block, cut at that
+    // block's size and setting: in this line it can stand grossly wrong,
+    // raised far above its neighbours or sunk below them. Only this block's
+    // own printed letters are reused for its changed words.
     const words = plan.placed.filter((piece) => piece.typeset).map((piece) => piece.text).join(" ");
-    if (lettering.matched || lettering.missing(words).length) {
+    if (lettering.matched || lettering.missing(words).length || lettering.lacksOwn(words).length) {
       const done = composed.get(block.id);
       if (done) composed.set(block.id, { ...done, matched: done.resolved.label, drawn: undefined });
       continue;

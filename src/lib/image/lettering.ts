@@ -74,6 +74,8 @@ export type Lettering = {
   paint(context: CanvasRenderingContext2D, text: string, x: number, baseline: number, angle: number, color?: string, style?: Seated): void;
   /** The characters of `text` the picture doesn't have in this style. */
   missing(text: string): string[];
+  /** The characters of `text` this block's own print doesn't have, so no letter of its own can stand for them. */
+  lacksOwn(text: string): string[];
   /** How a colour read from some of the block's words shows in print. */
   shade(color: string): string;
   /**
@@ -854,6 +856,12 @@ export async function letteringFor(
 
   const found = (char: string) => pool.get(char)?.[0] ?? pool.get(ALIKE[char] ?? "")?.[0];
 
+  // This block's own printed letters: the only ones reused for its new words.
+  // A letter borrowed from another block was cut at that block's size and
+  // setting, and in this line it can stand grossly wrong — raised far above
+  // its neighbours, or sunk below them.
+  const ownChars = new Set((mineFirst?.letters ?? []).map((letter) => letter.char));
+
   // How much to scale each block's letters. Sizes as read are only estimates, so
   // letters both blocks have are compared, and small differences are ignored.
   const mine = await read(block);
@@ -966,6 +974,7 @@ export async function letteringFor(
     },
     space,
     missing: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !found(char)))],
+    lacksOwn: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char) && !ownChars.has(char)))],
     paint: (target, text, x, baseline, turned, color, style) => {
       // A word unlike the rest of the block has no letters to lend it.
       if (style && (style.bold !== undefined || style.italic !== undefined) && matched) {
@@ -1021,6 +1030,7 @@ function typeset(
     measure: (text, style) => measureType(faceOf(at, style), text, at.size),
     space: measureType(faceOf(at), " ", at.size).advance + 2 * at.spacing * at.size,
     missing: () => [],
+    lacksOwn: (text) => [...new Set([...text.normalize("NFC")].filter((char) => !/\s/.test(char)))],
     paint: (target, text, x, baseline, turned, color, style) =>
       paintType(target, at, text, x, baseline, (turned * Math.PI) / 180, style ?? {}, color ? rgb(color) : ink),
   };
