@@ -360,6 +360,164 @@ export async function fillForm(bytes: ArrayBuffer, values: Record<string, string
   return doc.save();
 }
 
+export type FormFieldDetail = {
+  name: string;
+  type: "Text" | "Checkbox" | "Dropdown" | "Radio button" | "Field";
+  options: string[];
+  required: boolean;
+  /** Zero-based page the field is drawn on, where its widget says so. */
+  page: number | null;
+  /** Where the field is drawn, in PDF points from the page's bottom-left. */
+  rect: { x: number; y: number; width: number; height: number } | null;
+  pageSize: { width: number; height: number } | null;
+};
+
+/**
+ * Every form field in a PDF, with (where the file carries them) the boxes the
+ * fields are drawn in — so a filler can click the field on the page itself
+ * instead of hunting through a list of names.
+ */
+export async function listFormFieldsDetailed(bytes: ArrayBuffer): Promise<FormFieldDetail[]> {
+  const doc = await loadPdf(bytes);
+  let form: ReturnType<PDFDocument["getForm"]>;
+  try {
+    form = doc.getForm();
+  } catch {
+    return [];
+  }
+  const pages = doc.getPages();
+  const typeOf = (field: ReturnType<typeof form.getFields>[number]): FormFieldDetail["type"] =>
+    field instanceof PDFTextField
+      ? "Text"
+      : field instanceof PDFCheckBox
+        ? "Checkbox"
+        : field instanceof PDFDropdown
+          ? "Dropdown"
+          : field instanceof PDFRadioGroup
+            ? "Radio button"
+            : "Field";
+  return form.getFields().map((field) => {
+    let options: string[] = [];
+    try {
+      if (field instanceof PDFDropdown || field instanceof PDFRadioGroup) options = field.getOptions();
+    } catch {
+      options = [];
+    }
+    let page: number | null = null;
+    let rect: FormFieldDetail["rect"] = null;
+    try {
+      const widget = field.acroField.getWidgets()[0];
+      if (widget) {
+        rect = widget.getRectangle();
+        const ref = widget.P();
+        if (ref) {
+          const at = pages.findIndex(
+            (candidate) => candidate.ref.objectNumber === ref.objectNumber && candidate.ref.generationNumber === ref.generationNumber,
+          );
+          if (at >= 0) page = at;
+        }
+      }
+    } catch {
+      page = null;
+      rect = null;
+    }
+    const size = page !== null ? pages[page].getSize() : null;
+    return {
+      name: field.getName(),
+      type: typeOf(field),
+      options,
+      required: field.isRequired(),
+      page,
+      rect,
+      pageSize: size ? { width: size.width, height: size.height } : null,
+    };
+  });
+}
+
+/** Page sizes in PDF points, for placing and locating form fields. */
+export async function pdfPageSizes(bytes: ArrayBuffer): Promise<Array<{ width: number; height: number }>> {
+  const doc = await loadPdf(bytes);
+  return doc.getPages().map((page) => page.getSize());
+}
+
+export type NewFormField = {
+  name: string;
+  type: "text" | "checkbox" | "dropdown" | "date" | "signature";
+  options?: string[];
+  required?: boolean;
+  /** Zero-based page to draw the field on. */
+  page: number;
+  /** The field's box, in PDF points from that page's bottom-left corner. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+/**
+ * Turns a static PDF into a fillable one by drawing real AcroForm fields at
+ * the boxes given. A "signature" field is a text field — it takes a typed
+ * name in any reader, which is the kind of signing a fillable form can do
+ * without a certificate.
+ */
+export async function createFillableForm(bytes: ArrayBuffer, fields: NewFormField[]): Promise<Uint8Array> {
+  if (fields.length === 0) throw new Error("Place at least one field first.");
+  const doc = await loadPdf(bytes);
+  const form = doc.getForm();
+  const pages = doc.getPages();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const used = new Set(form.getFields().map((field) => field.getName()));
+  const uniqueName = (raw: string) => {
+    const base = raw.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "field";
+    let name = base;
+    let suffix = 2;
+    while (used.has(name)) {
+      name = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    used.add(name);
+    return name;
+  };
+  for (const spec of fields) {
+    const page = pages[spec.page];
+    if (!page) throw new Error("A field was placed on a page that doesn’t exist. Place it again.");
+    const box = {
+      x: spec.x,
+      y: spec.y,
+      width: Math.max(12, spec.width),
+      height: Math.max(10, spec.height),
+      borderColor: rgb(0.55, 0.6, 0.55),
+      backgroundColor: rgb(0.98, 0.97, 0.94),
+      textColor: rgb(0.09, 0.13, 0.11),
+      borderWidth: 1,
+      font,
+    };
+    const name = uniqueName(spec.name);
+    if (spec.type === "checkbox") {
+      const field = form.createCheckBox(name);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    } else if (spec.type === "dropdown") {
+      const options = (spec.options ?? []).map((option) => option.trim()).filter(Boolean);
+      const field = form.createDropdown(name);
+      field.addOptions(options.length > 0 ? options : ["Option 1", "Option 2"]);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    } else {
+      const field = form.createTextField(name);
+      if (spec.required) field.enableRequired();
+      field.addToPage(page, box);
+    }
+  }
+  try {
+    form.updateFieldAppearances(font);
+  } catch {
+    // The widgets already carry appearances from addToPage; a refusal here
+    // should not lose the fields that were made.
+  }
+  return doc.save();
+}
+
 /** Adds the table on new pages at the end, so it never covers what's there. */
 export async function insertTablePdf(bytes: ArrayBuffer, rows: string[][]): Promise<Uint8Array> {
   const doc = await loadPdf(bytes);

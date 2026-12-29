@@ -207,6 +207,7 @@ const FOOTER_COLUMNS = [
     links: [
       ["Why DocUnfold", "#why"],
       ["How it works", "#how"],
+      ["Pricing", "#pricing"],
       ["Questions", "#faq"],
     ],
   },

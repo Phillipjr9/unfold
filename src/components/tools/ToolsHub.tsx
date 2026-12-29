@@ -22,7 +22,6 @@ import {
   extractPages,
   fillForm,
   insertTablePdf,
-  listFormFields,
   mergePdfs,
   parsePageNumbers,
   parsePageOrder,
@@ -40,6 +39,7 @@ import { localAsk } from "@/lib/ai/local";
 import { QUICK_ACTIONS } from "@/lib/ai/quick-actions";
 import { isToolId, PICTURE_TOOLS, TOOLS, type ToolId } from "@/lib/tools/catalog";
 import { editPicture } from "@/lib/tools/picture";
+import { FormCreator, FormFillPanel, listFormFieldsDetailed, type FormFieldDetail } from "./FormTools";
 import { MAX_FILE_BYTES } from "@/lib/types";
 
 /** What each tool's file picker takes, where that isn't just a PDF. */
@@ -359,7 +359,7 @@ export function ToolsHub() {
   const resultRef = useRef<HTMLDivElement | null>(null);
   const [sharing, setSharing] = useState<NamedFile[] | null>(null);
   const router = useRouter();
-  const [formFields, setFormFields] = useState<Array<{ name: string; type: string }>>([]);
+  const [formFields, setFormFields] = useState<FormFieldDetail[]>([]);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const signatureRef = useRef<HTMLCanvasElement | null>(null);
   const strokeRef = useRef<{ id: number; x: number; y: number } | null>(null);
@@ -410,6 +410,27 @@ export function ToolsHub() {
     // The panel sits below the full tool grid, so bring it into view.
     requestAnimationFrame(() => panelRef.current?.scrollIntoView({ block: "start" }));
   };
+
+  // A picked form fills from its own fields, drawn where they sit on the
+  // page — no separate "find fields" step before the controls appear.
+  useEffect(() => {
+    if (activeTool !== "fillform" || !files[0]) return;
+    let live = true;
+    void (async () => {
+      try {
+        const detailed = await listFormFieldsDetailed(await readFileBuffer(files[0]));
+        if (live) {
+          setFormFields(detailed);
+          setFormValues({});
+        }
+      } catch {
+        if (live) setFormFields([]);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [activeTool, files]);
 
   const signaturePoint = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = event.currentTarget;
@@ -666,14 +687,16 @@ export function ToolsHub() {
         case "fillform": {
           if (!buffer) throw new Error("Choose a PDF first.");
           if (formFields.length === 0) {
-            const fields = await listFormFields(buffer);
-            setFormFields(fields);
-            setMessage({ kind: "info", text: fields.length > 0 ? `Found ${plural(fields.length, "form field")}. Fill ${fields.length === 1 ? "it" : "them"} and run again.` : "No AcroForm fields were found in this PDF. You can still add text in the workspace editor." });
+            setMessage({ kind: "info", text: "No AcroForm fields were found in this PDF. You can still add text in the workspace editor, or build fields with Create Fillable Form." });
             break;
           }
           const bytes = await fillForm(buffer, formValues);
           offer(bytesFile(bytes, `${name}-filled.pdf`));
-          setMessage({ kind: "success", text: "Filled PDF ready." });
+          setMessage({ kind: "success", text: `Filled PDF ready — ${plural(formFields.length, "field")} filled.` });
+          break;
+        }
+        case "createform": {
+          setMessage({ kind: "info", text: "Place fields on the page below, then export the fillable PDF from there." });
           break;
         }
         case "ocr": {
@@ -1046,7 +1069,7 @@ export function ToolsHub() {
                     <option value="bottom-left">Bottom left</option>
                   </select>
                 ) : (
-                  <p className="mt-3 text-xs leading-5 text-soft">{activeTool === "editimage" ? "Your picture opens in the editor. Click any line to change it, then press Share or Download." : activeTool === "share" ? "The file goes to the app you choose as it is. It isn’t uploaded by this site." : "No extra options needed for this tool."}</p>
+                  <p className="mt-3 text-xs leading-5 text-soft">{activeTool === "editimage" ? "Your picture opens in the editor. Click any line to change it, then press Share or Download." : activeTool === "share" ? "The file goes to the app you choose as it is. It isn’t uploaded by this site." : activeTool === "createform" ? "Click the page below to place fields — text, checkboxes, dropdowns, dates, signatures — then export." : "No extra options needed for this tool."}</p>
                 )}
               </div>
             )}
@@ -1087,22 +1110,32 @@ export function ToolsHub() {
             </div>
           ) : null}
 
-          {activeTool === "fillform" && formFields.length > 0 ? (
-            <div className="mt-4 grid gap-3 rounded-2xl border border-ink/10 bg-paper/60 p-4 sm:grid-cols-2">
-              {formFields.map((field) => (
-                <label key={field.name} className="block">
-                  <span className="text-xs font-medium text-ink">{field.name} <span className="text-soft">({field.type})</span></span>
-                  <input value={formValues[field.name] ?? ""} onChange={(e) => setFormValues((v) => ({ ...v, [field.name]: e.target.value }))} className="mt-1 h-10 w-full rounded-xl border border-ink/10 bg-paper-3 px-3 text-sm outline-none focus:border-flame/50" />
-                </label>
-              ))}
-            </div>
+          {activeTool === "fillform" ? (
+            <FormFillPanel
+              file={files[0] ?? null}
+              fields={formFields}
+              values={formValues}
+              onChange={(fieldName, value) => setFormValues((current) => ({ ...current, [fieldName]: value }))}
+            />
+          ) : null}
+
+          {activeTool === "createform" ? (
+            <FormCreator
+              file={files[0] ?? null}
+              onExported={(madeFile, message) => {
+                offer(madeFile);
+                setMessage({ kind: "success", text: message });
+              }}
+            />
           ) : null}
 
           <div className="mt-5 flex flex-wrap items-center gap-3">
-            <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
-              {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="run.webp" size={20} />}
-              {busy ? progress || "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : "Run tool"}
-            </button>
+            {activeTool !== "createform" ? (
+              <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-full bg-ink px-5 text-sm font-semibold text-paper hover:bg-flame disabled:opacity-50">
+                {busy ? <span className="spinner" aria-hidden="true" /> : <Icon name="run.webp" size={20} />}
+                {busy ? progress || "Working…" : activeTool === "editimage" ? "Open in editor" : activeTool === "share" ? "Share file" : activeTool === "fillform" ? "Download filled PDF" : "Run tool"}
+              </button>
+            ) : null}
             {message ? (
               <p role={message.kind === "error" ? "alert" : "status"} className={cn("flex items-start gap-2 rounded-xl border px-3 py-2 text-sm leading-6", message.kind === "error" ? "border-flame/30 bg-flame/[0.06] text-ink" : "border-ink/10 bg-paper text-ink", message.dismissed && "invisible")}>
                 <Icon name={message.kind === "error" || message.kind === "warning" ? "warning.webp" : "check.webp"} size={18} className="mt-[3px]" />
